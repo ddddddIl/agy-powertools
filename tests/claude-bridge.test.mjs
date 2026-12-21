@@ -445,7 +445,7 @@ test('runClaudeExec default permission omits permission flags, skips workspace-e
       binPath: '/usr/local/bin/claude',
       prompt: 'Use local CLI configuration',
       permission: 'default',
-      permissionCeiling: 'read-only',
+      permissionCeiling: 'default',
       model,
       reasoningEffort: '',
       execFileFn: async () => {
@@ -478,6 +478,56 @@ test('runClaudeExec default permission omits permission flags, skips workspace-e
       assert.equal(seenArgs.includes(flag), false, `unexpected ${flag} for model=${JSON.stringify(model)}`);
     }
   }
+});
+
+test('runClaudeExec enforces default ceiling strictly and rejects ranked permissions above default', async () => {
+  let spawnCount = 0;
+  const failIfSpawned = () => {
+    spawnCount += 1;
+    throw new Error('Should not spawn Claude worker when permission exceeds ceiling');
+  };
+  for (const [permission, permissionCeiling] of [
+    ['full-access', 'default'],
+    ['workspace-exec', 'default'],
+    ['workspace-write', 'default'],
+    ['default', 'read-only'],
+    ['default', 'workspace-write'],
+    ['full-access', 'workspace-exec']
+  ]) {
+    await assert.rejects(
+      () => runClaudeExec({
+        binPath: '/usr/local/bin/claude',
+        cliVersion: '2.1.336',
+        prompt: 'Blocked permission',
+        permission,
+        permissionCeiling,
+        spawnFn: failIfSpawned
+      }),
+      err => err.code === 'unsupported-permission'
+    );
+  }
+  assert.equal(spawnCount, 0);
+
+  const seenArgs = [];
+  const res = await runClaudeExec({
+    binPath: '/usr/local/bin/claude',
+    cliVersion: '2.1.336',
+    prompt: 'Read only under default ceiling',
+    permission: 'read-only',
+    permissionCeiling: 'default',
+    spawnFn: (cmd, args) => {
+      seenArgs.push(args);
+      return makeFakeChild({
+        onStdinEnd: (_stdin, child) => {
+          child.stdout.write(`${JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: 'OK', usage: { input_tokens: 1, output_tokens: 1 } })}\n`);
+          child.stdout.end();
+          child.emit('close', 0);
+        }
+      });
+    }
+  });
+  assert.equal(res.text, 'OK');
+  assert.ok(seenArgs[0].includes('--disallowedTools'));
 });
 
 test('runClaudeExec isolates stream-json state by (parent_tool_use_id, message.id) across interleaved parent and nested subagent events', async () => {
