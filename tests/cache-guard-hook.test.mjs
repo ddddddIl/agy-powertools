@@ -7,6 +7,17 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { handlePreInvocation, handlePreToolUse } from '../scripts/cache-guard-hook.mjs';
 
+function withoutAntigravityEnv(env = {}) {
+  return Object.fromEntries(
+    Object.entries(env || {}).filter(([key]) => !key.startsWith('ANTIGRAVITY_'))
+  );
+}
+
+function runPreInvocation(payload, options = {}) {
+  const env = withoutAntigravityEnv(options.env);
+  return handlePreInvocation(payload, { ...options, env });
+}
+
 const body = '[Notice] The conversation has been idle for 30m with background tasks or subagents still running. You can check their status or stop anything that is stuck or no longer needed.';
 const preamble = 'The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.';
 const header = '[Message] timestamp=2026-12-03T20:48:16Z sender=system priority=MESSAGE_PRIORITY_HIGH content=';
@@ -60,7 +71,7 @@ function recordSpy() {
 test('PreInvocation blocks pure idle wakeups and records estimated saved tokens', async t => {
   const fixture = makeFixture(t);
   const spy = recordSpy();
-  const output = await handlePreInvocation(basePayload(fixture), {
+  const output = await runPreInvocation(basePayload(fixture), {
     settings: { idleWakeupGuard: 'block' },
     cacheSessionState: spy.module,
     ts: 123456789
@@ -77,7 +88,7 @@ test('PreInvocation record mode records without terminating or notifying', async
   const fixture = makeFixture(t);
   const spy = recordSpy();
   const notified = [];
-  const output = await handlePreInvocation(basePayload(fixture), {
+  const output = await runPreInvocation(basePayload(fixture), {
     settings: { idleWakeupGuard: 'record', idleWakeupNotify: true },
     cacheSessionState: spy.module,
     ts: 5,
@@ -92,7 +103,7 @@ test('PreInvocation record mode records without terminating or notifying', async
 test('PreInvocation off mode returns early and leaves state untouched', async t => {
   const fixture = makeFixture(t);
   const spy = recordSpy();
-  const output = await handlePreInvocation(basePayload(fixture), {
+  const output = await runPreInvocation(basePayload(fixture), {
     settings: { idleWakeupGuard: 'off' },
     cacheSessionState: spy.module
   });
@@ -104,7 +115,7 @@ test('PreInvocation block mode sends an optional desktop notification', async t 
   const fixture = makeFixture(t);
   const notified = [];
   const spy = recordSpy();
-  const output = await handlePreInvocation(basePayload(fixture), {
+  const output = await runPreInvocation(basePayload(fixture), {
     settings: { idleWakeupGuard: 'block', idleWakeupNotify: true },
     cacheSessionState: spy.module,
     notify: payload => notified.push(payload)
@@ -116,7 +127,7 @@ test('PreInvocation block mode sends an optional desktop notification', async t 
   assert.equal(typeof notified[0].body, 'string');
 
   const silent = [];
-  await handlePreInvocation(basePayload(fixture), {
+  await runPreInvocation(basePayload(fixture), {
     settings: { idleWakeupGuard: 'block', idleWakeupNotify: false },
     cacheSessionState: recordSpy().module,
     notify: payload => silent.push(payload)
@@ -130,7 +141,7 @@ test('PreInvocation reads settings from the plugin data directory', async t => {
   fs.mkdirSync(dataDir, { recursive: true });
   fs.writeFileSync(path.join(dataDir, 'settings.json'), JSON.stringify({ idleWakeupGuard: 'record' }), 'utf8');
   const spy = recordSpy();
-  const output = await handlePreInvocation(basePayload(fixture), {
+  const output = await runPreInvocation(basePayload(fixture), {
     env: { AGY_POWERTOOLS_PLUGIN_DATA_DIR: dataDir },
     cacheSessionState: spy.module,
     ts: 42
@@ -164,17 +175,17 @@ test('PreInvocation skips subagent, non-entry, mixed traffic, new user input and
     basePayload(fixture, { transcriptPath: path.join(fixture.root, 'missing.jsonl') }),
     basePayload(fixture, { conversationId: undefined })
   ]) {
-    assert.deepEqual(await handlePreInvocation(payload, opts), {});
+    assert.deepEqual(await runPreInvocation(payload, opts), {});
   }
   assert.equal(spy.calls.length, 0);
 
   fixture.write([user, planner, idle, done]);
-  assert.deepEqual(await handlePreInvocation(basePayload(fixture), opts), {});
+  assert.deepEqual(await runPreInvocation(basePayload(fixture), opts), {});
   fixture.write([user, planner, idle, user]);
-  assert.deepEqual(await handlePreInvocation(basePayload(fixture), opts), {});
+  assert.deepEqual(await runPreInvocation(basePayload(fixture), opts), {});
   fixture.write([user, planner, idle]);
   fs.appendFileSync(fixture.transcriptPath, '{"type":"USER_IN');
-  assert.deepEqual(await handlePreInvocation(basePayload(fixture), opts), {});
+  assert.deepEqual(await runPreInvocation(basePayload(fixture), opts), {});
   assert.equal(spy.calls.length, 0);
 });
 
@@ -194,12 +205,12 @@ test('PreInvocation fails open when pending mailbox has non-idle or unreadable e
     content: 'continue'
   }));
   fs.writeFileSync(path.join(pending, id), '');
-  assert.deepEqual(await handlePreInvocation(basePayload(fixture), opts), {});
+  assert.deepEqual(await runPreInvocation(basePayload(fixture), opts), {});
   assert.equal(spy.calls.length, 0);
 
   fs.rmSync(pending, { recursive: true, force: true });
   fs.writeFileSync(pending, 'unexpected');
-  assert.deepEqual(await handlePreInvocation(basePayload(fixture), opts), {});
+  assert.deepEqual(await runPreInvocation(basePayload(fixture), opts), {});
 });
 
 test('PreInvocation re-reads the transcript across a flush gap with injectable delays', async t => {
@@ -207,7 +218,7 @@ test('PreInvocation re-reads the transcript across a flush gap with injectable d
   fixture.write([user, planner]);
   const waits = [];
   const spy = recordSpy();
-  const output = await handlePreInvocation(basePayload(fixture, { initialNumSteps: 3 }), {
+  const output = await runPreInvocation(basePayload(fixture, { initialNumSteps: 3 }), {
     settings: { idleWakeupGuard: 'block' },
     cacheSessionState: spy.module,
     delays: [40, 80],
@@ -229,7 +240,7 @@ test('PreInvocation respects env guard mode when settings omit it', async t => {
   fs.writeFileSync(path.join(dataDir, 'settings.json'), JSON.stringify({}), 'utf8');
 
   const offSpy = recordSpy();
-  const off = await handlePreInvocation(basePayload(fixture), {
+  const off = await runPreInvocation(basePayload(fixture), {
     env: { AGY_POWERTOOLS_PLUGIN_DATA_DIR: dataDir, AGY_POWERTOOLS_IDLE_WAKEUP_GUARD: 'off' },
     cacheSessionState: offSpy.module
   });
@@ -237,7 +248,7 @@ test('PreInvocation respects env guard mode when settings omit it', async t => {
   assert.equal(offSpy.calls.length, 0);
 
   const record = recordSpy();
-  const recorded = await handlePreInvocation(basePayload(fixture), {
+  const recorded = await runPreInvocation(basePayload(fixture), {
     env: { AGY_POWERTOOLS_PLUGIN_DATA_DIR: dataDir, AGY_POWERTOOLS_IDLE_WAKEUP_GUARD: 'record' },
     cacheSessionState: record.module,
     ts: 77
@@ -254,7 +265,7 @@ test('PreInvocation validates raw settings file values and falls back to default
   const settingsPath = path.join(dataDir, 'settings.json');
   fs.writeFileSync(settingsPath, JSON.stringify({ idleWakeupGuard: 'bogus' }), 'utf8');
   const spy = recordSpy();
-  const output = await handlePreInvocation(basePayload(fixture), {
+  const output = await runPreInvocation(basePayload(fixture), {
     env: { AGY_POWERTOOLS_PLUGIN_DATA_DIR: dataDir, AGY_POWERTOOLS_IDLE_WAKEUP_GUARD: 'off' },
     cacheSessionState: spy.module
   });
@@ -271,7 +282,7 @@ test('PreInvocation validates raw settings file values and falls back to default
 test('PreInvocation persists idle block stats with the real cache-session-state module', async t => {
   const fixture = makeFixture(t);
   const statePath = path.join(fixture.root, 'cache-session-state.json');
-  const output = await handlePreInvocation(basePayload(fixture), {
+  const output = await runPreInvocation(basePayload(fixture), {
     settings: { idleWakeupGuard: 'block' },
     sessionStatePath: statePath,
     ts: 100
@@ -285,20 +296,20 @@ test('PreInvocation persists idle block stats with the real cache-session-state 
 
 test('PreInvocation degrades safely on exceptions and record failures', async t => {
   const fixture = makeFixture(t);
-  assert.deepEqual(await handlePreInvocation('invalid JSON'), {});
-  assert.deepEqual(await handlePreInvocation(null), {});
+  assert.deepEqual(await runPreInvocation('invalid JSON'), {});
+  assert.deepEqual(await runPreInvocation(null), {});
 
   const badSettings = {};
   Object.defineProperty(badSettings, 'idleWakeupGuard', {
     get() { throw new Error('boom'); }
   });
-  assert.deepEqual(await handlePreInvocation(basePayload(fixture), { settings: badSettings }), {});
+  assert.deepEqual(await runPreInvocation(basePayload(fixture), { settings: badSettings }), {});
 
   const failingRecord = {
     defaultSessionStatePath: () => 'state.json',
     recordIdleWakeupBlocked: () => { throw new Error('disk full'); }
   };
-  const output = await handlePreInvocation(basePayload(fixture), {
+  const output = await runPreInvocation(basePayload(fixture), {
     settings: { idleWakeupGuard: 'block' },
     cacheSessionState: failingRecord
   });
@@ -426,7 +437,7 @@ test('cache-guard-hook CLI reads stdin and argv event type end to end', t => {
     input: typeof input === 'string' ? input : JSON.stringify(input),
     encoding: 'utf8',
     env: {
-      ...process.env,
+      ...withoutAntigravityEnv(process.env),
       AGY_POWERTOOLS_PLUGIN_DATA_DIR: dataDir,
       HOME: fixture.root,
       USERPROFILE: fixture.root
