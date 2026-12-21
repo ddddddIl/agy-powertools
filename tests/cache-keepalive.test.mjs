@@ -246,7 +246,7 @@ test('scheduler sends keepalive and records success', async () => {
       const session = states.get(id);
       session.roundUsed += 1;
       session.lastKeepaliveTs = meta.ts;
-      session.lastRequestTs = meta.anchor;
+      session.lastRequestTs = meta.ts;
     },
     now: () => NOW
   });
@@ -259,7 +259,7 @@ test('scheduler sends keepalive and records success', async () => {
   assert.deepEqual(calls[0], { conversationId: 'c1', prompt: KEEPALIVE_PROMPT });
   assert.equal(records.length, 1);
   assert.equal(records[0].id, 'c1');
-  assert.deepEqual(records[0].meta, { ts: NOW, anchor: NOW });
+  assert.deepEqual(records[0].meta, { ts: NOW });
   assert.equal(states.get('c1').roundUsed, 1);
   assert.equal(results[0].sent, true);
   assert.equal(results[0].allow, true);
@@ -285,7 +285,7 @@ test('scheduler rolls back pending state and does not record on failure', async 
       records.push({ id, meta });
       const session = states.get(id);
       session.roundUsed += 1;
-      session.lastRequestTs = meta.anchor;
+      session.lastRequestTs = meta.ts;
     },
     onError: (error) => errors.push(error),
     now: () => NOW
