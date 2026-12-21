@@ -486,6 +486,86 @@ test('legacy receipts migrate hooks.json out of optionalFiles without deleting c
   assert.equal(enabled['agy-powertools/external-wakeup']?.enabled, true);
 });
 
+test('legacy receipts with hooks.json only in files still disable the wakeup hook when externalSubagents is off', async t => {
+  const s = createSandbox();
+  t.after(s.clean);
+  const settings = createSettingsStore(s.paths.data);
+  const receiptPath = join(s.paths.installed, '.agy-install.json');
+  const sync = (update, opts) => updateInstalledComponentSettings({ home: s.home, pluginDir: s.paths.installed, dataDir: s.paths.data }, settings, update, opts);
+  settings.set({ externalSubagents: true });
+  await installPlugin({ bundle, home: s.home, stop: noopStop });
+  const legacyReceipt = JSON.parse(readFileSync(receiptPath, 'utf8'));
+  assert.equal(legacyReceipt.files.some(file => file.path === 'hooks.json'), true);
+  assert.equal(legacyReceipt.optionalFiles.some(file => file.path === 'hooks.json'), false);
+  const previousHash = legacyReceipt.files.find(file => file.path === 'hooks.json').sha256;
+  const hooksPath = join(s.paths.installed, 'hooks.json');
+  assert.equal(JSON.parse(readFileSync(hooksPath, 'utf8'))['agy-powertools/external-wakeup'].enabled, true);
+  settings.set({ externalSubagents: false });
+
+  await sync(() => settings.get(), { legacyOnly: true });
+
+  const hooksBytes = readFileSync(hooksPath);
+  const hooks = JSON.parse(hooksBytes.toString('utf8'));
+  assert.equal(hooks['agy-powertools/external-wakeup'].enabled, false);
+  assert.equal(hooks['agy-powertools/cache-guard']?.enabled, true);
+  const receipt = JSON.parse(readFileSync(receiptPath, 'utf8'));
+  const entry = receipt.files.find(file => file.path === 'hooks.json');
+  assert.equal(entry.sha256, sha256(hooksBytes));
+  assert.notEqual(entry.sha256, previousHash);
+  assert.equal(receipt.optionalFiles.some(file => file.path === 'hooks.json'), false);
+});
+
+test('legacy hooks.json optional entry is retained when disk file and cache are both missing', async t => {
+  const s = createSandbox();
+  t.after(s.clean);
+  const settings = createSettingsStore(s.paths.data);
+  const receiptPath = join(s.paths.installed, '.agy-install.json');
+  const sync = (update, opts) => updateInstalledComponentSettings({ home: s.home, pluginDir: s.paths.installed, dataDir: s.paths.data }, settings, update, opts);
+  await installPlugin({ bundle, home: s.home, stop: noopStop });
+  const receipt = JSON.parse(readFileSync(receiptPath, 'utf8'));
+  const hooksFile = receipt.files.find(file => file.path === 'hooks.json');
+  assert.ok(hooksFile);
+  receipt.files = receipt.files.filter(file => file.path !== 'hooks.json');
+  receipt.optionalFiles.push(hooksFile);
+  atomicJson(receiptPath, receipt);
+  rmSync(join(s.paths.installed, 'hooks.json'));
+  rmSync(join(s.paths.data, 'optional-components', hooksFile.sha256), { force: true });
+
+  await sync(() => settings.get(), { legacyOnly: true });
+
+  const kept = JSON.parse(readFileSync(receiptPath, 'utf8'));
+  assert.equal(kept.optionalFiles.some(file => file.path === 'hooks.json' && file.sha256 === hooksFile.sha256), true);
+  assert.equal(kept.files.some(file => file.path === 'hooks.json'), false);
+  assert.equal(existsSync(join(s.paths.installed, 'hooks.json')), false);
+});
+
+test('malformed installed hooks.json is left untouched during legacy synchronization', async t => {
+  const s = createSandbox();
+  t.after(s.clean);
+  const settings = createSettingsStore(s.paths.data);
+  const receiptPath = join(s.paths.installed, '.agy-install.json');
+  const sync = (update, opts) => updateInstalledComponentSettings({ home: s.home, pluginDir: s.paths.installed, dataDir: s.paths.data }, settings, update, opts);
+  settings.set({ externalSubagents: true });
+  await installPlugin({ bundle, home: s.home, stop: noopStop });
+  const receipt = JSON.parse(readFileSync(receiptPath, 'utf8'));
+  const hooksFile = receipt.files.find(file => file.path === 'hooks.json');
+  assert.ok(hooksFile);
+  receipt.files = receipt.files.filter(file => file.path !== 'hooks.json');
+  receipt.optionalFiles.push(hooksFile);
+  atomicJson(receiptPath, receipt);
+  const hooksPath = join(s.paths.installed, 'hooks.json');
+  const malformed = '{not-json';
+  writeFileSync(hooksPath, malformed);
+  settings.set({ externalSubagents: false });
+
+  await sync(() => settings.get(), { legacyOnly: true });
+
+  assert.equal(readFileSync(hooksPath, 'utf8'), malformed);
+  const migrated = JSON.parse(readFileSync(receiptPath, 'utf8'));
+  assert.equal(migrated.files.find(file => file.path === 'hooks.json')?.sha256, sha256(Buffer.from(malformed)));
+  assert.equal(migrated.optionalFiles.some(file => file.path === 'hooks.json'), false);
+});
+
 test('checkout and worktree destinations keep source files during install and live synchronization', async t => {
   const s = createSandbox();
   t.after(s.clean);
