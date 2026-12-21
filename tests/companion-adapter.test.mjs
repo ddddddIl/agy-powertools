@@ -838,19 +838,23 @@ test('UI renders companion adapter trust toggle, picker rail, and 13-language lo
   trustSwitch.props.onCheckedChange(true);
   assert.deepEqual(Array.from(currentOpts.trustedCompanionAdapters), ['agy-powertools-mods-cursor']);
 
-  // Re-render: badge turns trusted and UnifiedModelPicker shows companion rail + model option
+  // Re-render: badge turns trusted and profile form's UnifiedModelPicker shows companion rail + model option
   tree = renderTree(React.createElement(panels.Settings, {}));
   await flushEffects();
   tree = renderTree(React.createElement(panels.Settings, {}));
   assert.equal(collectText(findByTestId(tree, 'agy-mod-adapter-badge-agy-powertools-mods-cursor')), '子智能体已启用');
+  const addProfileBtn = findByTestId(tree, 'agy-setting-externalProfile-add');
+  assert.ok(addProfileBtn, 'Profile empty state add button should render');
+  addProfileBtn.props.onClick();
+  tree = renderTree(React.createElement(panels.Settings, {}));
   assert.ok(findByTestId(tree, 'agy-ext-picker-rail-mod:cursor-cli'), 'Trusted companion rail should render in model picker');
   assert.ok(findByTestId(tree, 'agy-setting-externalWorkerTarget-option-mod:cursor-cli::default'));
   assert.ok(findByTestId(tree, 'agy-setting-externalWorkerTarget-option-mod:cursor-cli::cursor-auto'));
 
-  // Select companion model then revoke trust -> clears externalWorkerTarget cleanly
+  // Select companion model in profile form then revoke trust -> clears legacy externalWorkerTarget cleanly
   findByTestId(tree, 'agy-setting-externalWorkerTarget-option-mod:cursor-cli::cursor-auto').props.onClick();
-  assert.equal(currentOpts.externalWorkerTarget, 'mod:cursor-cli::cursor-auto');
   tree = renderTree(React.createElement(panels.Settings, {}));
+  assert.ok(collectText(findByTestId(tree, 'agy-setting-externalWorkerTarget')).includes('cursor-auto'));
   findByTestId(tree, 'agy-mod-adapter-trust-agy-powertools-mods-cursor').props.onCheckedChange(false);
   assert.deepEqual(Array.from(currentOpts.trustedCompanionAdapters), []);
   assert.equal(currentOpts.externalWorkerTarget, '');
