@@ -344,10 +344,20 @@ test('bridge env scrubbing and permission clamping prevent privilege escalation'
   assert.equal(scrubbed.AGY_UPDATE_PLAN, undefined);
   assert.equal(scrubbed.NODE_OPTIONS, undefined);
 
-  assert.equal(clampCompanionPermission('full-access', 'workspace-write', ['read-only', 'workspace-write', 'workspace-exec']), 'workspace-write');
-  assert.equal(clampCompanionPermission('workspace-exec', 'workspace-exec', ['read-only', 'workspace-write']), 'workspace-write');
+  assert.equal(clampCompanionPermission('workspace-exec', ['read-only', 'workspace-write', 'workspace-exec']), 'workspace-exec');
+  assert.equal(clampCompanionPermission('default', ['read-only', 'workspace-write']), 'read-only');
+  assert.equal(clampCompanionPermission('workspace-write', null), 'workspace-write');
+  assert.equal(clampCompanionPermission('default', []), 'read-only');
   assert.throws(
-    () => clampCompanionPermission('read-only', 'read-only', ['workspace-exec', 'full-access']),
+    () => clampCompanionPermission('full-access', ['read-only', 'workspace-write', 'workspace-exec']),
+    err => err?.code === 'unsupported-permission'
+  );
+  assert.throws(
+    () => clampCompanionPermission('read-only', ['workspace-exec', 'full-access']),
+    err => err?.code === 'unsupported-permission'
+  );
+  assert.throws(
+    () => clampCompanionPermission('default', ['workspace-write']),
     err => err?.code === 'unsupported-permission'
   );
 });
@@ -460,14 +470,23 @@ test('real companion adapter end-to-end: zero auto-exec until trusted, probe, as
     assert.equal(askEcho.effort, 'high');
     assert.equal(askEcho.leaked, false);
 
-    // 4. Worker run clamps full-access to workspace-write, tracks touchedFiles & sessionId
+    // 4. Worker run rejects permissions the adapter does not declare, then passes a declared permission through
+    const unsupportedRun = await service.runWorker({
+      target: 'mod:cursor-cli::cursor-auto',
+      prompt: 'implement feature',
+      cwd: workspaceDir,
+      permission: 'full-access'
+    });
+    assert.equal(unsupportedRun.ok, false);
+    assert.equal(unsupportedRun.code, 'unsupported-permission');
+
     const progressEvents = [];
     const runRes = await service.runWorker({
       target: 'mod:cursor-cli::cursor-auto',
       prompt: 'implement feature',
       role: 'Cursor Engineer',
       cwd: workspaceDir,
-      permission: 'full-access',
+      permission: 'workspace-write',
       reasoningEffort: 'medium',
       onProgress: evt => progressEvents.push(evt)
     });
@@ -476,7 +495,6 @@ test('real companion adapter end-to-end: zero auto-exec until trusted, probe, as
     assert.equal(runRes.adapterId, 'cursor-cli');
     assert.equal(runRes.adapterSessionId, 'cur_sess_001');
     assert.equal(runRes.effectivePermission, 'workspace-write');
-    assert.equal(runRes.permissionClamped, true);
     assert.equal(runRes.totalAdded, 5);
     assert.equal(runRes.totalRemoved, 1);
     assert.equal(runRes.touchedFiles[0]?.path, 'src/demo.js');
@@ -486,16 +504,14 @@ test('real companion adapter end-to-end: zero auto-exec until trusted, probe, as
     assert.equal(runEcho.permission, 'workspace-write');
     assert.equal(runEcho.resumedFrom, '');
 
-    // 5. Continue worker uses the saved adapterSessionId and records the adapter's effective permission.
-    settingsStore.set({ externalPermission: 'full-access' });
+    // 5. Continue worker uses the saved adapterSessionId and passes the requested declared permission through.
     const resumeRes = await service.continueWorker({
       sessionId: runRes.sessionId,
       prompt: 'follow up',
       cwd: workspaceDir,
-      permission: 'full-access'
+      permission: 'workspace-exec'
     });
     assert.equal(resumeRes.ok, true);
-    assert.equal(resumeRes.permissionClamped, true);
     assert.equal(resumeRes.effectivePermission, 'workspace-exec');
     const resumeEcho = JSON.parse(resumeRes.text);
     assert.equal(resumeEcho.resumedFrom, 'cur_sess_001');
@@ -506,7 +522,6 @@ test('real companion adapter end-to-end: zero auto-exec until trusted, probe, as
     assert.equal(detail.session.backend, 'companion');
     assert.equal(detail.session.permission, 'workspace-exec');
     assert.equal(detail.session.turns.length, 2);
-    settingsStore.set({ externalPermission: 'workspace-write' });
 
     // 6. Abort running companion worker cleanly
     const ac = new AbortController();
@@ -997,7 +1012,6 @@ if (req.prompt === 'multi-step') {
       prompt: 'multi-step',
       cwd: workspaceDir,
       permission: 'read-only',
-      permissionCeiling: 'read-only',
       onProgress: snap => multiSnapshots.push(snap)
     });
     assert.deepEqual(multiRes.usage, {
@@ -1026,7 +1040,6 @@ if (req.prompt === 'multi-step') {
       prompt: 'context-alias',
       cwd: workspaceDir,
       permission: 'read-only',
-      permissionCeiling: 'read-only'
     });
     assert.deepEqual(aliasRes.usage, {
       inputTokens: 90000,
@@ -1051,7 +1064,6 @@ if (req.prompt === 'multi-step') {
       prompt: 'legacy',
       cwd: workspaceDir,
       permission: 'read-only',
-      permissionCeiling: 'read-only'
     });
     assert.equal(legacyRes.lastUsage, undefined);
     assert.deepEqual(legacyRes.usage, {
@@ -1071,7 +1083,6 @@ if (req.prompt === 'multi-step') {
       prompt: 'total-only',
       cwd: workspaceDir,
       permission: 'read-only',
-      permissionCeiling: 'read-only'
     });
     assert.equal(totalOnlyRes.contextWindow.usedTokens, 3200);
     assert.equal(totalOnlyRes.contextWindow.cachedTokens, 0);

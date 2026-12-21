@@ -345,7 +345,6 @@ test('runClaudeExec rejects workspace-exec on Claude Code < 2.1.259 without spaw
       cliVersion: '2.1.258',
       prompt: 'Run tests',
       permission: 'workspace-exec',
-      permissionCeiling: 'workspace-exec',
       spawnFn: failIfSpawned
     }),
     err => err.code === 'claude-version-unsupported'
@@ -362,7 +361,6 @@ test('runClaudeExec rejects workspace-exec on Claude Code < 2.1.259 without spaw
       binPath: '/usr/local/bin/claude',
       prompt: 'Run tests',
       permission: 'workspace-exec',
-      permissionCeiling: 'workspace-exec',
       execFileFn: async (cmd, args) => {
         probedArgs = [cmd, ...args];
         return { stdout: '2.1.250 (Claude Code)\n', stderr: '' };
@@ -380,7 +378,6 @@ test('runClaudeExec rejects workspace-exec on Claude Code < 2.1.259 without spaw
       binPath: '/usr/local/bin/claude',
       prompt: 'Run tests',
       permission: 'workspace-exec',
-      permissionCeiling: 'workspace-exec',
       execFileFn: async () => ({ stdout: 'custom-unversioned-build', stderr: '' }),
       spawnFn: failIfSpawned
     }),
@@ -395,7 +392,6 @@ test('runClaudeExec rejects workspace-exec on Claude Code < 2.1.259 without spaw
     cliVersion: '2.1.259',
     prompt: 'Run tests',
     permission: 'workspace-exec',
-    permissionCeiling: 'workspace-exec',
     spawnFn: (cmd, args, opts) => {
       spawnedArgs.push({ cmd, args, opts });
       return makeFakeChild({
@@ -420,7 +416,6 @@ test('runClaudeExec rejects workspace-exec on Claude Code < 2.1.259 without spaw
     cliVersion: '2.1.100',
     prompt: 'Inspect repo',
     permission: 'workspace-write',
-    permissionCeiling: 'workspace-write',
     spawnFn: (cmd, args) => {
       roArgs.push(args);
       return makeFakeChild({
@@ -445,7 +440,6 @@ test('runClaudeExec default permission omits permission flags, skips workspace-e
       binPath: '/usr/local/bin/claude',
       prompt: 'Use local CLI configuration',
       permission: 'default',
-      permissionCeiling: 'default',
       model,
       reasoningEffort: '',
       execFileFn: async () => {
@@ -480,27 +474,19 @@ test('runClaudeExec default permission omits permission flags, skips workspace-e
   }
 });
 
-test('runClaudeExec enforces default ceiling strictly and rejects ranked permissions above default', async () => {
+test('runClaudeExec validates the permission enum and passes each valid mode through directly', async () => {
   let spawnCount = 0;
   const failIfSpawned = () => {
     spawnCount += 1;
-    throw new Error('Should not spawn Claude worker when permission exceeds ceiling');
+    throw new Error('Should not spawn Claude worker for invalid permission');
   };
-  for (const [permission, permissionCeiling] of [
-    ['full-access', 'default'],
-    ['workspace-exec', 'default'],
-    ['workspace-write', 'default'],
-    ['default', 'read-only'],
-    ['default', 'workspace-write'],
-    ['full-access', 'workspace-exec']
-  ]) {
+  for (const permission of ['bogus', 'root', '']) {
     await assert.rejects(
       () => runClaudeExec({
         binPath: '/usr/local/bin/claude',
         cliVersion: '2.1.336',
         prompt: 'Blocked permission',
         permission,
-        permissionCeiling,
         spawnFn: failIfSpawned
       }),
       err => err.code === 'unsupported-permission'
@@ -508,26 +494,32 @@ test('runClaudeExec enforces default ceiling strictly and rejects ranked permiss
   }
   assert.equal(spawnCount, 0);
 
-  const seenArgs = [];
-  const res = await runClaudeExec({
-    binPath: '/usr/local/bin/claude',
-    cliVersion: '2.1.336',
-    prompt: 'Read only under default ceiling',
-    permission: 'read-only',
-    permissionCeiling: 'default',
-    spawnFn: (cmd, args) => {
-      seenArgs.push(args);
-      return makeFakeChild({
-        onStdinEnd: (_stdin, child) => {
-          child.stdout.write(`${JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: 'OK', usage: { input_tokens: 1, output_tokens: 1 } })}\n`);
-          child.stdout.end();
-          child.emit('close', 0);
-        }
-      });
-    }
-  });
-  assert.equal(res.text, 'OK');
-  assert.ok(seenArgs[0].includes('--disallowedTools'));
+  for (const [permission, expectedFlag] of [
+    ['read-only', '--disallowedTools'],
+    ['workspace-write', '--permission-mode'],
+    ['workspace-exec', '--permission-prompts'],
+    ['full-access', '--dangerously-skip-permissions']
+  ]) {
+    const seenArgs = [];
+    const res = await runClaudeExec({
+      binPath: '/usr/local/bin/claude',
+      cliVersion: '2.1.336',
+      prompt: `Run with ${permission}`,
+      permission,
+      spawnFn: (cmd, args) => {
+        seenArgs.push(args);
+        return makeFakeChild({
+          onStdinEnd: (_stdin, child) => {
+            child.stdout.write(`${JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: 'OK', usage: { input_tokens: 1, output_tokens: 1 } })}\n`);
+            child.stdout.end();
+            child.emit('close', 0);
+          }
+        });
+      }
+    });
+    assert.equal(res.text, 'OK');
+    assert.ok(seenArgs[0].includes(expectedFlag), `expected ${expectedFlag} for ${permission}`);
+  }
 });
 
 test('runClaudeExec isolates stream-json state by (parent_tool_use_id, message.id) across interleaved parent and nested subagent events', async () => {
@@ -634,7 +626,6 @@ test('runClaudeExec isolates stream-json state by (parent_tool_use_id, message.i
     cliVersion: '2.1.336',
     prompt: 'Analyze repo',
     permission: 'read-only',
-    permissionCeiling: 'read-only',
     now: () => (tick += 300),
     onProgress: snap => progressSnapshots.push(snap),
     spawnFn: () => makeFakeChild({
@@ -699,7 +690,6 @@ test('runClaudeExec enforces stdin-only prompt delivery, env hygiene, stdout lin
     platform: 'win32',
     prompt: secretPrompt,
     permission: 'read-only',
-    permissionCeiling: 'read-only',
     isRunnableFn: () => false,
     isExistingFileFn: p => p.endsWith('cli.js'),
     spawnFn: (cmd, args, opts) => {
@@ -730,7 +720,6 @@ test('runClaudeExec enforces stdin-only prompt delivery, env hygiene, stdout lin
       cliVersion: '2.1.336',
       prompt: 'hi',
       permission: 'read-only',
-      permissionCeiling: 'read-only',
       maxLineBytes: 128,
       spawnFn: () => makeFakeChild({
         killSpy: () => { capKilled = true; },
@@ -752,7 +741,6 @@ test('runClaudeExec enforces stdin-only prompt delivery, env hygiene, stdout lin
       cliVersion: '2.1.336',
       prompt: 'long task',
       permission: 'read-only',
-      permissionCeiling: 'read-only',
       signal: ac.signal,
       spawnFn: () => makeFakeChild({
         killSpy: () => { abortKilled = true; },
@@ -773,7 +761,6 @@ test('runClaudeExec enforces stdin-only prompt delivery, env hygiene, stdout lin
       cliVersion: '2.1.336',
       prompt: 'stalled task',
       permission: 'read-only',
-      permissionCeiling: 'read-only',
       timeoutMs: 5000,
       idleTimeoutMs: 25,
       spawnFn: () => makeFakeChild({
@@ -784,15 +771,14 @@ test('runClaudeExec enforces stdin-only prompt delivery, env hygiene, stdout lin
   );
   assert.equal(timeoutKilled, true);
 
-  // 4. Permission ceiling check inside runClaudeExec rejects escalation
+  // 4. Unknown permission is rejected before spawning
   await assert.rejects(
     () => runClaudeExec({
       binPath: '/usr/local/bin/claude',
       cliVersion: '2.1.336',
-      prompt: 'escalate',
-      permission: 'full-access',
-      permissionCeiling: 'workspace-exec',
-      spawnFn: () => { throw new Error('must not spawn on ceiling violation'); }
+      prompt: 'invalid permission',
+      permission: 'root',
+      spawnFn: () => { throw new Error('must not spawn on invalid permission'); }
     }),
     err => err.code === 'unsupported-permission'
   );
@@ -906,7 +892,7 @@ test('ExternalAgentService strictly performs on-demand Claude discovery (0 Claud
     assert.equal(configuredClaude.claude.probed, true);
     assert.equal(parseExternalTarget('claude::sonnet').kind, 'claude');
 
-    // 4. ask() targeting claude::* passes read-only ceiling & ephemeral=true when requested
+    // 4. ask() targeting claude::* passes read-only permission & ephemeral=true when requested
     const askCalls = [];
     const askSvc = createExternalAgentService({
       dataDir: s.dataDir,
@@ -939,7 +925,6 @@ test('ExternalAgentService strictly performs on-demand Claude discovery (0 Claud
     assert.equal(askRes.ephemeral, true);
     assert.equal(askRes.claudeSessionId, '');
     assert.equal(askCalls[0].permission, 'read-only');
-    assert.equal(askCalls[0].permissionCeiling, 'read-only');
     assert.equal(askCalls[0].ephemeral, true);
   } finally {
     s.clean();
@@ -1044,7 +1029,7 @@ test('ExternalAgentService enforces consistent ephemeral:true contract on Claude
   }
 });
 
-test('ExternalAgentService enforces permission ceiling on initial run + resume and downgrades Claude full-access on resume unless explicitly re-requested', async () => {
+test('ExternalAgentService passes configured permission through on initial run and resume', async () => {
   const s = makeSandbox('agy-claude-perm-');
   try {
     const store = createSettingsStore(s.dataDir);
@@ -1069,7 +1054,7 @@ test('ExternalAgentService enforces permission ceiling on initial run + resume a
         models: [{ model: 'opus', isDefault: false, supportedReasoningEfforts: [...CLAUDE_EFFORTS] }]
       }),
       runClaudeExecFn: async opts => {
-        execCalls.push({ permission: opts.permission, permissionCeiling: opts.permissionCeiling, sessionId: opts.sessionId });
+        execCalls.push({ permission: opts.permission, sessionId: opts.sessionId });
         return {
           phase: 'completed',
           eventType: 'result',
@@ -1086,18 +1071,17 @@ test('ExternalAgentService enforces permission ceiling on initial run + resume a
       }
     });
 
-    // 1. Omitted permission with full-access ceiling defaults down to workspace-write (explicit gating!)
+    // 1. Omitted permission uses the configured permission directly
     const implicitRun = await svc.runWorker({
       target: 'claude::opus',
       cwd: s.workspace,
       prompt: 'Check files'
     });
     assert.equal(implicitRun.ok, true);
-    assert.equal(implicitRun.effectivePermission, 'workspace-write');
-    assert.equal(execCalls.at(-1).permission, 'workspace-write');
-    assert.equal(execCalls.at(-1).permissionCeiling, 'full-access');
+    assert.equal(implicitRun.effectivePermission, 'full-access');
+    assert.equal(execCalls.at(-1).permission, 'full-access');
 
-    // 2. Explicit full-access succeeds when user ceiling is full-access
+    // 2. Explicit full-access passes through unchanged
     const fullRun = await svc.runWorker({
       target: 'claude::opus',
       cwd: s.workspace,
@@ -1106,21 +1090,19 @@ test('ExternalAgentService enforces permission ceiling on initial run + resume a
     });
     assert.equal(fullRun.ok, true);
     assert.equal(fullRun.effectivePermission, 'full-access');
-    assert.equal(fullRun.permissionClamped, false);
     assert.equal(execCalls.at(-1).permission, 'full-access');
 
-    // 3. Resuming WITHOUT explicit permission automatically downgrades from full-access to workspace-write!
+    // 3. Resuming inherits the saved permission without downgrading
     const defaultResume = await svc.continueWorker({
       sessionId: fullRun.sessionId,
       prompt: 'Follow-up check'
     });
     assert.equal(defaultResume.ok, true);
-    assert.equal(defaultResume.effectivePermission, 'workspace-write');
-    assert.equal(defaultResume.permissionClamped, true);
-    assert.equal(execCalls.at(-1).permission, 'workspace-write');
+    assert.equal(defaultResume.effectivePermission, 'full-access');
+    assert.equal(execCalls.at(-1).permission, 'full-access');
     assert.equal(execCalls.at(-1).sessionId, 'claude_sess_perm_1');
 
-    // 4. Explicitly re-requesting full-access works while user ceiling is still full-access
+    // 4. Explicit permission on resume passes through unchanged
     const explicitFullResume = await svc.continueWorker({
       sessionId: fullRun.sessionId,
       prompt: 'Explicit full-access follow-up',
@@ -1128,21 +1110,18 @@ test('ExternalAgentService enforces permission ceiling on initial run + resume a
     });
     assert.equal(explicitFullResume.ok, true);
     assert.equal(explicitFullResume.effectivePermission, 'full-access');
-    assert.equal(explicitFullResume.permissionClamped, false);
     assert.equal(execCalls.at(-1).permission, 'full-access');
 
-    // 5. Lowering user externalPermission ceiling clamps even explicit full-access on resume
+    // 5. Changing legacy externalPermission does not clamp an explicit permission
     store.set({ externalPermission: 'read-only' });
-    const clampedResume = await svc.continueWorker({
+    const explicitResume = await svc.continueWorker({
       sessionId: fullRun.sessionId,
-      prompt: 'Try escalating after ceiling lowered',
+      prompt: 'Keep explicit permission after default changed',
       permission: 'full-access'
     });
-    assert.equal(clampedResume.ok, true);
-    assert.equal(clampedResume.effectivePermission, 'read-only');
-    assert.equal(clampedResume.permissionClamped, true);
-    assert.equal(execCalls.at(-1).permission, 'read-only');
-    assert.equal(execCalls.at(-1).permissionCeiling, 'read-only');
+    assert.equal(explicitResume.ok, true);
+    assert.equal(explicitResume.effectivePermission, 'full-access');
+    assert.equal(execCalls.at(-1).permission, 'full-access');
   } finally {
     s.clean();
   }

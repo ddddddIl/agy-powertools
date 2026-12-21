@@ -499,7 +499,7 @@ test('Direct-API worker gates disabled setting, executes parallel read-only tool
     assert.equal(disabledRun.ok, false);
     assert.equal(disabledRun.code, 'disabled');
 
-    // 2. Enable externalSubagents with workspace-write ceiling; request workspace-exec -> clamped to workspace-write
+    // 2. Enable externalSubagents and use the requested permission directly
     writeFileSync(join(dataDir, 'settings.json'), JSON.stringify({
       enabled: true,
       externalSubagents: true,
@@ -521,9 +521,8 @@ test('Direct-API worker gates disabled setting, executes parallel read-only tool
       permission: 'workspace-exec'
     });
     assert.equal(runRes.ok, true);
-    assert.equal(runRes.permission, 'workspace-write');
-    assert.equal(runRes.effectivePermission, 'workspace-write');
-    assert.equal(runRes.permissionClamped, true);
+    assert.equal(runRes.permission, 'workspace-exec');
+    assert.equal(runRes.effectivePermission, 'workspace-exec');
     assert.equal(runRes.providerName, 'CPA');
     assert.equal(runRes.model, 'gpt-6.2-astra');
     assert.equal(runRes.totalAdded, 2);
@@ -546,7 +545,7 @@ test('Direct-API worker gates disabled setting, executes parallel read-only tool
       usageSource: 'measured'
     });
     assert.equal(runRes.speedTps, 139.3);
-    assert.deepEqual(seenToolNames[0], ['list_dir', 'glob_files', 'search_files', 'read_file', 'edit_file', 'write_file']);
+    assert.deepEqual(seenToolNames[0], ['list_dir', 'glob_files', 'search_files', 'read_file', 'edit_file', 'write_file', 'run_command']);
 
     // Verify live-status.json persisted contextWindow & speedTps
     const liveAfterRun = service.getWorkerStatus({ sessionId: runRes.sessionId });
@@ -1088,8 +1087,7 @@ test('Native Codex target routing, case-sensitive slugs, continueWorker auto-rou
     assert.equal(defRun.codexSource, 'codex-desktop');
     assert.equal(defRun.model, 'cpa/GPT-6.2-Astra');
     assert.equal(defRun.reasoningEffort, 'xhigh');
-    assert.equal(defRun.permission, 'workspace-write');
-    assert.equal(defRun.permissionClamped, true);
+    assert.equal(defRun.permission, 'workspace-exec');
     assert.equal(defRun.resumeCommand, '"C:\\Codex\\codex.exe" resume thr_codex_9876');
     assert.equal(defRun.contextWindow.usedPercent, 23.3);
     assert.equal(defRun.contextWindow.maxTokens, 500000);
@@ -2862,13 +2860,16 @@ test('cleanup invariants: deleted files gone, zero-hook hooks.json, clean mcp_co
 
   assert.equal(parseExternalTarget('prov_1::gpt-5.4').kind, 'api');
   assert.equal(parseExternalTarget('cli::codex').kind, 'invalid');
-  assert.equal(resolveEffectivePermission('workspace-exec', 'read-only'), 'read-only');
-  assert.equal(resolveEffectivePermission('read-only', 'workspace-exec'), 'read-only');
+  for (const permission of ['default', 'read-only', 'workspace-write', 'workspace-exec', 'full-access']) {
+    assert.equal(resolveEffectivePermission(permission, 'read-only'), permission);
+  }
+  assert.equal(resolveEffectivePermission('workspace-exec', 'read-only'), 'workspace-exec');
+  assert.equal(resolveEffectivePermission('full-access', 'workspace-write'), 'full-access');
   assert.equal(resolveEffectivePermission(undefined, 'read-only'), 'read-only');
   assert.equal(resolveEffectivePermission(undefined, 'workspace-write'), 'workspace-write');
-  assert.equal(resolveEffectivePermission(undefined, 'full-access'), 'workspace-write');
-  assert.equal(resolveEffectivePermission('full-access', 'full-access'), 'full-access');
-  assert.equal(resolveEffectivePermission('full-access', 'workspace-write'), 'workspace-write');
+  assert.equal(resolveEffectivePermission(undefined, 'full-access'), 'full-access');
+  assert.equal(resolveEffectivePermission('bogus', 'workspace-exec'), 'workspace-exec');
+  assert.equal(resolveEffectivePermission('bogus', 'bogus'), 'read-only');
 
   const hooksCfg = JSON.parse(readFileSync(resolve('hooks.json'), 'utf8'));
   assert.equal(Object.hasOwn(hooksCfg, 'agy-powertools-external-collab'), false);
@@ -4018,7 +4019,6 @@ test('Codex grants full access only with opt-in, rechecks the resume ceiling, an
   };
   const initialRun = await runThroughMcp({ permission: 'full-access', target: 'prov_other::model-x', serviceTier: 'flex' });
   assert.equal(initialRun.jobResult.effectivePermission, 'workspace-write');
-  assert.equal(initialRun.jobResult.permissionClamped, false);
   assert.equal(recordedExecCalls.at(-1).permission, 'workspace-write');
   assert.equal(recordedExecCalls.at(-1).serviceTier, 'priority');
   assert.equal(recordedExecCalls.at(-1).model, 'gpt-6.2-sol');
@@ -4026,7 +4026,6 @@ test('Codex grants full access only with opt-in, rechecks the resume ceiling, an
   writeFileSync(settingsPath, JSON.stringify(settings), 'utf8');
   const full = await runThroughMcp({});
   assert.equal(full.jobResult.effectivePermission, 'full-access');
-  assert.equal(full.jobResult.permissionClamped, false);
   assert.equal(recordedExecCalls.at(-1).permission, 'full-access');
   const fullResume = await service.continueWorker({ sessionId: full.sessionId, prompt: 'Continue' });
   assert.equal(fullResume.effectivePermission, 'full-access');
@@ -4038,7 +4037,6 @@ test('Codex grants full access only with opt-in, rechecks the resume ceiling, an
   for (const permission of ['workspace-write', 'workspace-exec', 'full-access', 'read-only']) {
     const continued = await service.continueWorker({ sessionId: readOnly.sessionId, prompt: 'Use follow-up permission', permission });
     assert.equal(continued.effectivePermission, permission);
-    assert.equal(continued.permissionClamped, false);
     assert.equal(recordedExecCalls.at(-1).permission, permission);
     assert.equal(service.getSessionDetail({ sessionId: readOnly.sessionId }).session.permission, permission);
     assert.equal(service.getWorkerStatus({ sessionId: readOnly.sessionId }).recent[0].permission, permission);
@@ -4059,16 +4057,15 @@ test('Codex grants full access only with opt-in, rechecks the resume ceiling, an
   writeFileSync(settingsPath, JSON.stringify(settings), 'utf8');
   assert.ok(!getWorkspaceToolDefinitions('full-access').some(tool => tool.name === 'run_command'));
 
-  for (const ceiling of ['workspace-write', 'read-only']) {
+  for (const configuredPermission of ['workspace-write', 'read-only']) {
     const session = await runThroughMcp({});
-    settings.externalPermission = ceiling;
+    settings.externalPermission = configuredPermission;
     writeFileSync(settingsPath, JSON.stringify(settings), 'utf8');
     for (const permission of [undefined, 'full-access']) {
-      const resumed = await service.continueWorker({ sessionId: session.sessionId, prompt: 'Continue under lower ceiling', permission });
-      assert.equal(resumed.effectivePermission, ceiling);
-      assert.equal(resumed.permissionClamped, permission === undefined);
-      assert.equal(recordedExecCalls.at(-1).permission, ceiling);
-      assert.equal(service.getSessionDetail({ sessionId: session.sessionId }).session.permission, ceiling);
+      const resumed = await service.continueWorker({ sessionId: session.sessionId, prompt: 'Continue without clamping', permission });
+      assert.equal(resumed.effectivePermission, 'full-access');
+      assert.equal(recordedExecCalls.at(-1).permission, 'full-access');
+      assert.equal(service.getSessionDetail({ sessionId: session.sessionId }).session.permission, 'full-access');
     }
     settings.externalPermission = 'full-access';
     writeFileSync(settingsPath, JSON.stringify(settings), 'utf8');
@@ -5256,22 +5253,20 @@ test('runCompanionWorker resume preserves prior contextWindow across zero-usage 
   assert.equal(okResumeRes.contextWindow.usedPercent, 25);
 });
 
-test('resolveEffectivePermission treats default as a strict ceiling and never lets ranked permissions bypass it', () => {
+test('resolveEffectivePermission validates the enum and passes valid permissions through without ranking', () => {
   assert.deepEqual([...EXTERNAL_PERMISSIONS], ['default', 'read-only', 'workspace-write', 'workspace-exec', 'full-access']);
-  assert.equal(resolveEffectivePermission('default', 'default'), 'default');
-  assert.equal(resolveEffectivePermission(undefined, 'default'), 'default');
+  for (const permission of EXTERNAL_PERMISSIONS) {
+    assert.equal(resolveEffectivePermission(permission, 'read-only'), permission);
+    assert.equal(resolveEffectivePermission(permission, 'full-access'), permission);
+  }
+  assert.equal(resolveEffectivePermission(undefined, 'read-only'), 'read-only');
   assert.equal(resolveEffectivePermission('', 'default'), 'default');
-  assert.equal(resolveEffectivePermission('read-only', 'default'), 'read-only');
-  assert.equal(resolveEffectivePermission('workspace-write', 'default'), 'read-only');
-  assert.equal(resolveEffectivePermission('workspace-exec', 'default'), 'read-only');
-  assert.equal(resolveEffectivePermission('full-access', 'default'), 'read-only');
-  assert.equal(resolveEffectivePermission('bogus', 'default'), 'read-only');
-  assert.equal(resolveEffectivePermission('default', 'read-only'), 'read-only');
-  assert.equal(resolveEffectivePermission('default', 'workspace-write'), 'read-only');
-  assert.equal(resolveEffectivePermission('default', 'full-access'), 'read-only');
-  assert.equal(resolveEffectivePermission('workspace-write', 'read-only'), 'read-only');
-  assert.equal(resolveEffectivePermission('full-access', 'workspace-exec'), 'workspace-exec');
-  assert.equal(resolveEffectivePermission('', 'full-access'), 'workspace-write');
+  assert.equal(resolveEffectivePermission(undefined, 'workspace-write'), 'workspace-write');
+  assert.equal(resolveEffectivePermission(undefined, 'full-access'), 'full-access');
+  assert.equal(resolveEffectivePermission('workspace-exec', 'read-only'), 'workspace-exec');
+  assert.equal(resolveEffectivePermission('full-access', 'workspace-write'), 'full-access');
+  assert.equal(resolveEffectivePermission('bogus', 'default'), 'default');
+  assert.equal(resolveEffectivePermission('bogus', 'bogus'), 'read-only');
 });
 
 test('readExternalSubagentSettings migrates legacy settings into one default profile and keeps fresh installs empty', t => {
@@ -5798,7 +5793,6 @@ test('explicit profiles lock target, effort, permission, and serviceTier even wi
   assert.equal(resumed.effectivePermission, 'full-access');
   assert.equal(resumed.reasoningEffort, 'high');
   assert.equal(resumed.serviceTier, 'priority');
-  assert.equal(resumed.permissionClamped, false);
   assert.equal(codexCalls.at(-1).permission, 'full-access');
   assert.equal(codexCalls.at(-1).reasoningEffort, 'high');
   assert.equal(codexCalls.at(-1).serviceTier, 'priority');
