@@ -396,7 +396,6 @@ test('WebDAV runtime and locale modules are required in release archives', () =>
 });
 
 const optionalPaths = [
-  ['hooks.json', 'externalSubagents'],
   ['mcp_config.json', 'externalSubagents'],
   ['skills/external-subagent/SKILL.md', 'externalSubagents'],
   ['skills/branch-session/SKILL.md', 'responseBranch']
@@ -404,6 +403,7 @@ const optionalPaths = [
 
 test('optional component matching is limited to managed files and skill trees', () => {
   for (const [path, key] of optionalPaths) assert.equal(optionalComponentSetting(path), key);
+  assert.equal(optionalComponentSetting('hooks.json'), undefined);
   assert.equal(optionalComponentSetting('rules/AGENTS.md'), undefined);
   assert.equal(optionalComponentSetting('skills/external-subagent-extra/SKILL.md'), undefined);
   assert.equal(optionalComponentSetting('rules/other.md'), undefined);
@@ -423,17 +423,22 @@ test('install and settings changes keep pristine optional files and a receipt fo
       const enabled = settings.get()[key];
       const optEntry = receipt.optionalFiles.find(file => file.path === path);
       assert.ok(optEntry, path);
-      if (path !== 'hooks.json') {
-        const bundled = bundle.files.find(file => file.path === path);
-        assert.deepEqual(optEntry, { path, sha256: bundled.sha256 });
-      }
+      const bundled = bundle.files.find(file => file.path === path);
+      assert.deepEqual(optEntry, { path, sha256: bundled.sha256 });
       assert.equal(existsSync(join(s.paths.installed, path)), enabled, path);
       assert.equal(receipt.files.some(file => file.path === path), enabled, path);
       assert.equal(sha256(readFileSync(join(s.paths.data, 'optional-components', optEntry.sha256))), optEntry.sha256);
     }
+    assert.equal(receipt.optionalFiles.some(file => file.path === 'hooks.json'), false);
+    assert.equal(receipt.files.some(file => file.path === 'hooks.json'), true);
+    const hooks = JSON.parse(readFileSync(join(s.paths.installed, 'hooks.json'), 'utf8'));
+    assert.equal(hooks['agy-powertools/cache-guard']?.enabled, true);
+    assert.equal(hooks['agy-powertools-telemetry']?.enabled, false);
+    assert.equal(hooks['agy-powertools/external-wakeup']?.enabled, Boolean(settings.get().externalSubagents));
   }
   await installPlugin({ bundle, home: s.home, stop: noopStop });
   check();
+  assert.equal(existsSync(join(s.paths.installed, 'hooks.json')), true);
   assert.equal(existsSync(join(s.paths.installed, 'skills', 'external-subagent')), false);
   await sync(() => settings.set({ externalSubagents: true, responseBranch: false }));
   check();
@@ -442,7 +447,7 @@ test('install and settings changes keep pristine optional files and a receipt fo
   check();
 });
 
-test('Issue #757: legacy receipts migrate hooks.json into optionalFiles and disable it when externalSubagents is off', async t => {
+test('legacy receipts migrate hooks.json out of optionalFiles without deleting cache-guard hooks', async t => {
   const s = createSandbox();
   t.after(s.clean);
   const settings = createSettingsStore(s.paths.data);
@@ -450,23 +455,35 @@ test('Issue #757: legacy receipts migrate hooks.json into optionalFiles and disa
   const sync = (update, opts) => updateInstalledComponentSettings({ home: s.home, pluginDir: s.paths.installed, dataDir: s.paths.data }, settings, update, opts);
   settings.set({ externalSubagents: true });
   await installPlugin({ bundle, home: s.home, stop: noopStop });
-  // Simulate a pre-#757 receipt that already tracked 3 optionalFiles while hooks.json remained in files.
   const receipt = JSON.parse(readFileSync(receiptPath, 'utf8'));
   const hooksFile = receipt.files.find(file => file.path === 'hooks.json');
   assert.ok(hooksFile);
-  receipt.optionalFiles = receipt.optionalFiles.filter(file => file.path !== 'hooks.json');
+  const hooksBytes = readFileSync(join(s.paths.installed, 'hooks.json'));
+
+  const cachePath = join(s.paths.data, 'optional-components', hooksFile.sha256);
+  mkdirSync(join(s.paths.data, 'optional-components'), { recursive: true });
+  writeFileSync(cachePath, hooksBytes);
+  receipt.files = receipt.files.filter(file => file.path !== 'hooks.json');
+  receipt.optionalFiles.push(hooksFile);
   atomicJson(receiptPath, receipt);
+  rmSync(join(s.paths.installed, 'hooks.json'));
   settings.set({ externalSubagents: false });
 
   await sync(() => settings.get(), { legacyOnly: true });
-  assert.equal(existsSync(join(s.paths.installed, 'hooks.json')), false);
+  assert.equal(existsSync(join(s.paths.installed, 'hooks.json')), true);
+  const restored = JSON.parse(readFileSync(join(s.paths.installed, 'hooks.json'), 'utf8'));
+  assert.equal(restored['agy-powertools/cache-guard']?.enabled, true);
+  assert.equal(restored['agy-powertools/external-wakeup']?.enabled, false);
   const migrated = JSON.parse(readFileSync(receiptPath, 'utf8'));
-  assert.deepEqual(migrated.optionalFiles.find(file => file.path === 'hooks.json'), hooksFile);
-  assert.equal(migrated.files.some(file => file.path === 'hooks.json'), false);
+  assert.equal(migrated.optionalFiles.some(file => file.path === 'hooks.json'), false);
+  const migratedHooks = migrated.files.find(file => file.path === 'hooks.json');
+  assert.ok(migratedHooks);
+  assert.equal(migratedHooks.sha256, sha256(readFileSync(join(s.paths.installed, 'hooks.json'))));
 
   await sync(() => settings.set({ externalSubagents: true }));
-  assert.equal(existsSync(join(s.paths.installed, 'hooks.json')), true);
-  assert.equal(sha256(readFileSync(join(s.paths.installed, 'hooks.json'))), hooksFile.sha256);
+  const enabled = JSON.parse(readFileSync(join(s.paths.installed, 'hooks.json'), 'utf8'));
+  assert.equal(enabled['agy-powertools/cache-guard']?.enabled, true);
+  assert.equal(enabled['agy-powertools/external-wakeup']?.enabled, true);
 });
 
 test('checkout and worktree destinations keep source files during install and live synchronization', async t => {
@@ -510,4 +527,25 @@ test('Wave 4 Claude bridge, companion mods registry/docs, and locale modules are
   }
   const updateMgrSrc = readFileSync(join(repoRoot, 'lib', 'update-manager.mjs'), 'utf8');
   assert.ok(updateMgrSrc.includes("'locales/wave4'"), 'update-manager.mjs must bootstrap locales/wave4');
+});
+
+test('cache guard modules and hook script are required in release archives and update bootstrap', () => {
+  const cacheRequired = [
+    'lib/cache-session-state.mjs',
+    'lib/idle-wakeup-guard.mjs',
+    'lib/cache-attribution.mjs',
+    'lib/cache-keepalive.mjs',
+    'scripts/cache-guard-hook.mjs'
+  ];
+  for (const path of cacheRequired) {
+    assert(bundle.files.some(file => file.path === path), `bundle must include ${path}`);
+    const files = bundle.files.filter(file => file.path !== path);
+    assert.throws(() => validatePackage({ ...bundle, files }), error => error.message.includes(path));
+  }
+  const updateMgrSrc = readFileSync(join(repoRoot, 'lib', 'update-manager.mjs'), 'utf8');
+  for (const name of ['cache-session-state', 'idle-wakeup-guard', 'cache-attribution', 'cache-keepalive']) {
+    assert.ok(updateMgrSrc.includes(`'${name}'`), `update-manager.mjs must bootstrap ${name}`);
+  }
+  const hooks = JSON.parse(readFileSync(join(repoRoot, 'hooks.json'), 'utf8'));
+  assert.equal(hooks['agy-powertools/cache-guard']?.enabled, true);
 });

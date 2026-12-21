@@ -592,8 +592,11 @@ test('verified update installs in a sandbox; bad downloads leave the existing ve
     const receipt = JSON.parse(readFileSync(join(s.paths.installed, '.agy-install.json'), 'utf8'));
     for (const file of receipt.files) assert.equal(sha256(readFileSync(join(s.paths.installed, file.path))), file.sha256);
     for (const file of receipt.optionalFiles) assert.equal(existsSync(join(s.paths.installed, file.path)), false);
-    assert.equal(receipt.optionalFiles.length, 4);
-    assert.equal(existsSync(join(s.paths.installed, 'hooks.json')), false);
+    assert.equal(receipt.optionalFiles.length, 3);
+    assert.equal(existsSync(join(s.paths.installed, 'hooks.json')), true);
+    const installedHooks = JSON.parse(readFileSync(join(s.paths.installed, 'hooks.json'), 'utf8'));
+    assert.equal(installedHooks['agy-powertools/cache-guard']?.enabled, true);
+    assert.equal(installedHooks['agy-powertools/external-wakeup']?.enabled, false);
     assert.equal(existsSync(join(s.paths.installed, 'rules', 'AGENTS.md')), false);
     mkdirSync(job,{recursive:true});await assert.rejects(()=>runUpdateJob({...plan,asset:{...plan.asset,sha256:'0'.repeat(64)}},{fetcher:async()=>new Response(bytes),verify:async()=>{throw Error('should not install');}}),/校验/);assert.equal(JSON.parse(readFileSync(join(s.paths.installed,'plugin.json'))).version,newer.version);
   }finally{s.clean();}
