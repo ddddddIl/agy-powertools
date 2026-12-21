@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Readable } from 'node:stream';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { open } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { runInNewContext } from 'node:vm';
@@ -280,24 +281,28 @@ test('state observation records real request timestamps and resets round count o
   assert.equal(secondPersisted.lastRequestTs, Date.parse('2026-12-01T10:02:07Z'));
 });
 
-async function startHost(t, { dataDir, settingsState, parseSessionData, sendKeepalivePrompt, keepaliveTickMs = 50 }) {
+async function startHost(t, { dataDir, settingsState, parseSessionData, sendKeepalivePrompt, keepaliveTickMs = 50, env = {}, onStatus }) {
   const portFile = join(dataDir, 'DevToolsActivePort');
   writeFileSync(portFile, '54999');
   const target = { id: 'hub', type: 'page', url: origin, title: 'Antigravity', webSocketDebuggerUrl: 'ws://127.0.0.1:54999/devtools/page/hub' };
   t.mock.method(globalThis, 'fetch', async () => ({ json: async () => [target] }));
   const replies = new Map();
+  const statuses = [];
   let receive;
   let seq = 0;
   const host = startNativeIntegration({
     dataDir,
     portFile,
     wsl: false,
-    env: {},
+    env,
     parseSessionData: parseSessionData || (() => ({})),
     settings: makeSettings(settingsState),
     sendKeepalivePrompt,
     keepaliveTickMs,
-    onStatus() {},
+    onStatus: message => {
+      statuses.push(String(message));
+      onStatus?.(message);
+    },
     discover: async () => [],
     titleRenamer: { sync() {}, stop() {}, async pollOnce() { return { ok: true, renamed: 0 }; } },
     connect: async () => ({
@@ -335,8 +340,77 @@ async function startHost(t, { dataDir, settingsState, parseSessionData, sendKeep
     });
     return replies.get(id);
   };
-  return { host, rpc };
+  return { host, rpc, statuses };
 }
+
+test('safetyMonitor.status RPC is independent of includeSafetyMonitor and skips scans when disabled', async t => {
+  const home = makeDir(t);
+  const dataDir = makeDir(t);
+  const app = join(home, 'app');
+  const logs = join(app, 'logs');
+  mkdirSync(logs, { recursive: true });
+  const logPath = join(logs, 'language_server.log');
+  const now = new Date();
+  const two = value => String(value).padStart(2, '0');
+  const stamp = `${two(now.getMonth() + 1)}${two(now.getDate())} ${two(now.getHours())}:${two(now.getMinutes())}:${two(now.getSeconds())}.000000`;
+  const line = message => `I${stamp} llm_monitor.go:89] ${message}`;
+  writeFileSync(logPath, [
+    line('Monitor agy_tool_safety FINISHED: triggered=true, reason="unsupported_tool: demo", duration=1ms'),
+    line('LLM Monitor sir_flash_lite: Calling LLM (model: MODEL_TIER_FLASH_LITE)')
+  ].join('\n') + '\n');
+  const probe = await open(logPath);
+  const prototype = Object.getPrototypeOf(probe);
+  await probe.close();
+  const realRead = prototype.read;
+  const reads = t.mock.method(prototype, 'read', function (...args) {
+    return realRead.apply(this, args);
+  });
+
+  const settingsState = {
+    enabled: true,
+    includeCliUsage: false,
+    includeSafetyMonitor: false,
+    safetyMonitorEnabled: true
+  };
+  const { host, rpc } = await startHost(t, {
+    dataDir,
+    settingsState,
+    parseSessionData: () => ({ steps: [] }),
+    env: { ANTIGRAVITY_USER_DATA_DIR: app, HOME: home, USERPROFILE: home }
+  });
+
+  const status = await rpc('safetyMonitor.status');
+  assert.equal(status.ok, true);
+  assert.equal(status.enabled, true);
+  assert.equal(status.parseStatus, 'ok');
+  assert.deepEqual(Object.keys(status.sources).sort(), [
+    'filesScanned', 'incomplete', 'logFound', 'mainLogFound', 'recognizedLines', 'unmatchedLines'
+  ]);
+  assert.ok(Array.isArray(status.recentEvents));
+  assert.ok(status.lastEventAt > 0);
+  assert.ok(status.sources.filesScanned >= 1);
+  assert.equal(status.sources.logFound, true);
+  assert.equal(status.rolling5h.stage2.calls, 1);
+  assert.equal(status.weekly.stage3.skipped, 0);
+  assert.ok(reads.mock.callCount() > 0);
+
+  const http = await invokeHandler(host.cacheGuard.handleHttpRequest, fakeRequest('GET', '/api/safety-monitor/status'));
+  assert.equal(http.status, 200);
+  assert.equal(http.json.enabled, true);
+  assert.equal(http.json.parseStatus, 'ok');
+
+  settingsState.safetyMonitorEnabled = false;
+  reads.mock.resetCalls();
+  const disabled = await rpc('safetyMonitor.status');
+  assert.equal(disabled.ok, true);
+  assert.equal(disabled.enabled, false);
+  assert.equal(disabled.parseStatus, 'disabled');
+  assert.deepEqual(disabled.recentEvents, []);
+  assert.equal(disabled.lastEventAt, 0);
+  assert.equal(disabled.rolling5h, null);
+  assert.equal(disabled.weekly, null);
+  assert.equal(reads.mock.callCount(), 0);
+});
 
 test('host RPC cacheGuard.state/override/reset share session state and HTTP handler', async t => {
   const dataDir = makeDir(t);
@@ -499,6 +573,10 @@ test('keepalive scheduler sends through injected local sender and never records 
   assert.equal(persisted.lastUserAnchor, 'user-anchor-1');
   assert.notEqual(persisted.lastUserAnchor, persisted.lastKeepaliveTs);
 
+  const afterSend = await rpc('cacheGuard.state', { conversationId: 'conv-keep' });
+  assert.equal(afterSend.lastKeepaliveResult.ok, true);
+  assert.ok(afterSend.lastKeepaliveResult.at > 0);
+
   await host();
 });
 
@@ -531,7 +609,7 @@ test('keepalive degrades safely when no local session sender is available', asyn
     cacheAutoKeepaliveLeadSec: 60,
     cacheAutoKeepaliveMinTokens: 0
   };
-  const { host, rpc } = await startHost(t, {
+  const { host, rpc, statuses } = await startHost(t, {
     dataDir,
     settingsState,
     parseSessionData: id => ({ conversationId: id, contextWindow: { usedTokens: 500 }, steps: [] }),
@@ -539,6 +617,7 @@ test('keepalive degrades safely when no local session sender is available', asyn
   });
   const state = await rpc('cacheGuard.state', { conversationId: 'conv-no-sender' });
   assert.equal(state.ok, true);
+  assert.equal(state.lastKeepaliveResult, null);
   const results = await host.cacheGuard.tickKeepalive();
   assert.equal(results.length, 1);
   assert.equal(results[0].sent, false);
@@ -549,5 +628,74 @@ test('keepalive degrades safely when no local session sender is available', asyn
   assert.equal(persisted.totalUsed, 0);
   const stillAlive = await rpc('cacheGuard.state', { conversationId: 'conv-no-sender' });
   assert.equal(stillAlive.ok, true);
+  assert.equal(stillAlive.lastKeepaliveResult.ok, false);
+  assert.equal(stillAlive.lastKeepaliveResult.code, 'KEEPALIVE_SEND_UNAVAILABLE');
+  assert.ok(stillAlive.lastKeepaliveResult.at > 0);
+  assert.ok(stillAlive.lastKeepaliveResult.message.includes('发送函数'));
+  const failureLogs = statuses.filter(line => line.includes('自动续温发送失败') && line.includes('conv-no-sender'));
+  assert.equal(failureLogs.length, 1);
+  await host.cacheGuard.tickKeepalive();
+  await host.cacheGuard.tickKeepalive();
+  const throttledLogs = statuses.filter(line => line.includes('自动续温发送失败') && line.includes('conv-no-sender'));
+  assert.equal(throttledLogs.length, 1);
+  await host();
+});
+
+test('keepalive sender failure updates lastKeepaliveResult and throttles logs per error code', async t => {
+  const dataDir = makeDir(t);
+  const now = Date.now();
+  const statePath = join(dataDir, 'cache-session-state.json');
+  saveCacheSessionStore({
+    version: 1,
+    sessions: {
+      'conv-fail': {
+        override: true,
+        enabled: true,
+        maxCount: 2,
+        roundUsed: 0,
+        totalUsed: 0,
+        lastUserAnchor: null,
+        lastRequestTs: now - 280_000,
+        idleBlockedCount: 0,
+        idleSavedTokens: 0
+      }
+    }
+  }, statePath);
+  const settingsState = {
+    enabled: true,
+    cacheTtlMinutes: 5,
+    cacheAutoKeepalive: true,
+    cacheAutoKeepaliveMaxCount: 1,
+    cacheAutoKeepaliveLeadSec: 60,
+    cacheAutoKeepaliveMinTokens: 0
+  };
+  let failureCode = 'AGENTAPI_FAILED';
+  const { host, rpc, statuses } = await startHost(t, {
+    dataDir,
+    settingsState,
+    parseSessionData: id => ({ conversationId: id, contextWindow: { usedTokens: 500 }, steps: [] }),
+    sendKeepalivePrompt: async () => ({ ok: false, code: failureCode, error: 'agentapi send-message failed (1)' }),
+    keepaliveTickMs: 10_000
+  });
+  assert.equal((await rpc('cacheGuard.state', { conversationId: 'conv-fail' })).lastKeepaliveResult, null);
+  const failed = await host.cacheGuard.tickKeepalive();
+  assert.equal(failed[0].sent, false);
+  assert.equal(failed[0].error?.code, 'AGENTAPI_FAILED');
+  const firstState = await rpc('cacheGuard.state', { conversationId: 'conv-fail' });
+  assert.equal(firstState.lastKeepaliveResult.ok, false);
+  assert.equal(firstState.lastKeepaliveResult.code, 'AGENTAPI_FAILED');
+  assert.equal(firstState.lastKeepaliveResult.message, 'agentapi send-message failed (1)');
+  assert.ok(firstState.lastKeepaliveResult.at > 0);
+  await host.cacheGuard.tickKeepalive();
+  const sameCodeLogs = statuses.filter(line => line.includes('自动续温发送失败') && line.includes('AGENTAPI_FAILED'));
+  assert.equal(sameCodeLogs.length, 1);
+
+  failureCode = 'AGENTAPI_NOT_STARTED';
+  const failedAgain = await host.cacheGuard.tickKeepalive();
+  assert.equal(failedAgain[0].error?.code, 'AGENTAPI_NOT_STARTED');
+  const nextState = await rpc('cacheGuard.state', { conversationId: 'conv-fail' });
+  assert.equal(nextState.lastKeepaliveResult.code, 'AGENTAPI_NOT_STARTED');
+  const distinctLogs = statuses.filter(line => line.includes('自动续温发送失败') && line.includes('AGENTAPI_NOT_STARTED'));
+  assert.equal(distinctLogs.length, 1);
   await host();
 });

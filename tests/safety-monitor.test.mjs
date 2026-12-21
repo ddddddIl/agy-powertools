@@ -176,6 +176,114 @@ test('anchors timestamps across the year boundary and reports capped history by 
   assert.equal(after.incomplete, false);
 });
 
+test('reports diagnosed parse status when no log file exists', async t => {
+  const { logs, summary } = await fixture(t);
+  const empty = await summary();
+  assert.equal(empty.parseStatus, 'not_detected');
+  assert.deepEqual(empty.sources, {
+    filesScanned: 0, logFound: false, mainLogFound: false,
+    recognizedLines: 0, unmatchedLines: 0, incomplete: false
+  });
+  assert.deepEqual(empty.recentEvents, []);
+  assert.equal(empty.lastEventAt, 0);
+  assert.equal(empty.status, 'no_logs');
+  await rm(logs, { recursive: true, force: true });
+  const missing = await summary();
+  assert.equal(missing.parseStatus, 'not_detected');
+  assert.equal(missing.sources.logFound, false);
+  assert.equal(missing.rolling5h.status, 'no_logs');
+  assert.equal(missing.weekly.status, 'no_logs');
+});
+
+test('reports no_safety_events when logs exist without safety lines', async t => {
+  const { write, summary } = await fixture(t);
+  await write(lines(go('Not a monitor event'), 'plain text without header'));
+  const result = await summary();
+  assert.equal(result.parseStatus, 'no_safety_events');
+  assert.equal(result.status, 'no_events');
+  assert.deepEqual(result.sources, {
+    filesScanned: 1, logFound: true, mainLogFound: false,
+    recognizedLines: 0, unmatchedLines: 2, incomplete: false
+  });
+  assert.deepEqual(result.recentEvents, []);
+  assert.equal(result.lastEventAt, 0);
+});
+
+test('reports ok with scanned sources, redacted recent events and last event time', async t => {
+  const { logs, write, summary } = await fixture(t);
+  await writeFile(join(logs, 'main.log'), 'boot\n');
+  await write(lines(
+    go(stage1('unknown_command'), { time: '1203 16:25:11.000000' }),
+    go(call2, { time: '1203 16:25:11.500000' }),
+    go('Monitor severe_internal_risks_agy SKIPPED', { time: '1203 16:25:12.000000' }),
+    go(call3, { thread: 77, time: '1203 16:25:13.000000' }),
+    go('RESOURCE_EXHAUSTED (code 429)', { thread: 77, time: '1203 16:25:13.100000' })
+  ));
+  const result = await summary();
+  assert.equal(result.parseStatus, 'ok');
+  assert.equal(result.sources.filesScanned, 1);
+  assert.equal(result.sources.logFound, true);
+  assert.equal(result.sources.mainLogFound, true);
+  assert.equal(result.sources.recognizedLines, 5);
+  assert.equal(result.sources.unmatchedLines, 0);
+  assert.equal(result.sources.incomplete, false);
+  const at = (seconds, ms = 0) => +new Date(2026, 11, 3, 16, 25, seconds, ms);
+  assert.equal(result.lastEventAt, at(13));
+  assert.deepEqual(result.recentEvents, [
+    { at: at(13), monitor: 'severe_internal_risks_agy', stage: 'stage3', kind: 'call', rateLimited: true },
+    { at: at(12), monitor: 'severe_internal_risks_agy', stage: 'stage3', kind: 'skipped' },
+    { at: at(11, 500), monitor: 'sir_flash_lite', stage: 'stage2', kind: 'call', rateLimited: false },
+    { at: at(11), monitor: 'agy_tool_safety', stage: 'stage1', kind: 'trigger', reason: 'unknown_command' }
+  ]);
+  assert.equal(result.stage2.calls, 1);
+  assert.equal(result.stage3.calls, 1);
+  assert.equal(result.stage3.skipped, 1);
+  assert.equal(result.rolling5h.stage2.calls, 1);
+  assert.equal(result.weekly.stage3.calls, 1);
+});
+
+test('redacts sensitive fields and caps recent events at twenty', async t => {
+  const { write, summary } = await fixture(t);
+  const many = Array.from({ length: 25 }, (_, i) =>
+    go(stage1('unknown_command'), { time: `1203 16:25:${String(i).padStart(2, '0')}.000000` })
+  );
+  await write(lines(...many, go(stage1('unsupported_tool: sk-abcdefghijklmnopq'), { time: '1203 16:26:00.000000' })));
+  const result = await summary();
+  assert.equal(result.parseStatus, 'ok');
+  assert.equal(result.sources.recognizedLines, 26);
+  assert.equal(result.recentEvents.length, 20);
+  assert.equal(result.recentEvents[0].tool, '[REDACTED_SECRET]');
+  assert.equal(result.recentEvents[0].reason, 'unsupported_tool');
+  assert.equal(JSON.stringify(result.recentEvents).includes('sk-abcdefghijklmnopq'), false);
+  assert.ok(result.recentEvents.every((event, i, list) => i === 0 || list[i - 1].at >= event.at));
+  assert.equal(result.lastEventAt, +new Date(2026, 11, 3, 16, 26));
+});
+
+test('updates recognized lines and recent events after an incremental append', async t => {
+  const { desktop, write, summary } = await fixture(t);
+  await write(lines(go(stage1('unknown_command'), { time: '1203 16:25:11.000000' })));
+  const first = await summary();
+  assert.equal(first.parseStatus, 'ok');
+  assert.equal(first.sources.recognizedLines, 1);
+  assert.equal(first.sources.unmatchedLines, 0);
+  assert.equal(first.recentEvents.length, 1);
+  assert.equal(first.lastEventAt, +new Date(2026, 11, 3, 16, 25, 11));
+  await appendFile(desktop, lines(
+    go('Not a monitor event', { time: '1203 16:25:12.000000' }),
+    go(call2, { time: '1203 16:25:13.000000' })
+  ));
+  const after = await summary();
+  assert.equal(after.parseStatus, 'ok');
+  assert.equal(after.sources.recognizedLines, 2);
+  assert.equal(after.sources.unmatchedLines, 1);
+  assert.equal(after.recentEvents.length, 2);
+  assert.equal(after.recentEvents[0].kind, 'call');
+  assert.equal(after.recentEvents[0].stage, 'stage2');
+  assert.equal(after.recentEvents[1].kind, 'trigger');
+  assert.equal(after.recentEvents[1].reason, 'unknown_command');
+  assert.equal(after.lastEventAt, +new Date(2026, 11, 3, 16, 25, 13));
+});
+
 test('synthetic request snapshots are immutable and only assign unambiguous trigger metadata', async t => {
   const { write, requests } = await fixture(t);
   await write(lines(

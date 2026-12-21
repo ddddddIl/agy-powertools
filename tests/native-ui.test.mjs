@@ -21526,7 +21526,7 @@ test('C3 cache guard UI: countdown ring beside context, attribution causes, sour
   p.context.__agyPowertools.dispose();
 });
 
-async function mountCacheGuardUi({ language = 'zh-CN', globalMaxCount = 1 } = {}) {
+async function mountCacheGuardUi({ language = 'zh-CN', globalMaxCount = 1, cacheStateOverrides = {}, i18n = null } = {}) {
   const p = page(true);
   p.context.location.pathname = '/c/conv-c3';
   const intervals = [];
@@ -21627,6 +21627,7 @@ async function mountCacheGuardUi({ language = 'zh-CN', globalMaxCount = 1 } = {}
       byCauseHint: { ttl_idle_expiry: '上一轮间隔 6 分 12 秒，超过当前 5 分钟有效期' }
     }
   };
+  Object.assign(cacheState, cacheStateOverrides);
   p.context.__agyPowertoolsHost = raw => {
     const req = JSON.parse(raw);
     if (req.method.startsWith('cacheGuard.')) {
@@ -21644,6 +21645,7 @@ async function mountCacheGuardUi({ language = 'zh-CN', globalMaxCount = 1 } = {}
       else p.context.__agyPowertoolsReceive(req.id, { ok: true });
     });
   };
+  if (i18n) p.context.__agyI18n = i18n;
 
   vm.runInContext(source, p.context);
   await new Promise(r => setTimeout(r, 30));
@@ -21747,4 +21749,71 @@ test('C3 cache guard: English copy uses plural times for max counts above one', 
   assert.ok(cardText.includes('Global default: On (3 times)'));
   assert.ok(cardText.includes('Total 4 times'));
   ui.p.context.__agyPowertools.dispose();
+});
+
+test('C3 cache guard: global default prefix is translated with a static key', async () => {
+  const pack = getLocalePack('fr');
+  const seen = [];
+  const i18n = {
+    t: value => pack.uiEntries[value] || value,
+    uiText: (zh, en, language) => {
+      seen.push(en);
+      if (language === 'zh-CN') return zh;
+      if (language === 'zh-TW') return toZhTw(zh);
+      return pack.uiEntries[en] || en;
+    }
+  };
+  const ui = await mountCacheGuardUi({ language: 'fr', i18n });
+  const tree = ui.openCard();
+  const cardNode = ui.findById(tree, 'agy-cache-card');
+  const note = ui.collectText(ui.findById(cardNode, 'agy-cache-source-note'));
+  assert.ok(note.startsWith('Par défaut global : '));
+  assert.ok(note.includes('fois'));
+  assert.equal(ui.collectText(cardNode).includes('Global default:'), false);
+  assert.ok(seen.includes('Global default: '));
+  assert.equal(seen.some(value => value.startsWith('Global default: On')), false);
+  ui.p.context.__agyPowertools.dispose();
+});
+
+test('C3 cache guard: blocked idle wake-ups and failed auto refresh are surfaced in the card', async () => {
+  const ui = await mountCacheGuardUi({
+    cacheStateOverrides: {
+      idleBlockedCount: 2,
+      idleSavedTokens: 12500,
+      lastKeepaliveResult: { ok: false, at: 1_800_000_000_000, code: 'KEEPALIVE_SEND_UNAVAILABLE', message: '本地会话发送不可用' }
+    }
+  });
+  let tree = ui.renderStats();
+  let cardNode = ui.findById(tree, 'agy-cache-card');
+  const idle = ui.findById(cardNode, 'agy-cache-idle-blocked');
+  assert.ok(idle);
+  assert.ok(ui.collectText(idle).includes('已拦截空闲唤醒 2 次'));
+  assert.equal(idle.props['data-saved-tokens'], '12500');
+  assert.ok(idle.props.title.includes('估算已节省约'));
+  assert.ok(idle.props.title.includes('12.5k'));
+  assert.ok(idle.props.title.includes('上下文用量'));
+  assert.equal(idle.props['data-pt-tip'], idle.props.title);
+  assert.equal(ui.findById(cardNode, 'agy-cache-keepalive-error'), undefined);
+
+  tree = ui.openCard();
+  cardNode = ui.findById(tree, 'agy-cache-card');
+  const failed = ui.findById(cardNode, 'agy-cache-keepalive-error');
+  assert.ok(failed);
+  const failedText = ui.collectText(failed);
+  assert.ok(failedText.includes('最近一次续温未成功：'));
+  assert.ok(failedText.includes('发送续温请求失败'));
+  assert.equal(failed.props.style.color, 'var(--warning)');
+  ui.p.context.__agyPowertools.dispose();
+
+  const okUi = await mountCacheGuardUi({
+    cacheStateOverrides: {
+      idleBlockedCount: 0,
+      lastKeepaliveResult: { ok: true }
+    }
+  });
+  const okTree = okUi.openCard();
+  const okCard = okUi.findById(okTree, 'agy-cache-card');
+  assert.equal(okUi.findById(okCard, 'agy-cache-idle-blocked'), undefined);
+  assert.equal(okUi.findById(okCard, 'agy-cache-keepalive-error'), undefined);
+  okUi.p.context.__agyPowertools.dispose();
 });

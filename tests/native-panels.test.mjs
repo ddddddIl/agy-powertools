@@ -5,7 +5,7 @@ import vm from 'node:vm';
 import { DEFAULT_SETTINGS } from '../lib/settings.mjs';
 import { getLocalePack, SUPPORTED_LANGUAGES } from '../lib/locales/index.mjs';
 
-function createSettingsUi(optionOverrides = {}) {
+function createSettingsUi(optionOverrides = {}, envOverrides = {}) {
   const componentStates = new Map();
   let activeComponent = 'settings';
   let hookIdx = 0;
@@ -91,7 +91,7 @@ function createSettingsUi(optionOverrides = {}) {
     estimates: () => [],
     subscribe: () => () => {},
     revision: () => 0,
-    request: () => Promise.resolve({ status: 'idle' }),
+    request: envOverrides.request || (() => Promise.resolve({ status: 'idle' })),
     change: patch => { changes.push({ ...patch }); Object.assign(currentOpts, patch); return Promise.resolve(); },
     loadDashboard: () => Promise.resolve(null),
     loadAccounts: () => Promise.resolve({ accounts: [], activeId: '' }),
@@ -175,7 +175,19 @@ function createSettingsUi(optionOverrides = {}) {
     }
     return '';
   }
-  return { currentOpts, changes, renderSettings, find, collectText };
+  function findAll(node, id, acc = []) {
+    if (!node || typeof node !== 'object') return acc;
+    if (Array.isArray(node)) {
+      for (const item of node) findAll(item, id, acc);
+      return acc;
+    }
+    if (node.props?.['data-testid'] === id) acc.push(node);
+    for (const value of [...(Array.isArray(node.children) ? node.children : [node.children]), node.props?.label, node.props?.rightElement, node.props?.headerRight]) {
+      findAll(value, id, acc);
+    }
+    return acc;
+  }
+  return { currentOpts, changes, renderSettings, find, findAll, collectText };
 }
 
 test('features cache guard group renders all five global settings after telemetry and chat sections', () => {
@@ -184,9 +196,17 @@ test('features cache guard group renders all five global settings after telemetr
   ui.find(tree, 'agy-settings-cat-features').props.onClick();
   tree = ui.renderSettings();
   const text = ui.collectText(tree);
-  const telemetry = text.indexOf('统计与进度');
-  const chat = text.indexOf('会话增强');
-  const guard = text.indexOf('缓存与后台保护');
+  const sectionTitles = [];
+  const walkSections = node => {
+    if (!node || typeof node !== 'object') return;
+    if (Array.isArray(node)) { for (const item of node) walkSections(item); return; }
+    if (node.type === 'section' && typeof node.props?.title === 'string') sectionTitles.push(node.props.title);
+    walkSections(node.children);
+  };
+  walkSections(tree);
+  const telemetry = sectionTitles.indexOf('统计与进度');
+  const chat = sectionTitles.indexOf('会话增强');
+  const guard = sectionTitles.indexOf('缓存与后台保护');
   assert.ok(telemetry >= 0 && chat > telemetry && guard > chat, 'cache guard group follows telemetry and chat groups');
   for (const key of ['cacheTtlMinutes', 'cacheAutoKeepalive', 'idleWakeupGuard', 'daemonAutoPromote', 'safetyMonitorEnabled']) {
     assert.ok(ui.find(tree, `agy-setting-row-${key}`), `missing row ${key}`);
@@ -277,6 +297,144 @@ test('cache guard sub-items expand, accept valid values, and reset to defaults',
   });
 });
 
+test('cache guard sub-items only expand under their parent conditions', () => {
+  const openGuard = overrides => {
+    const ui = createSettingsUi(overrides);
+    let tree = ui.renderSettings();
+    ui.find(tree, 'agy-settings-cat-features').props.onClick();
+    return { ui, tree: ui.renderSettings() };
+  };
+  const block = openGuard({ idleWakeupGuard: 'block' });
+  assert.ok(block.ui.find(block.tree, 'agy-setting-row-idleWakeupNotify'));
+  for (const value of ['off', 'record']) {
+    const { ui, tree } = openGuard({ idleWakeupGuard: value });
+    assert.equal(ui.find(tree, 'agy-setting-row-idleWakeupNotify'), null, `notify must hide for ${value}`);
+  }
+  const promoted = openGuard({ daemonAutoPromote: true });
+  assert.ok(promoted.ui.find(promoted.tree, 'agy-setting-row-daemonAutoPromoteMinTimeoutSec'));
+  const disabled = openGuard({ daemonAutoPromote: false });
+  assert.equal(disabled.ui.find(disabled.tree, 'agy-setting-row-daemonAutoPromoteMinTimeoutSec'), null);
+});
+
+test('safety monitor panel shows disabled copy, status labels, stats, and sorted recent checks', async () => {
+  const disabledUi = createSettingsUi({ safetyMonitorEnabled: false });
+  let disabledTree = disabledUi.renderSettings();
+  disabledUi.find(disabledTree, 'agy-settings-cat-features').props.onClick();
+  disabledTree = disabledUi.renderSettings();
+  assert.ok(disabledUi.collectText(disabledUi.find(disabledTree, 'agy-safety-monitor-disabled')).includes('已关闭，后台安检监测已停止'));
+  assert.equal(disabledUi.find(disabledTree, 'agy-safety-monitor-expand'), null);
+  assert.equal(disabledUi.find(disabledTree, 'agy-safety-monitor-refresh'), null);
+
+  const now = 1_800_000_000_000;
+  const requests = [];
+  const recent = Array.from({ length: 12 }, (_, index) => ({
+    at: now - (12 - index) * 60_000,
+    monitor: index >= 10 ? 'severe_internal_risks_agy' : (index === 9 ? 'agy_tool_safety' : 'sir_flash_lite'),
+    stage: index >= 10 ? 'stage3' : (index === 9 ? 'stage1' : 'stage2'),
+    kind: index === 11 ? 'skipped' : index === 9 ? 'trigger' : 'call',
+    rateLimited: index === 10
+  }));
+  const ui = createSettingsUi({}, {
+    request: method => {
+      requests.push(method);
+      return Promise.resolve({
+        ok: true,
+        enabled: true,
+        parseStatus: 'ok',
+        sources: { filesScanned: 4, logFound: true, mainLogFound: true, recognizedLines: 12, unmatchedLines: 0, incomplete: false },
+        recentEvents: recent,
+        lastEventAt: now,
+        rolling5h: {
+          status: 'ok',
+          stage2: { calls: 8, rateLimited: 1, skipped: 0 },
+          stage3: { calls: 3, rateLimited: 1, skipped: 0 },
+          attributable429: 2
+        },
+        weekly: null
+      });
+    }
+  });
+  let tree = ui.renderSettings();
+  ui.find(tree, 'agy-settings-cat-features').props.onClick();
+  tree = ui.renderSettings();
+  assert.equal(ui.find(tree, 'agy-safety-monitor-expand').props['aria-expanded'], 'false');
+  assert.equal(ui.find(tree, 'agy-safety-monitor-details'), null);
+  assert.equal(requests.length, 0);
+  ui.find(tree, 'agy-safety-monitor-expand').props.onClick();
+  tree = ui.renderSettings();
+  assert.ok(ui.collectText(ui.find(tree, 'agy-safety-monitor-status')).includes('正在读取检测状态…'));
+  await new Promise(resolve => setTimeout(resolve, 0));
+  tree = ui.renderSettings();
+  assert.deepEqual(requests, ['safetyMonitor.status']);
+  assert.ok(ui.collectText(ui.find(tree, 'agy-safety-monitor-status')).includes('运行正常'));
+  assert.ok(ui.collectText(ui.find(tree, 'agy-safety-monitor-expand')).includes('收起检测状态'));
+  const stats = ui.collectText(ui.find(tree, 'agy-safety-monitor-stats'));
+  for (const part of ['已扫描文件 4', '识别记录 12', '近 5 小时快速检查 8', '深度审核 3', '限流次数 2']) {
+    assert.ok(stats.includes(part), `missing stat ${part}`);
+  }
+  assert.equal(ui.find(tree, 'agy-safety-monitor-stat-rate').props['data-warning'], 'true');
+  assert.equal(ui.find(tree, 'agy-safety-monitor-stat-rate').props.style.color, 'var(--warning)');
+  const items = ui.findAll(tree, 'agy-safety-monitor-recent-item');
+  assert.equal(items.length, 10, 'recent checks are capped at 10');
+  assert.equal(items[0].props['data-phase'], 'deep');
+  assert.equal(items[0].props['data-status'], 'skipped');
+  assert.ok(ui.collectText(items[0]).includes('深度审核'));
+  assert.ok(ui.collectText(items[0]).includes('已跳过'));
+  assert.equal(items[1].props['data-status'], 'rate_limited');
+  assert.ok(ui.collectText(items[1]).includes('已限流'));
+  assert.equal(items[2].props['data-status'], 'triggered');
+  assert.ok(ui.collectText(items[2]).includes('已触发'));
+  assert.equal(items[3].props['data-status'], 'ok');
+  assert.ok(ui.collectText(items[3]).includes('正常'));
+
+  ui.find(tree, 'agy-safety-monitor-refresh').props.onClick();
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.equal(requests.length, 2);
+  tree = ui.renderSettings();
+  ui.find(tree, 'agy-safety-monitor-expand').props.onClick();
+  tree = ui.renderSettings();
+  assert.equal(ui.find(tree, 'agy-safety-monitor-details'), null);
+  assert.ok(ui.collectText(ui.find(tree, 'agy-safety-monitor-expand')).includes('查看检测状态'));
+});
+
+test('safety monitor panel renders no-record, missing-log, and host-disabled statuses', async () => {
+  for (const [status, label] of [['no_safety_events', '未发现安检记录'], ['not_detected', '未找到日志'], ['disabled', '已关闭']]) {
+    const ui = createSettingsUi({}, {
+      request: () => Promise.resolve({
+        ok: true,
+        enabled: status !== 'disabled',
+        parseStatus: status,
+        sources: { filesScanned: 0, logFound: status !== 'not_detected', mainLogFound: false, recognizedLines: 0, unmatchedLines: 0, incomplete: false },
+        recentEvents: [],
+        lastEventAt: 0,
+        rolling5h: null,
+        weekly: null
+      })
+    });
+    let tree = ui.renderSettings();
+    ui.find(tree, 'agy-settings-cat-features').props.onClick();
+    tree = ui.renderSettings();
+    ui.find(tree, 'agy-safety-monitor-expand').props.onClick();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    tree = ui.renderSettings();
+    assert.ok(ui.collectText(ui.find(tree, 'agy-safety-monitor-status')).includes(label), `${status} label`);
+    assert.ok(ui.collectText(ui.find(tree, 'agy-safety-monitor-empty')).includes('暂无检测记录，运行中的对话触发安全检查后会在这里显示。'));
+  }
+});
+
+test('includeSafetyMonitor copy names the background safety checks master switch', () => {
+  const ui = createSettingsUi();
+  let tree = ui.renderSettings();
+  ui.find(tree, 'agy-settings-cat-features').props.onClick();
+  tree = ui.renderSettings();
+  const row = ui.find(tree, 'agy-setting-row-includeSafetyMonitor');
+  assert.ok(row);
+  assert.ok(ui.collectText(row).includes('后台安检监测'));
+  const visible = ui.collectText(tree);
+  assert.equal(visible.includes('language_server'), false);
+  assert.equal(visible.includes('sir_flash_lite'), false);
+});
+
 test('cache guard UI copy and overlay labels are translated in every locale pack without technical jargon', () => {
   const ui = createSettingsUi();
   let tree = ui.renderSettings();
@@ -306,7 +464,31 @@ test('cache guard UI copy and overlay labels are translated in every locale pack
     'Total warm-ups',
     'Auto warm-up in this conversation',
     'Warm-up limit',
-    'Reset to global'
+    'Reset to global',
+    'Off by default. Includes background safety-check usage in Usage and Request Events. Reading safety-check records is also controlled by the Background safety checks master switch in Cache & background protection.',
+    'Turned off. Background safety checks have stopped.',
+    'View check status',
+    'Hide check status',
+    'Check again',
+    'Checking status…',
+    'Running normally',
+    'No safety-check records yet',
+    'Logs not found',
+    'Currently unavailable',
+    'Could not read status',
+    'Turned off',
+    'Files scanned',
+    'Records found',
+    'Quick checks (last 5 hours)',
+    'Deep review',
+    'Rate-limited checks',
+    'Recent checks',
+    'No checks recorded yet. Checks triggered by active conversations will appear here.',
+    'Quick check',
+    'Triggered',
+    'Rate limited',
+    'Skipped',
+    'Normal'
   ];
   const packLanguages = SUPPORTED_LANGUAGES.filter(language => getLocalePack(language));
   assert.equal(packLanguages.length, 10);

@@ -6,6 +6,7 @@ import { flushPendingAnalyticsWrites } from '../../lib/analytics.mjs';
 import { startNativeIntegration } from '../../lib/native-host.mjs';
 import { serveRuntime } from '../../lib/runtime-control.mjs';
 import { handleSidecarExternalWake, isAgentApiWakeAvailable, reconcileDeadWorkerBatches } from '../../lib/external-wakeup.mjs';
+import { sendAgentApiWakeMessage } from '../../lib/external-wakeup.mjs';
 import { installationPaths, repairInstalledWakeupHook, markHostManagedSidecar, inspectPendingInstallRecovery } from '../../lib/lifecycle.mjs';
 import { createSettingsStore, DEFAULT_SETTINGS } from '../../lib/settings.mjs';
 import { createExchangeRateStore } from '../../lib/pricing.mjs';
@@ -183,6 +184,12 @@ if (isDirectRun) {
     dataDir: paths.data,
     fxStore,
     home: paths.home,
+    sendKeepalivePrompt: ({ conversationId, prompt }) => sendAgentApiWakeMessage({
+      recipientId: conversationId,
+      title: '自动续温',
+      content: prompt,
+      env: process.env
+    }),
     onStatus: message => console.log(`[${new Date().toISOString()}] ${message}`),
     onCompatibilityError(info) {
       void compatRecovery.report(info).then(res => {
