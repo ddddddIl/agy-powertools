@@ -6605,7 +6605,7 @@ test('Issues #115/#116: muted & icon-only composer indicators (main + subagent),
   const labelOf = (tree, id) => findAll(findById(tree, id), n => String(n.props?.className || '').includes('agy-composer-label'))[0];
   assert.equal(collectText(labelOf(mainTree, 'agy-speed-stats-trigger')).trim(), '--:--');
   assert.equal(collectText(labelOf(subTree, 'agy-subagent-speed-stats-trigger')).trim(), '84.0 tok/s');
-  assert.equal(labelOf(mainTree, 'agy-speed-stats-trigger').props['data-agy-reserve'], '00:00');
+  assert.equal(labelOf(mainTree, 'agy-speed-stats-trigger').props['data-agy-reserve'], '已过期');
   assert.equal(labelOf(subTree, 'agy-subagent-speed-stats-trigger').props['data-agy-reserve'], '999.9 tok/s');
   assert.equal(labelOf(mainTree, 'agy-context-ring-trigger').props['data-agy-reserve'], '99.9%');
   assert.equal(labelOf(subTree, 'agy-subagent-context-ring-trigger').props['data-agy-reserve'], '99.9%');
@@ -15931,11 +15931,11 @@ test('ContextDetails handles post-compact cache suppression, unknown/overflow ca
       const req = JSON.parse(raw);
       queueMicrotask(() => {
         if (req.method === 'settings.get') {
-          p.context.__agyPowertoolsReceive(req.id, { enabled: true, contextRing: true, speedStats: true, language: 'zh-CN' });
+          p.context.__agyPowertoolsReceive?.(req.id, { enabled: true, contextRing: true, speedStats: true, language: 'zh-CN' });
         } else if (req.method === 'state') {
-          p.context.__agyPowertoolsReceive(req.id, JSON.parse(JSON.stringify(sampleState)));
+          p.context.__agyPowertoolsReceive?.(req.id, JSON.parse(JSON.stringify(sampleState)));
         } else {
-          p.context.__agyPowertoolsReceive(req.id, { ok: true });
+          p.context.__agyPowertoolsReceive?.(req.id, { ok: true });
         }
       });
     };
@@ -21268,16 +21268,7 @@ test('C3 cache guard UI: countdown ring beside context, attribution causes, sour
     cacheTtlMinutes: 5, cacheAutoKeepalive: true, cacheAutoKeepaliveMaxCount: 1
   };
   p.context.__agyInitialSettings = { ...storedSettings };
-  p.context.__agyPowertoolsHost = raw => {
-    const req = JSON.parse(raw);
-    queueMicrotask(() => {
-      if (req.method === 'settings.get') p.context.__agyPowertoolsReceive(req.id, { ...storedSettings });
-      else if (req.method === 'state') p.context.__agyPowertoolsReceive(req.id, JSON.parse(JSON.stringify(sampleState)));
-      else if (req.method === 'subagents.stats') p.context.__agyPowertoolsReceive(req.id, { items: {} });
-      else p.context.__agyPowertoolsReceive(req.id, { ok: true });
-    });
-  };
-  const fetchCalls = [];
+  const cacheGuardCalls = [];
   const cacheState = {
     conversationId: 'conv-c3',
     ttlSec: 300,
@@ -21295,13 +21286,22 @@ test('C3 cache guard UI: countdown ring beside context, attribution causes, sour
       byCauseHint: { ttl_idle_expiry: '上一轮间隔 6 分 12 秒，超过当前 5 分钟有效期' }
     }
   };
-  p.context.fetch = async (url, init = {}) => {
-    const target = String(url);
-    fetchCalls.push({ url: target, method: init.method || 'GET', body: init.body ? JSON.parse(init.body) : null });
-    if (target.startsWith('/api/cache-guard/state')) return { ok: true, json: async () => JSON.parse(JSON.stringify(cacheState)) };
-    if (target === '/api/cache-guard/override') return { ok: true, json: async () => ({ ok: true }) };
-    if (target === '/api/cache-guard/reset') return { ok: true, json: async () => ({ ok: true }) };
-    return { ok: false, json: async () => null };
+  p.context.__agyPowertoolsHost = raw => {
+    const req = JSON.parse(raw);
+    if (req.method.startsWith('cacheGuard.')) {
+      const payload = {};
+      for (const key of ['conversationId', 'enabled', 'maxCount']) {
+        if (Object.hasOwn(req, key)) payload[key] = req[key];
+      }
+      cacheGuardCalls.push({ method: req.method, payload });
+    }
+    queueMicrotask(() => {
+      if (req.method === 'settings.get') p.context.__agyPowertoolsReceive(req.id, { ...storedSettings });
+      else if (req.method === 'state') p.context.__agyPowertoolsReceive(req.id, JSON.parse(JSON.stringify(sampleState)));
+      else if (req.method === 'subagents.stats') p.context.__agyPowertoolsReceive(req.id, { items: {} });
+      else if (req.method === 'cacheGuard.state') p.context.__agyPowertoolsReceive(req.id, { ok: true, state: JSON.parse(JSON.stringify(cacheState)) });
+      else p.context.__agyPowertoolsReceive(req.id, { ok: true });
+    });
   };
 
   vm.runInContext(source, p.context);
@@ -21352,10 +21352,11 @@ test('C3 cache guard UI: countdown ring beside context, attribution causes, sour
   assert.ok(cacheRing);
   assert.equal(findAll(cacheRing, n => n.type === 'circle').length, 2);
 
-  const getCalls = () => fetchCalls.filter(c => c.url.startsWith('/api/cache-guard/state'));
+  const getCalls = () => cacheGuardCalls.filter(c => c.method === 'cacheGuard.state');
   assert.equal(getCalls().length, 1, 'state should sync once per request/config/conversation signature');
-  assert.equal(getCalls()[0].url, '/api/cache-guard/state?conversationId=conv-c3');
-  assert.equal(getCalls()[0].method, 'GET');
+  assert.equal(getCalls()[0].method, 'cacheGuard.state');
+  assert.deepEqual(getCalls()[0].payload, { conversationId: 'conv-c3' });
+  assert.equal(p.context.fetch, undefined, 'cache guard must use the host RPC channel instead of fetch');
 
   const statsPopup = findAll(ringTree, n => n.props?.['data-testid'] === 'agy-stats-popup')[0];
   let statsTree = renderStats();
@@ -21428,6 +21429,8 @@ test('C3 cache guard UI: countdown ring beside context, attribution causes, sour
   const pill = findById(cardNode, 'agy-cache-source-pill');
   assert.equal(pill.props['aria-expanded'], 'false');
   assert.equal(pill.props.style.background, 'var(--card)');
+  assert.match(cardNode.props.className, /bg-\[var\(--card\)\]/);
+  assert.equal(cardNode.props.className.includes('var(--content)'), false);
 
   pill.props.onClick();
   statsTree = renderStats();
@@ -21454,15 +21457,15 @@ test('C3 cache guard UI: countdown ring beside context, attribution causes, sour
   cardNode = findById(statsTree, 'agy-cache-card');
   assert.ok(collectText(cardNode).includes('已单独设置'));
   assert.equal(findById(cardNode, 'agy-cache-source-pill').props.style.background, 'var(--primary)');
+  assert.equal(findById(cardNode, 'agy-cache-source-pill').props.style.color, 'var(--primary-foreground,#fff)');
   assert.equal(findById(cardNode, 'agy-cache-enabled-switch').props['aria-checked'], 'false');
   assert.ok(collectText(cardNode).includes('本轮已续 1/0'));
   const resetBtn = findById(cardNode, 'agy-cache-reset-btn');
   assert.equal(resetBtn.props.disabled, false);
   assert.equal(resetBtn.props.style.color, 'var(--primary)');
-  let overrideCalls = fetchCalls.filter(c => c.url === '/api/cache-guard/override');
+  let overrideCalls = cacheGuardCalls.filter(c => c.method === 'cacheGuard.override');
   assert.equal(overrideCalls.length, 1);
-  assert.equal(overrideCalls[0].method, 'POST');
-  assert.deepEqual(overrideCalls[0].body, { conversationId: 'conv-c3', enabled: false, maxCount: 1 });
+  assert.deepEqual(overrideCalls[0].payload, { conversationId: 'conv-c3', enabled: false, maxCount: 1 });
 
   const inputAfterSwitch = findById(cardNode, 'agy-cache-max-count');
   inputAfterSwitch.props.onChange({ target: { value: '3' } });
@@ -21472,9 +21475,9 @@ test('C3 cache guard UI: countdown ring beside context, attribution causes, sour
   assert.equal(inputDraft.props.value, '3');
   inputDraft.props.onKeyDown({ key: 'Enter', preventDefault() {} });
   await new Promise(r => setTimeout(r, 0));
-  overrideCalls = fetchCalls.filter(c => c.url === '/api/cache-guard/override');
+  overrideCalls = cacheGuardCalls.filter(c => c.method === 'cacheGuard.override');
   assert.equal(overrideCalls.length, 2);
-  assert.deepEqual(overrideCalls[1].body, { conversationId: 'conv-c3', enabled: false, maxCount: 3 });
+  assert.deepEqual(overrideCalls[1].payload, { conversationId: 'conv-c3', enabled: false, maxCount: 3 });
   statsTree = renderStats();
   cardNode = findById(statsTree, 'agy-cache-card');
   assert.equal(findById(cardNode, 'agy-cache-max-count').props.value, '3');
@@ -21486,16 +21489,15 @@ test('C3 cache guard UI: countdown ring beside context, attribution causes, sour
   const inputClamp = findById(cardNode, 'agy-cache-max-count');
   inputClamp.props.onBlur();
   await new Promise(r => setTimeout(r, 0));
-  overrideCalls = fetchCalls.filter(c => c.url === '/api/cache-guard/override');
+  overrideCalls = cacheGuardCalls.filter(c => c.method === 'cacheGuard.override');
   assert.equal(overrideCalls.length, 3);
-  assert.deepEqual(overrideCalls[2].body, { conversationId: 'conv-c3', enabled: false, maxCount: 99 });
+  assert.deepEqual(overrideCalls[2].payload, { conversationId: 'conv-c3', enabled: false, maxCount: 99 });
 
   findById(cardNode, 'agy-cache-reset-btn').props.onClick();
   await new Promise(r => setTimeout(r, 0));
-  const resetCalls = fetchCalls.filter(c => c.url === '/api/cache-guard/reset');
+  const resetCalls = cacheGuardCalls.filter(c => c.method === 'cacheGuard.reset');
   assert.equal(resetCalls.length, 1);
-  assert.equal(resetCalls[0].method, 'POST');
-  assert.deepEqual(resetCalls[0].body, { conversationId: 'conv-c3' });
+  assert.deepEqual(resetCalls[0].payload, { conversationId: 'conv-c3' });
   statsTree = renderStats();
   cardNode = findById(statsTree, 'agy-cache-card');
   assert.ok(collectText(cardNode).includes('跟随全局'));
@@ -21517,7 +21519,232 @@ test('C3 cache guard UI: countdown ring beside context, attribution causes, sour
   liveSpeed = findById(liveRing, 'agy-speed-stats-trigger');
   assert.ok(collectText(liveSpeed).includes('已过期'));
   assert.equal(liveSpeed.props.style.color, 'var(--error)');
+  const expiredLabel = findAll(liveSpeed, n => String(n.props?.className || '').includes('agy-composer-label'))[0];
+  assert.equal(expiredLabel.props['data-agy-reserve'], '已过期');
   assert.equal(getCalls().length, 1, 'local countdown ticks must not request backend state');
 
   p.context.__agyPowertools.dispose();
+});
+
+async function mountCacheGuardUi({ language = 'zh-CN', globalMaxCount = 1 } = {}) {
+  const p = page(true);
+  p.context.location.pathname = '/c/conv-c3';
+  const intervals = [];
+  p.context.setInterval = (fn, ms) => { const entry = { fn, ms, cleared: false }; intervals.push(entry); return intervals.length; };
+  p.context.clearInterval = id => { if (intervals[id - 1]) intervals[id - 1].cleared = true; };
+  let fakeNow = 1_800_000_000_000;
+  p.context.Date = class extends Date {
+    constructor(...args) { if (args.length) super(...args); else super(fakeNow); }
+    static now() { return fakeNow; }
+  };
+  let lastRingEl = null;
+  const flexParent = { children: [], style: {}, append() {}, insertBefore() {} };
+  const card = { dataset: {}, querySelector: () => null };
+  const model = {
+    isConnected: true,
+    parentElement: flexParent,
+    nextSibling: null,
+    textContent: 'Gemini 4 Carbon',
+    closest: sel => (sel === '.surface-composer-card' ? card : null)
+  };
+  p.document.querySelectorAll = sel => (sel === '[data-testid="model-selector-trigger"]' ? [model] : []);
+  p.context.getComputedStyle = () => ({ display: 'flex' });
+  const stateStores = new Map();
+  let activeSlot = 'root';
+  let hookIdx = 0;
+  p.context.React = {
+    createElement: (type, props, ...children) => ({ type, props: props || {}, children: children.flat() }),
+    Fragment: 'fragment',
+    useEffect() {},
+    useId: () => ':r-c3:',
+    useRef: init => ({ current: init }),
+    useState: init => {
+      if (!stateStores.has(activeSlot)) stateStores.set(activeSlot, []);
+      const arr = stateStores.get(activeSlot);
+      const i = hookIdx++;
+      if (!(i in arr)) arr[i] = typeof init === 'function' ? init() : init;
+      return [arr[i], v => { arr[i] = typeof v === 'function' ? v(arr[i]) : v; }];
+    },
+    useSyncExternalStore: (_, getSnap) => getSnap()
+  };
+  p.context.HC = ({ children }) => ({ type: 'HC', props: {}, children });
+  p.context.IC = ({ children }) => ({ type: 'IC', props: {}, children });
+  p.context.JC = props => ({ type: 'JC', props, children: props.children || [] });
+  p.context.Uy = props => ({ type: 'Uy', props, children: props.children || [] });
+  p.context.k0 = props => ({ type: 'k0', props, children: [props.trigger, ...(props.children || [])] });
+  p.context.ReactDOM = {
+    createRoot(mount) {
+      return {
+        render(tree) { if (mount.dataset?.agyPowertoolsRoot === 'ring') lastRingEl = tree; },
+        unmount() {}
+      };
+    }
+  };
+  p.context.__agyNativeAdapter.wrap = el => el;
+  p.context.__agyNativeAdapter.installPage = () => true;
+  p.context.__agyNativeAdapter.composerCascadeId = () => 'conv-c3';
+  p.context.__agyNativeAdapter.executionState = () => ({ conversationId: 'conv-c3', status: 2 });
+  p.context.__agyNativeAdapter.subagents = () => [];
+
+  const sampleState = {
+    conversationId: 'conv-c3',
+    modelName: 'Gemini 4 Carbon',
+    costUsd: 0.05,
+    contextWindow: { usedPercent: 13, usedTokens: 13000, maxTokens: 100000, categories: [] },
+    telemetry: {
+      turnCount: 1, stepCount: 3, totalTokens: 13000, requestCount: 2, errorCount: 0, toolCount: 0,
+      tps: 78, peakTps: 90, latestTps: 80, cacheHitPercent: 70,
+      inputTokens: 1000, cacheReadTokens: 3000, outputTokens: 500, thinkingTokens: 0,
+      modelTimeMs: 1000, toolTimeMs: 0, avgTtftMs: 100
+    },
+    turns: [{ turnNumber: 1, status: 'complete' }],
+    requests: [
+      { id: 'r1', model: 'Gemini 4 Carbon', timestampMs: fakeNow - 300_000, tps: 80, outputTokens: 300 },
+      { id: 'r2', model: 'Gemini 4 Carbon', timestampMs: fakeNow - 78_000, tps: 78, outputTokens: 500 }
+    ],
+    errors: []
+  };
+  const storedSettings = {
+    enabled: true, contextRing: true, speedStats: true, language,
+    cacheTtlMinutes: 5, cacheAutoKeepalive: true, cacheAutoKeepaliveMaxCount: globalMaxCount
+  };
+  p.context.__agyInitialSettings = { ...storedSettings };
+  const cacheGuardCalls = [];
+  const cacheState = {
+    conversationId: 'conv-c3',
+    ttlSec: 300,
+    lastRequestTs: fakeNow - 78_000,
+    override: false,
+    enabled: true,
+    maxCount: 1,
+    roundUsed: 1,
+    totalUsed: 4,
+    global: { enabled: true, maxCount: globalMaxCount },
+    attribution: {
+      ttlSec: 300,
+      counts: { ttl_idle_expiry: 1, compaction_or_truncation: 0, model_switch: 0, system_injection: 0, multimodal_media: 0, prefix_drift: 0 },
+      latest: { cause: 'ttl_idle_expiry', at: '2026-12-21T14:22:00.000Z', gapSec: 372, detail: '上一轮间隔 6 分 12 秒，超过当前 5 分钟有效期' },
+      byCauseHint: { ttl_idle_expiry: '上一轮间隔 6 分 12 秒，超过当前 5 分钟有效期' }
+    }
+  };
+  p.context.__agyPowertoolsHost = raw => {
+    const req = JSON.parse(raw);
+    if (req.method.startsWith('cacheGuard.')) {
+      const payload = {};
+      for (const key of ['conversationId', 'enabled', 'maxCount']) {
+        if (Object.hasOwn(req, key)) payload[key] = req[key];
+      }
+      cacheGuardCalls.push({ method: req.method, payload });
+    }
+    queueMicrotask(() => {
+      if (req.method === 'settings.get') p.context.__agyPowertoolsReceive(req.id, { ...storedSettings });
+      else if (req.method === 'state') p.context.__agyPowertoolsReceive(req.id, JSON.parse(JSON.stringify(sampleState)));
+      else if (req.method === 'subagents.stats') p.context.__agyPowertoolsReceive(req.id, { items: {} });
+      else if (req.method === 'cacheGuard.state') p.context.__agyPowertoolsReceive(req.id, { ok: true, state: JSON.parse(JSON.stringify(cacheState)) });
+      else p.context.__agyPowertoolsReceive(req.id, { ok: true });
+    });
+  };
+
+  vm.runInContext(source, p.context);
+  await new Promise(r => setTimeout(r, 30));
+  await new Promise(r => setTimeout(r, 0));
+
+  const expand = node => {
+    if (!node || typeof node !== 'object') return node;
+    if (Array.isArray(node)) return node.map(expand);
+    if (typeof node.type === 'function') return expand(node.type({ ...(node.props || {}), children: node.children }));
+    return { ...node, children: (Array.isArray(node.children) ? node.children : [node.children]).map(expand) };
+  };
+  const findAll = (node, pred, acc = []) => {
+    if (!node || typeof node !== 'object') return acc;
+    if (Array.isArray(node)) { for (const c of node) findAll(c, pred, acc); return acc; }
+    if (pred(node)) acc.push(node);
+    findAll(node.children, pred, acc);
+    return acc;
+  };
+  const findById = (node, id) => findAll(node, n => n.props?.['data-testid'] === id)[0];
+  const collectText = node => {
+    if (typeof node === 'string' || typeof node === 'number') return String(node);
+    if (!node || typeof node !== 'object') return '';
+    if (Array.isArray(node)) return node.map(collectText).join(' ');
+    return collectText(node.children);
+  };
+
+  assert.ok(lastRingEl);
+  lastRingEl.type(lastRingEl.props);
+  await new Promise(r => setTimeout(r, 0));
+  await new Promise(r => setTimeout(r, 0));
+  const ringTree = lastRingEl.type(lastRingEl.props);
+  const statsPopup = findAll(ringTree, n => n.props?.['data-testid'] === 'agy-stats-popup')[0];
+  const renderStats = () => { activeSlot = 'stats'; hookIdx = 0; return expand(statsPopup.children[0]); };
+  const openCard = () => {
+    let tree = renderStats();
+    const pill = findById(findById(tree, 'agy-cache-card'), 'agy-cache-source-pill');
+    if (pill.props['aria-expanded'] === 'false') {
+      pill.props.onClick();
+      tree = renderStats();
+    }
+    return tree;
+  };
+  return { p, ringTree, intervals, cacheGuardCalls, renderStats, openCard, expand, findAll, findById, collectText };
+}
+
+test('C3 cache guard: blurring an unchanged max-count input keeps follow-global without an override RPC', async () => {
+  const ui = await mountCacheGuardUi();
+  const tree = ui.openCard();
+  const cardNode = ui.findById(tree, 'agy-cache-card');
+  assert.ok(ui.collectText(cardNode).includes('跟随全局'));
+  const input = ui.findById(cardNode, 'agy-cache-max-count');
+  assert.equal(input.props.value, '1');
+  input.props.onBlur({ target: { value: '1' } });
+  await new Promise(r => setTimeout(r, 0));
+  assert.equal(ui.cacheGuardCalls.filter(c => c.method === 'cacheGuard.override').length, 0);
+  const afterText = ui.collectText(ui.findById(ui.renderStats(), 'agy-cache-card'));
+  assert.ok(afterText.includes('跟随全局'));
+  assert.equal(afterText.includes('已单独设置'), false);
+  ui.p.context.__agyPowertools.dispose();
+});
+
+test('C3 cache guard: Enter followed by blur submits the max-count override only once', async () => {
+  const ui = await mountCacheGuardUi();
+  let tree = ui.openCard();
+  let input = ui.findById(ui.findById(tree, 'agy-cache-card'), 'agy-cache-max-count');
+  input.props.onChange({ target: { value: '3' } });
+  tree = ui.renderStats();
+  input = ui.findById(ui.findById(tree, 'agy-cache-card'), 'agy-cache-max-count');
+  assert.equal(input.props.value, '3');
+  input.props.onKeyDown({ key: 'Enter', preventDefault() {} });
+  input.props.onBlur({ target: { value: '3' } });
+  await new Promise(r => setTimeout(r, 0));
+  const overrides = ui.cacheGuardCalls.filter(c => c.method === 'cacheGuard.override');
+  assert.equal(overrides.length, 1);
+  assert.deepEqual(overrides[0].payload, { conversationId: 'conv-c3', enabled: true, maxCount: 3 });
+  const after = ui.findById(ui.renderStats(), 'agy-cache-card');
+  assert.ok(ui.collectText(after).includes('已单独设置'));
+  ui.p.context.__agyPowertools.dispose();
+});
+
+test('C3 cache guard: English copy avoids keepalive wording, uses ASCII parentheses, and reserves the expired label width', async () => {
+  const ui = await mountCacheGuardUi({ language: 'en', globalMaxCount: 1 });
+  const tree = ui.openCard();
+  const cardNode = ui.findById(tree, 'agy-cache-card');
+  const cardText = ui.collectText(cardNode);
+  assert.ok(cardText.includes('Auto refresh in this chat'));
+  assert.equal(cardText.toLowerCase().includes('keepalive'), false);
+  assert.ok(cardText.includes('Global default: On (1 time)'));
+  assert.equal(cardText.includes('On（'), false);
+  assert.equal(cardText.includes('1 times'), false);
+  const speedTrigger = ui.findById(ui.ringTree, 'agy-speed-stats-trigger');
+  const label = ui.findAll(speedTrigger, n => String(n.props?.className || '').includes('agy-composer-label'))[0];
+  assert.equal(label.props['data-agy-reserve'], 'Expired');
+  ui.p.context.__agyPowertools.dispose();
+});
+
+test('C3 cache guard: English copy uses plural times for max counts above one', async () => {
+  const ui = await mountCacheGuardUi({ language: 'en', globalMaxCount: 3 });
+  const tree = ui.openCard();
+  const cardText = ui.collectText(ui.findById(tree, 'agy-cache-card'));
+  assert.ok(cardText.includes('Global default: On (3 times)'));
+  assert.ok(cardText.includes('Total 4 times'));
+  ui.p.context.__agyPowertools.dispose();
 });
