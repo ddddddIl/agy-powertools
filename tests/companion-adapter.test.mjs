@@ -523,7 +523,7 @@ test('real companion adapter end-to-end: zero auto-exec until trusted, probe, as
     assert.equal(holdRes.ok, false);
     assert.equal(holdRes.status, 'aborted');
 
-    // 7. MCP server integration with mod: target
+    // 7. MCP server integration with mod: target profile
     const messages = [];
     const mcp = createExternalAgentMcpServer({
       service,
@@ -534,29 +534,41 @@ test('real companion adapter end-to-end: zero auto-exec until trusted, probe, as
       jsonrpc: '2.0',
       id: 1,
       method: 'tools/call',
-      params: { name: 'external_list_workers', arguments: { includeCompanionCatalog: true } }
+      params: { name: 'agent_list', arguments: {} }
     });
     const listReply = JSON.parse(messages.at(-1).result.content[0].text);
-    assert.equal(listReply.companions.length, 1);
-    assert.equal(listReply.companions[0].available, true);
+    assert.equal(listReply.ok, undefined);
+    assert.equal(listReply.enabled, true);
+    assert.equal(listReply.allowSwitch, false);
+    assert.equal(listReply.profiles.length, 1);
+    assert.equal(listReply.profiles[0].isDefault, true);
 
     await mcp.dispatchMessage({
       jsonrpc: '2.0',
       id: 2,
       method: 'tools/call',
       params: {
-        name: 'external_worker_run',
+        name: 'agent_run',
         arguments: {
-          target: 'mod:cursor-cli::cursor-auto',
           prompt: 'mcp task',
-          cwd: workspaceDir,
-          waitMs: 10000
+          cwd: workspaceDir
         }
       }
     });
-    const mcpRunReply = JSON.parse(messages.at(-1).result.content[0].text);
+    let mcpRunReply = JSON.parse(messages.at(-1).result.content[0].text);
+    for (let i = 0; i < 200 && (mcpRunReply.stillRunning || mcpRunReply.status === 'running'); i += 1) {
+      await new Promise(resolve => setTimeout(resolve, 10));
+      await mcp.dispatchMessage({
+        jsonrpc: '2.0',
+        id: 100 + i,
+        method: 'tools/call',
+        params: { name: 'agent_run', arguments: { sessionId: mcpRunReply.sessionId } }
+      });
+      mcpRunReply = JSON.parse(messages.at(-1).result.content[0].text);
+    }
     assert.equal(mcpRunReply.ok, true);
-    assert.equal(mcpRunReply.backend, 'companion');
+    assert.equal(mcpRunReply.status, 'completed');
+    assert.equal(service.getSessionDetail({ sessionId: mcpRunReply.sessionId }).session.backend, 'companion');
 
     // 8. Revoking trust immediately blocks resume
     settingsStore.set({ trustedCompanionAdapters: [] });

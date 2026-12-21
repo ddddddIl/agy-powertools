@@ -2377,3 +2377,61 @@ test('Issue #780: contextLimit supports 400000 (400K) preset across validation, 
   assert.deepEqual(imported.patch, { contextLimit: 400000 });
   assert.equal(portableSettings({ contextLimit: 400000 }, { strict: true }).contextLimit, 400000);
 });
+
+test('external profile settings default safely, validate strict profile shape, and persist', () => {
+  assert.deepEqual(DEFAULT_SETTINGS.externalProfiles, []);
+  assert.equal(DEFAULT_SETTINGS.externalDefaultProfileId, '');
+  assert.equal(DEFAULT_SETTINGS.externalAllowProfileSwitch, false);
+
+  const dir = mkdtempSync(join(tmpdir(), 'agy-ext-profiles-'));
+  try {
+    const store = createSettingsStore(dir);
+    const profile = {
+      id: 'profile_review',
+      name: 'Code Review',
+      description: 'Read-only review',
+      target: 'claude::sonnet',
+      effort: 'low',
+      permission: 'read-only',
+      serviceTier: 'priority'
+    };
+    const saved = store.set({
+      externalProfiles: [profile],
+      externalDefaultProfileId: ` ${profile.id} `,
+      externalAllowProfileSwitch: true
+    });
+    assert.deepEqual(saved.externalProfiles, [profile]);
+    assert.equal(saved.externalDefaultProfileId, profile.id);
+    assert.equal(saved.externalAllowProfileSwitch, true);
+
+    const reloaded = createSettingsStore(dir).get();
+    assert.deepEqual(reloaded.externalProfiles, [profile]);
+    assert.equal(reloaded.externalDefaultProfileId, profile.id);
+    assert.equal(reloaded.externalAllowProfileSwitch, true);
+
+    const before = readFileSync(join(dir, 'settings.json'), 'utf8');
+    for (const bad of [
+      { externalProfiles: 'profile_review' },
+      { externalProfiles: {} },
+      { externalProfiles: [{}] },
+      { externalProfiles: [{ id: 'p', name: 'P', target: 'bad\ntarget' }] },
+      { externalProfiles: [{ id: 'p', name: 'P', permission: 'root' }] },
+      { externalProfiles: [{ id: 'p', name: 'P', serviceTier: 'fast;rm' }] },
+      { externalProfiles: [{ id: 'p', name: 'P', unexpected: true }] },
+      { externalProfiles: Array.from({ length: 65 }, (_, index) => ({ id: `p_${index}`, name: `P${index}` })) },
+      { externalDefaultProfileId: 123 },
+      { externalDefaultProfileId: 'bad\nid' },
+      { externalAllowProfileSwitch: 'yes' },
+      { externalAllowProfileSwitch: 1 }
+    ]) {
+      assert.throws(() => store.set(bad), /设置/, `expected rejection for ${JSON.stringify(bad).slice(0, 80)}`);
+    }
+    assert.equal(readFileSync(join(dir, 'settings.json'), 'utf8'), before);
+
+    assert.equal(store.reset().externalAllowProfileSwitch, false);
+    assert.equal(store.get().externalDefaultProfileId, '');
+    assert.deepEqual(store.get().externalProfiles, []);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

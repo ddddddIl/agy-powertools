@@ -84,7 +84,7 @@ test('Issue #479: PreToolUse allows tools and records owners for Antigravity MCP
     assert.ok(Array.isArray(wakeHook?.PreToolUse) && wakeHook.PreToolUse.length === 1);
     // Antigravity anchors the entire matcher expression.
     const matcherRe = new RegExp(`^(?:${wakeHook.PreToolUse[0].matcher})$`);
-    for (const name of ['call_mcp_tool', 'mcp_tool', 'mcp__agy-powertools_external__external_worker_run', 'mcp_agy-powertools_external_external_worker_run', 'external_wait_workers']) {
+    for (const name of ['call_mcp_tool', 'mcp_tool', 'agent_run', 'mcp__agy-powertools_external__agent_run', 'mcp__agy-powertools_external__external_worker_run', 'mcp_agy-powertools_external_external_worker_run', 'external_wait_workers']) {
       assert.match(name, matcherRe);
     }
     for (const name of ['run_command', 'mcp__other__read_file', 'external_worker_run_backup']) {

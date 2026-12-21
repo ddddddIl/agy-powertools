@@ -55,6 +55,26 @@ function makeTempDir(prefix = 'agy-ext-test-') {
   };
 }
 
+async function callMcpTool(mcp, name, args = {}, meta) {
+  const response = await mcp.handleToolCall({
+    name,
+    arguments: args,
+    ...(meta ? { _meta: meta } : {})
+  });
+  return { isError: response.isError, payload: JSON.parse(response.content[0].text) };
+}
+
+async function waitForMcpSession(mcp, sessionId, { timeoutMs = 8000, intervalMs = 10 } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  let result = await callMcpTool(mcp, 'agent_run', { sessionId });
+  while (result.payload?.stillRunning || result.payload?.status === 'running') {
+    if (Date.now() >= deadline) throw new Error(`Timed out waiting for MCP session ${sessionId}`);
+    await delay(intervalMs);
+    result = await callMcpTool(mcp, 'agent_run', { sessionId });
+  }
+  return result;
+}
+
 test('run_command timeout terminates a grandchild holding inherited stdio', { timeout: 8000 }, async t => {
   const tmp = makeTempDir();
   t.after(tmp.clean);
@@ -745,14 +765,24 @@ test('ask supports ignoreDisabled for tests, rejects CLI targets, and enforces 6
   }
 });
 
-test('scripts/external-agent-mcp.mjs exposes exact 3 clean Direct-API tools and enforces disabled state over stdio JSON-RPC', async () => {
+test('scripts/external-agent-mcp.mjs exposes only agent_list and agent_run and enforces disabled state over stdio JSON-RPC', async () => {
   const tmp = makeTempDir('agy-mcp-');
+  const profile = {
+    id: 'profile_default',
+    name: 'Default',
+    description: '',
+    target: 'prov_1::gpt-5.4',
+    effort: '',
+    permission: 'read-only',
+    serviceTier: ''
+  };
   try {
     writeFileSync(join(tmp.dir, 'settings.json'), JSON.stringify({
       enabled: true,
       externalSubagents: false,
-      externalWorkerTarget: 'prov_1::gpt-5.4',
-      externalPermission: 'read-only'
+      externalProfiles: [profile],
+      externalDefaultProfileId: profile.id,
+      externalAllowProfileSwitch: false
     }), 'utf8');
 
     const child = spawn(process.execPath, [resolve('scripts/external-agent-mcp.mjs')], {
@@ -807,75 +837,80 @@ test('scripts/external-agent-mcp.mjs exposes exact 3 clean Direct-API tools and 
 
       const listToolsRes = await sendRpc({ jsonrpc: '2.0', id: 3, method: 'tools/list' });
       const toolNames = listToolsRes.result.tools.map(t => t.name);
-      assert.deepEqual(toolNames, ['external_list_workers', 'external_ask', 'external_worker_run', 'external_wait_workers']);
-      const listTool = listToolsRes.result.tools.find(t => t.name === 'external_list_workers');
-      const askTool = listToolsRes.result.tools.find(t => t.name === 'external_ask');
-      const runTool = listToolsRes.result.tools.find(t => t.name === 'external_worker_run');
-      assert.equal(Object.hasOwn(listTool.inputSchema.properties, 'forceCliDetect'), false);
-      assert.ok(listTool.inputSchema.properties.forceCodexCatalog);
-      assert.ok(askTool.inputSchema.properties.reasoningEffort);
-      assert.ok(runTool.inputSchema.properties.reasoningEffort);
-      assert.ok(runTool.inputSchema.properties.sessionId);
-      assert.ok(runTool.inputSchema.properties.waitMs);
-      assert.equal(runTool.inputSchema.properties.async.type, 'boolean');
-      assert.ok(runTool.inputSchema.properties.waitOnly);
-      assert.equal(Array.isArray(runTool.inputSchema.required) && runTool.inputSchema.required.includes('prompt'), false);
+      assert.deepEqual(toolNames, ['agent_list', 'agent_run']);
+      const listTool = listToolsRes.result.tools.find(t => t.name === 'agent_list');
+      const runTool = listToolsRes.result.tools.find(t => t.name === 'agent_run');
+      assert.deepEqual(listTool.inputSchema.properties, {});
+      assert.deepEqual(Object.keys(runTool.inputSchema.properties).sort(), ['cwd', 'profile', 'prompt', 'role', 'sessionId']);
+      assert.ok(JSON.stringify(listToolsRes.result.tools).length < 1200);
 
-      // When disabled in Settings: list reports enabled=false, ask & worker_run return clean disabled notice
       const listCallDisabled = await sendRpc({
         jsonrpc: '2.0',
         id: 4,
         method: 'tools/call',
-        params: { name: 'external_list_workers', arguments: {} }
+        params: { name: 'agent_list', arguments: {} }
       });
       assert.equal(listCallDisabled.result.isError, false);
       const disabledPayload = JSON.parse(listCallDisabled.result.content[0].text);
-      assert.equal(disabledPayload.ok, true);
       assert.equal(disabledPayload.enabled, false);
-
-      const askDisabled = await sendRpc({
-        jsonrpc: '2.0',
-        id: 5,
-        method: 'tools/call',
-        params: { name: 'external_ask', arguments: { prompt: 'hello' } }
-      });
-      assert.equal(askDisabled.result.isError, true);
-      assert.equal(JSON.parse(askDisabled.result.content[0].text).code, 'disabled');
+      assert.equal(disabledPayload.allowSwitch, false);
+      assert.deepEqual(disabledPayload.profiles, [{ id: 'profile_default', name: 'Default', isDefault: true }]);
 
       const runDisabled = await sendRpc({
         jsonrpc: '2.0',
-        id: 7,
+        id: 5,
         method: 'tools/call',
-        params: { name: 'external_worker_run', arguments: { prompt: 'hello', waitMs: 0 } }
+        params: { name: 'agent_run', arguments: { prompt: 'hello', cwd: tmp.dir } }
       });
       assert.equal(runDisabled.result.isError, true);
       assert.equal(JSON.parse(runDisabled.result.content[0].text).code, 'disabled');
 
-      // Enable in Settings -> list reports enabled=true dynamically
+      const unknownTool = await sendRpc({
+        jsonrpc: '2.0',
+        id: 6,
+        method: 'tools/call',
+        params: { name: 'external_worker_run', arguments: { prompt: 'hello', cwd: tmp.dir } }
+      });
+      assert.equal(unknownTool.result.isError, true);
+      assert.equal(JSON.parse(unknownTool.result.content[0].text).code, 'unknown-tool');
+
       writeFileSync(join(tmp.dir, 'settings.json'), JSON.stringify({
         enabled: true,
         externalSubagents: true,
-        externalWorkerTarget: 'prov_1::gpt-5.4',
-        externalPermission: 'workspace-write'
+        externalProfiles: [profile],
+        externalDefaultProfileId: profile.id,
+        externalAllowProfileSwitch: false
       }), 'utf8');
 
       const listCallEnabled = await sendRpc({
         jsonrpc: '2.0',
-        id: 6,
+        id: 7,
         method: 'tools/call',
-        params: { name: 'external_list_workers', arguments: {} }
+        params: { name: 'agent_list', arguments: {} }
       });
       const enabledPayload = JSON.parse(listCallEnabled.result.content[0].text);
-      assert.equal(enabledPayload.ok, true);
       assert.equal(enabledPayload.enabled, true);
-      assert.equal(enabledPayload.settings.externalSubagents, true);
-      assert.equal(enabledPayload.settings.externalWorkerTarget, 'prov_1::gpt-5.4');
-      assert.equal(enabledPayload.settings.externalPermission, 'workspace-write');
-      assert.ok(Array.isArray(enabledPayload.providers));
-      assert.ok(enabledPayload.codex && typeof enabledPayload.codex === 'object');
-      assert.ok(Array.isArray(enabledPayload.activeWorkers));
-      assert.ok(Array.isArray(enabledPayload.recentWorkers));
-      assert.ok(typeof enabledPayload.backgroundWaitHint === 'string' && enabledPayload.backgroundWaitHint.includes('waitOnly: true'));
+      assert.equal(enabledPayload.allowSwitch, false);
+      assert.deepEqual(enabledPayload.profiles, [{ id: 'profile_default', name: 'Default', isDefault: true }]);
+      assert.ok(Array.isArray(enabledPayload.sessions));
+
+      const missingPrompt = await sendRpc({
+        jsonrpc: '2.0',
+        id: 8,
+        method: 'tools/call',
+        params: { name: 'agent_run', arguments: {} }
+      });
+      assert.equal(missingPrompt.result.isError, true);
+      assert.equal(JSON.parse(missingPrompt.result.content[0].text).code, 'prompt-required');
+
+      const missingCwd = await sendRpc({
+        jsonrpc: '2.0',
+        id: 9,
+        method: 'tools/call',
+        params: { name: 'agent_run', arguments: { prompt: 'hello' } }
+      });
+      assert.equal(missingCwd.result.isError, true);
+      assert.equal(JSON.parse(missingCwd.result.content[0].text).code, 'cwd-required');
     } finally {
       child.stdin.end();
       child.kill();
@@ -1729,7 +1764,7 @@ test('Direct-API Anthropic worker sums separated cache_read_input_tokens into si
   }
 });
 
-test('scripts/external-agent-mcp.mjs real stdio JSON-RPC supports fast 1-call completion, non-aborting background yield, waitOnly attachment, post-completion waitOnly, and follow-up turns', async () => {
+test('scripts/external-agent-mcp.mjs real stdio JSON-RPC launches background agent_run sessions, queries status, and resumes follow-up turns', async () => {
   const tmp = makeTempDir('agy-mcp-bg-stdio-');
   const dataDir = join(tmp.dir, 'data');
   const ws = join(tmp.dir, 'ws');
@@ -1814,11 +1849,21 @@ test('scripts/external-agent-mcp.mjs real stdio JSON-RPC supports fast 1-call co
       }]
     }), 'utf8');
 
+    const profile = {
+      id: 'profile_default',
+      name: 'Default',
+      description: '',
+      target: 'prov_local::gpt-6.2-astra',
+      effort: '',
+      permission: 'workspace-write',
+      serviceTier: ''
+    };
     writeFileSync(join(dataDir, 'settings.json'), JSON.stringify({
       enabled: true,
       externalSubagents: true,
-      externalWorkerTarget: 'prov_local::gpt-6.2-astra',
-      externalPermission: 'workspace-write'
+      externalProfiles: [profile],
+      externalDefaultProfileId: profile.id,
+      externalAllowProfileSwitch: false
     }), 'utf8');
 
     const child = spawn(process.execPath, [resolve('scripts/external-agent-mcp.mjs')], {
@@ -1849,6 +1894,7 @@ test('scripts/external-agent-mcp.mjs real stdio JSON-RPC supports fast 1-call co
       }
     });
 
+    let rpcId = 0;
     const sendRpc = msg => new Promise((resolvePromise, rejectPromise) => {
       const timer = setTimeout(() => rejectPromise(new Error(`RPC timeout for ${msg.method}`)), 8000);
       if (Object.hasOwn(msg, 'id')) {
@@ -1863,142 +1909,115 @@ test('scripts/external-agent-mcp.mjs real stdio JSON-RPC supports fast 1-call co
       child.stdin.write(JSON.stringify(msg) + '\n');
     });
 
+    const callTool = async (name, args) => {
+      const reply = await sendRpc({
+        jsonrpc: '2.0',
+        id: ++rpcId,
+        method: 'tools/call',
+        params: { name, arguments: args }
+      });
+      return { reply, payload: JSON.parse(reply.result.content[0].text) };
+    };
+
+    const waitSession = async sessionId => {
+      for (let i = 0; i < 400; i += 1) {
+        const res = await callTool('agent_run', { sessionId });
+        if (!res.payload.stillRunning && res.payload.status !== 'running') return res;
+        await delay(15);
+      }
+      throw new Error(`Timed out waiting for session ${sessionId}`);
+    };
+
     try {
       await sendRpc({
         jsonrpc: '2.0',
-        id: 1,
+        id: ++rpcId,
         method: 'initialize',
         params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'test', version: '1.0' } }
       });
 
-      // 1. Verify exact 4 tools
-      const listTools = await sendRpc({ jsonrpc: '2.0', id: 2, method: 'tools/list' });
-      assert.deepEqual(listTools.result.tools.map(t => t.name), [
-        'external_list_workers',
-        'external_ask',
-        'external_worker_run',
-        'external_wait_workers'
-      ]);
+      const listTools = await sendRpc({ jsonrpc: '2.0', id: ++rpcId, method: 'tools/list' });
+      assert.deepEqual(listTools.result.tools.map(t => t.name), ['agent_list', 'agent_run']);
+      assert.deepEqual(
+        Object.keys(listTools.result.tools.find(t => t.name === 'agent_run').inputSchema.properties).sort(),
+        ['cwd', 'profile', 'prompt', 'role', 'sessionId']
+      );
 
-      // 2. Fast worker completes in 1 call before waitMs
-      const fastCall = await sendRpc({
-        jsonrpc: '2.0',
-        id: 3,
-        method: 'tools/call',
-        params: {
-          name: 'external_worker_run',
-          arguments: { prompt: 'FAST_TASK', cwd: ws, role: 'Fast Worker' }
-        }
+      const fastLaunch = await callTool('agent_run', {
+        prompt: 'FAST_TASK',
+        cwd: ws,
+        role: 'Fast Worker'
       });
-      assert.equal(fastCall.result.isError, false);
-      const fastPayload = JSON.parse(fastCall.result.content[0].text);
-      assert.equal(fastPayload.ok, true);
-      assert.equal(fastPayload.status, 'completed');
-      assert.equal(fastPayload.stillRunning, undefined);
-      assert.equal(fastPayload.text, 'Fast task done.');
+      assert.equal(fastLaunch.reply.result.isError, false);
+      assert.equal(fastLaunch.payload.ok, true);
+      assert.ok(typeof fastLaunch.payload.sessionId === 'string' && fastLaunch.payload.sessionId.startsWith('ext_'));
+      assert.deepEqual(fastLaunch.payload.profile, { id: 'profile_default', name: 'Default' });
+      const fastDone = await waitSession(fastLaunch.payload.sessionId);
+      assert.equal(fastDone.payload.ok, true);
+      assert.equal(fastDone.payload.status, 'completed');
+      assert.equal(fastDone.payload.stillRunning, undefined);
+      assert.equal(fastDone.payload.text, 'Fast task done.');
+      assert.equal(fastDone.payload.role, 'Fast Worker');
 
-      // 3. Slow worker exceeds waitMs -> yields stillRunning: true WITHOUT aborting
-      const slowCall = await sendRpc({
-        jsonrpc: '2.0',
-        id: 4,
-        method: 'tools/call',
-        params: {
-          name: 'external_worker_run',
-          arguments: {
-            prompt: 'SLOW_TASK',
-            cwd: ws,
-            role: 'Deep Coder',
-            permission: 'workspace-write',
-            waitMs: 0
-          }
-        }
+      const slowLaunch = await callTool('agent_run', {
+        prompt: 'SLOW_TASK',
+        cwd: ws,
+        role: 'Deep Coder'
       });
-      assert.equal(slowCall.result.isError, false);
-      const yieldPayload = JSON.parse(slowCall.result.content[0].text);
-      assert.equal(yieldPayload.ok, true);
-      assert.equal(yieldPayload.status, 'running');
-      assert.equal(yieldPayload.stillRunning, true);
-      assert.ok(typeof yieldPayload.sessionId === 'string' && yieldPayload.sessionId.startsWith('ext_'));
-      assert.match(yieldPayload.runId, /^run_/);
-      assert.equal(yieldPayload.role, 'Deep Coder');
-      assert.equal(yieldPayload.backend, 'api');
-      assert.equal(yieldPayload.model, 'gpt-6.2-astra');
-      assert.ok(Array.isArray(yieldPayload.touchedFiles));
-      assert.ok(yieldPayload.message.includes('external_worker_run({ sessionId, waitOnly: true })'));
-
+      assert.equal(slowLaunch.reply.result.isError, false);
+      assert.equal(slowLaunch.payload.ok, true);
+      assert.equal(slowLaunch.payload.status, 'running');
+      assert.ok(typeof slowLaunch.payload.sessionId === 'string' && slowLaunch.payload.sessionId.startsWith('ext_'));
+      assert.deepEqual(slowLaunch.payload.profile, { id: 'profile_default', name: 'Default' });
+      assert.match(slowLaunch.payload.note || '', /agent_run\(\{ sessionId \}\)/);
       await slowGateReached;
 
-      // 4. external_list_workers reports active worker with stillRunning: true
-      const listWhileRunning = await sendRpc({
-        jsonrpc: '2.0',
-        id: 5,
-        method: 'tools/call',
-        params: { name: 'external_list_workers', arguments: {} }
-      });
-      const listPayload = JSON.parse(listWhileRunning.result.content[0].text);
-      const activeEntry = listPayload.activeWorkers.find(w => w.sessionId === yieldPayload.sessionId);
-      assert.ok(activeEntry, 'Expected running session in activeWorkers');
-      assert.equal(activeEntry.stillRunning, true);
-      assert.ok(listPayload.backgroundWaitHint.includes('waitOnly: true'));
+      const runningQuery = await callTool('agent_run', { sessionId: slowLaunch.payload.sessionId });
+      assert.equal(runningQuery.reply.result.isError, false);
+      assert.equal(runningQuery.payload.ok, true);
+      assert.equal(runningQuery.payload.status, 'running');
+      assert.equal(runningQuery.payload.stillRunning, true);
+      assert.equal(runningQuery.payload.sessionId, slowLaunch.payload.sessionId);
+      assert.equal(runningQuery.payload.role, 'Deep Coder');
 
-      // 5. Attach with waitOnly: true (no prompt!) and release worker -> full completed result
-      const waitCallPromise = sendRpc({
-        jsonrpc: '2.0',
-        id: 6,
-        method: 'tools/call',
-        params: {
-          name: 'external_worker_run',
-          arguments: { sessionId: yieldPayload.sessionId, waitOnly: true, waitMs: 5000 }
-        }
-      });
-      await new Promise(r => setTimeout(r, 30));
+      const listCall = await callTool('agent_list', {});
+      const listPayload = listCall.payload;
+      assert.equal(listPayload.enabled, true);
+      assert.equal(listPayload.allowSwitch, false);
+      const activeEntry = listPayload.sessions.find(session => session.sessionId === slowLaunch.payload.sessionId);
+      assert.ok(activeEntry, 'Expected running session in agent_list sessions');
+      assert.equal(activeEntry.status, 'running');
+      assert.equal(activeEntry.role, 'Deep Coder');
+      assert.equal(activeEntry.profileName, 'Default');
+
       releaseSlowStep();
-
-      const waitCall = await waitCallPromise;
-      assert.equal(waitCall.result.isError, false);
-      const finalPayload = JSON.parse(waitCall.result.content[0].text);
-      assert.equal(finalPayload.ok, true);
-      assert.equal(finalPayload.status, 'completed');
-      assert.equal(finalPayload.sessionId, yieldPayload.sessionId);
-      assert.equal(finalPayload.text, 'Slow task finished cleanly.');
-      assert.deepEqual(finalPayload.touchedFiles, [{ path: 'result.txt', added: 2, removed: 0 }]);
+      const slowDone = await waitSession(slowLaunch.payload.sessionId);
+      assert.equal(slowDone.reply.result.isError, false);
+      assert.equal(slowDone.payload.ok, true);
+      assert.equal(slowDone.payload.status, 'completed');
+      assert.equal(slowDone.payload.sessionId, slowLaunch.payload.sessionId);
+      assert.equal(slowDone.payload.text, 'Slow task finished cleanly.');
+      assert.deepEqual(slowDone.payload.touchedFiles, [{ path: 'result.txt', added: 2, removed: 0 }]);
       assert.equal(readFileSync(join(ws, 'result.txt'), 'utf8'), 'line-a\nline-b\n');
       assert.equal(slowRequestCount, 1, 'Slow worker must NOT be restarted');
 
-      // 6. waitOnly: true called AFTER background worker already finished returns result immediately
-      const postDoneCall = await sendRpc({
-        jsonrpc: '2.0',
-        id: 7,
-        method: 'tools/call',
-        params: {
-          name: 'external_worker_run',
-          arguments: { sessionId: yieldPayload.sessionId, waitOnly: true, waitMs: 0 }
-        }
-      });
-      assert.equal(postDoneCall.result.isError, false);
-      const postDonePayload = JSON.parse(postDoneCall.result.content[0].text);
-      assert.equal(postDonePayload.ok, true);
-      assert.equal(postDonePayload.status, 'completed');
-      assert.equal(postDonePayload.text, 'Slow task finished cleanly.');
+      const postDone = await waitSession(slowLaunch.payload.sessionId);
+      assert.equal(postDone.payload.ok, true);
+      assert.equal(postDone.payload.status, 'completed');
+      assert.equal(postDone.payload.text, 'Slow task finished cleanly.');
 
-      // 7. Multi-turn follow-up on the same finished sessionId starts a new turn cleanly
-      const followUpCall = await sendRpc({
-        jsonrpc: '2.0',
-        id: 8,
-        method: 'tools/call',
-        params: {
-          name: 'external_worker_run',
-          arguments: { sessionId: yieldPayload.sessionId, prompt: 'FOLLOW_UP_TASK', waitMs: 5000 }
-        }
+      const followUpLaunch = await callTool('agent_run', {
+        sessionId: slowLaunch.payload.sessionId,
+        prompt: 'FOLLOW_UP_TASK'
       });
-      assert.equal(followUpCall.result.isError, false);
-      const followUpPayload = JSON.parse(followUpCall.result.content[0].text);
-      assert.equal(followUpPayload.ok, true);
-      assert.equal(followUpPayload.status, 'completed');
-      assert.equal(followUpPayload.text, 'Follow-up turn completed.');
+      assert.equal(followUpLaunch.reply.result.isError, false);
+      assert.equal(followUpLaunch.payload.ok, true);
+      const followUpDone = await waitSession(slowLaunch.payload.sessionId);
+      assert.equal(followUpDone.payload.ok, true);
+      assert.equal(followUpDone.payload.status, 'completed');
+      assert.equal(followUpDone.payload.text, 'Follow-up turn completed.');
       assert.equal(followUpSeen, true);
 
-      // 8. Clean stdin EOF shutdown
       const exitPromise = new Promise(resolveExit => child.once('close', code => resolveExit(code)));
       child.stdin.end();
       const exitCode = await exitPromise;
@@ -2014,18 +2033,35 @@ test('scripts/external-agent-mcp.mjs real stdio JSON-RPC supports fast 1-call co
     tmp.clean();
   }
 });
-
-test('serial MCP calls launch multiple background workers and check their status without timers', async t => {
+test('serial MCP agent_run calls launch multiple background workers and report status without timers', async t => {
   const tmp = makeTempDir('agy-mcp-parallel-');
   t.after(() => tmp.clean());
-  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const profile = {
+    id: 'profile_default',
+    name: 'Default',
+    description: '',
+    target: 'prov_mock::gpt-test',
+    effort: '',
+    permission: 'read-only',
+    serviceTier: ''
+  };
+  writeFileSync(join(tmp.dir, 'settings.json'), JSON.stringify({
+    enabled: true,
+    externalSubagents: true,
+    externalProfiles: [profile],
+    externalDefaultProfileId: profile.id,
+    externalAllowProfileSwitch: false
+  }), 'utf8');
   const replies = new Map();
   const pending = new Map();
+  let allocated = 0;
   const mcp = createExternalAgentMcpServer({
     dataDir: tmp.dir,
     env: {},
     writeMessage: msg => replies.set(msg.id, msg.result),
     service: {
+      allocateSessionId: () => `ext_serial_${++allocated}`,
+      getWorkerStatus: () => ({ ok: true, active: [], recent: [] }),
       runWorker({ prompt, initialSessionId }) {
         const result = { ok: true, status: 'completed', sessionId: initialSessionId, text: prompt };
         if (prompt === 'immediate') return result;
@@ -2043,7 +2079,7 @@ test('serial MCP calls launch multiple background workers and check their status
       jsonrpc: '2.0',
       id: callId,
       method: 'tools/call',
-      params: { name: 'external_worker_run', arguments: args }
+      params: { name: 'agent_run', arguments: args }
     });
     return JSON.parse(replies.get(callId).content[0].text);
   };
@@ -2051,66 +2087,55 @@ test('serial MCP calls launch multiple background workers and check their status
     call(args),
     nextTurn().then(() => assert.fail('Worker call waited beyond the current event loop turn'))
   ]);
+  const waitDone = async sessionId => {
+    for (let i = 0; i < 200; i += 1) {
+      const res = await call({ sessionId });
+      if (!res.stillRunning && res.status !== 'running') return res;
+      await nextTurn();
+    }
+    throw new Error(`Timed out waiting for ${sessionId}`);
+  };
 
   const ids = [];
-  for (const [index, options] of [{ waitMs: 0 }, { async: true }, { async: true, waitMs: 0 }].entries()) {
-    const started = await immediateCall({ prompt: `Task ${index}`, cwd: tmp.dir, ...options });
+  for (const [index, prompt] of ['Task 0', 'Task 1', 'Task 2'].entries()) {
+    const started = await immediateCall({ prompt, cwd: tmp.dir });
     assert.equal(started.ok, true);
     assert.equal(started.status, 'running');
-    assert.equal(started.stillRunning, true);
     assert.ok(pending.has(started.sessionId));
     ids.push(started.sessionId);
   }
   assert.equal(new Set(ids).size, 3);
   assert.equal(pending.size, 3);
 
-  const checked = await immediateCall({ sessionId: ids[0], waitOnly: true, waitMs: 0 });
+  const checked = await immediateCall({ sessionId: ids[0] });
   assert.equal(checked.sessionId, ids[0]);
   assert.equal(checked.stillRunning, true);
 
-  const wait = call({ sessionId: ids[0], waitOnly: true });
   for (const release of pending.values()) release();
-  assert.equal((await wait).text, 'Task 0');
-  for (const sessionId of ids.slice(1)) {
-    const finished = await immediateCall({ sessionId, waitOnly: true, waitMs: 0 });
-    assert.equal(finished.sessionId, sessionId);
+  for (let i = 0; i < 3; i += 1) {
+    const finished = await waitDone(ids[i]);
     assert.equal(finished.status, 'completed');
+    assert.equal(finished.text, `Task ${i}`);
   }
 
-  const fast = await immediateCall({ prompt: 'immediate', cwd: tmp.dir, waitMs: 0 });
+  const fast = await waitDone((await immediateCall({ prompt: 'immediate', cwd: tmp.dir })).sessionId);
   assert.equal(fast.status, 'completed');
-  const failed = await immediateCall({ prompt: 'startup error', cwd: tmp.dir, async: true });
+  assert.equal(fast.text, 'immediate');
+
+  const failedLaunch = await immediateCall({ prompt: 'startup error', cwd: tmp.dir });
+  const failed = await waitDone(failedLaunch.sessionId);
   assert.equal(failed.ok, false);
   assert.equal(failed.status, 'failed');
   assert.equal(failed.error, 'Worker could not start');
 
-  const delayedFailure = await immediateCall({ prompt: 'delayed startup error', cwd: tmp.dir, waitMs: 0 });
-  assert.equal(delayedFailure.stillRunning, true);
-  pending.get(delayedFailure.sessionId)();
-  assert.equal((await immediateCall({
-    sessionId: delayedFailure.sessionId, waitOnly: true, waitMs: 0
-  })).code, 'invalid-target');
-
-  for (const [options, expectedWaitMs] of [[{ async: true, waitMs: 100 }, 100], [{}, 120_000]]) {
-    let yielded = false;
-    const result = call({ prompt: 'Timed task', cwd: tmp.dir, ...options }).then(value => {
-      yielded = true;
-      return value;
-    });
-    t.mock.timers.tick(expectedWaitMs - 1);
-    await nextTurn();
-    assert.equal(yielded, false);
-    t.mock.timers.tick(1);
-    await nextTurn();
-    assert.equal(yielded, true);
-    const running = await result;
-    assert.equal(running.stillRunning, true);
-    pending.get(running.sessionId)();
-    assert.equal((await immediateCall({ sessionId: running.sessionId, waitOnly: true, async: true })).text, 'Timed task');
-  }
+  const delayedFailureLaunch = await immediateCall({ prompt: 'delayed startup error', cwd: tmp.dir });
+  assert.equal(delayedFailureLaunch.status, 'running');
+  pending.get(delayedFailureLaunch.sessionId)();
+  const delayedFailure = await waitDone(delayedFailureLaunch.sessionId);
+  assert.equal(delayedFailure.status, 'failed');
+  assert.equal(delayedFailure.code, 'invalid-target');
 });
-
-test('createExternalAgentMcpServer handles timeout decoupling, request cancellation safety, duplicate-call coalescing, cross-process disk polling, UI abort, progress scoping, and job pruning', async () => {
+test('createExternalAgentMcpServer handles background jobs, profile validation, pruning, disk status polling, and UI abort', async () => {
   const tmp = makeTempDir('agy-mcp-unit-');
   const dataDir = join(tmp.dir, 'data');
   const ws = join(tmp.dir, 'ws');
@@ -2127,23 +2152,26 @@ test('createExternalAgentMcpServer handles timeout decoupling, request cancellat
     resolveModelAsync: async ref => providerStore.resolveModel(ref)
   };
 
+  const profile = {
+    id: 'profile_default',
+    name: 'Default',
+    description: '',
+    target: 'prov_u::gpt-6.2-astra',
+    effort: '',
+    permission: 'workspace-write',
+    serviceTier: ''
+  };
   writeFileSync(join(dataDir, 'settings.json'), JSON.stringify({
     enabled: true,
     externalSubagents: true,
-    externalWorkerTarget: 'prov_u::gpt-6.2-astra',
-    externalPermission: 'workspace-write'
+    externalProfiles: [profile],
+    externalDefaultProfileId: profile.id,
+    externalAllowProfileSwitch: false
   }), 'utf8');
 
   try {
-    // Verify exported TOOLS has exact 4 entries
-    assert.deepEqual(EXTERNAL_MCP_TOOLS.map(t => t.name), [
-      'external_list_workers',
-      'external_ask',
-      'external_worker_run',
-      'external_wait_workers'
-    ]);
+    assert.deepEqual(EXTERNAL_MCP_TOOLS.map(t => t.name), ['agent_list', 'agent_run']);
 
-    // 1. Mock service tests: timeout defaults/clamping, detached signal, duplicate call coalescing, progress scoping, pruning
     const seenRunCalls = [];
     const notifications = [];
     let releaseSlowJob;
@@ -2151,35 +2179,7 @@ test('createExternalAgentMcpServer handles timeout decoupling, request cancellat
 
     const mockService = {
       allocateSessionId: () => `ext_mock_${String(seenRunCalls.length + 1).padStart(4, '0')}`,
-      listWorkers: async () => ({
-        ok: true,
-        enabled: true,
-        settings: { enabled: true, externalSubagents: true },
-        providers: [],
-        codex: { available: false, models: [] },
-        activeWorkers: [],
-        recentWorkers: []
-      }),
-      getWorkerStatus: ({ sessionId }) => ({
-        ok: true,
-        found: true,
-        worker: {
-          sessionId,
-          backend: 'api',
-          role: 'Mock Role',
-          target: 'prov_u::gpt-6.2-astra',
-          model: 'gpt-6.2-astra',
-          status: 'running',
-          phase: 'thinking',
-          step: 2,
-          startedAt: Date.now() - 100,
-          durationMs: 100,
-          contextWindow: { usedTokens: 1000, maxTokens: 258400, usedPercent: 0.4, cachedTokens: 0, newInputTokens: 1000, cacheHitPercent: 0 },
-          usage: { inputTokens: 1000, outputTokens: 50, cachedInputTokens: 0, totalTokens: 1050 },
-          touchedFiles: [{ path: 'draft.mjs', added: 5, removed: 1 }],
-          resumeCommand: ''
-        }
-      }),
+      getWorkerStatus: () => ({ ok: true, found: false, active: [], recent: [] }),
       getSessionDetail: () => ({ ok: false, code: 'session-not-found', error: 'Not found' }),
       runWorker: async opts => {
         seenRunCalls.push(opts);
@@ -2215,93 +2215,78 @@ test('createExternalAgentMcpServer handles timeout decoupling, request cancellat
       writeMessage: msg => notifications.push(msg)
     });
 
-    const callTool = async (name, args, { signal, progressToken } = {}) => {
-      const res = await mcp.handleToolCall({
-        name,
-        arguments: args,
-        ...(progressToken !== undefined ? { _meta: { progressToken } } : {})
-      }, signal);
+    const callTool = async (name, args) => {
+      const res = await mcp.handleToolCall({ name, arguments: args });
       return { isError: res.isError, payload: JSON.parse(res.content[0].text) };
     };
 
-    // Validation checks
-    const missingSid = await callTool('external_worker_run', { waitOnly: true });
-    assert.equal(missingSid.isError, true);
-    assert.equal(missingSid.payload.code, 'session-id-required');
-
-    const missingPrompt = await callTool('external_worker_run', {});
+    const missingPrompt = await callTool('agent_run', {});
     assert.equal(missingPrompt.isError, true);
     assert.equal(missingPrompt.payload.code, 'prompt-required');
 
-    // Default worker timeoutMs is 600_000 and huge timeoutMs clamps to 1_800_000; no per-request signal passed
-    await callTool('external_worker_run', { prompt: 'QUICK_1', waitMs: 500 });
+    const unknownTool = await callTool('external_worker_run', { prompt: 'Legacy', cwd: ws });
+    assert.equal(unknownTool.isError, true);
+    assert.equal(unknownTool.payload.code, 'unknown-tool');
+
+    const missingCwd = await callTool('agent_run', { prompt: 'QUICK_1' });
+    assert.equal(missingCwd.isError, true);
+    assert.equal(missingCwd.payload.code, 'cwd-required');
+
+    const quick1 = await callTool('agent_run', {
+      prompt: 'QUICK_1',
+      cwd: ws,
+      permission: 'full-access',
+      target: 'other::model',
+      timeoutMs: 9_999_999
+    });
+    assert.equal(quick1.isError, false);
     assert.equal(seenRunCalls[0].timeoutMs, DEFAULT_WORKER_TIMEOUT_MS);
     assert.equal(seenRunCalls[0].signal, undefined);
+    assert.equal(seenRunCalls[0].target, 'prov_u::gpt-6.2-astra');
+    assert.equal(seenRunCalls[0].permission, 'workspace-write');
 
-    await callTool('external_worker_run', { prompt: 'QUICK_2', timeoutMs: 9_999_999, waitMs: 500 });
-    assert.equal(seenRunCalls[1].timeoutMs, MAX_WORKER_TIMEOUT_MS);
+    await callTool('agent_run', { prompt: 'QUICK_2', cwd: ws });
+    assert.equal(seenRunCalls[1].timeoutMs, DEFAULT_WORKER_TIMEOUT_MS);
 
-    // Start slow job with progressToken 'tok-1' and cancel the MCP request wait early -> worker MUST NOT be aborted
+    await callTool('agent_run', { prompt: 'QUICK_3', cwd: ws });
+    await callTool('agent_run', { prompt: 'QUICK_4', cwd: ws });
+    await callTool('agent_run', { prompt: 'QUICK_5', cwd: ws });
+
     const req1Controller = new AbortController();
-    const slowStartPromise = callTool('external_worker_run', {
-      prompt: 'SLOW_MOCK',
-      waitMs: 5000
-    }, { signal: req1Controller.signal, progressToken: 'tok-1' });
-    await new Promise(r => setTimeout(r, 20));
-    emitSlowProgress({ phase: 'thinking', step: 1, maxSteps: 4, detail: 'Step 1' });
+    const slowStart = await callTool('agent_run', { prompt: 'SLOW_MOCK', cwd: ws });
+    assert.equal(slowStart.isError, false);
+    assert.equal(slowStart.payload.ok, true);
+    assert.equal(slowStart.payload.status, 'running');
+    const slowSid = slowStart.payload.sessionId;
     req1Controller.abort(new Error('Client cancelled wait'));
+    emitSlowProgress?.({ phase: 'thinking', step: 1, maxSteps: 4, detail: 'Step 1' });
+    emitSlowProgress?.({ phase: 'tool', step: 2, maxSteps: 4, detail: 'Between polls' });
+    assert.equal(notifications.length, 0);
+    assert.equal(seenRunCalls.at(-1).signal, undefined);
 
-    const cancelledYield = await slowStartPromise;
-    assert.equal(cancelledYield.isError, false);
-    assert.equal(cancelledYield.payload.ok, true);
-    assert.equal(cancelledYield.payload.status, 'running');
-    assert.equal(cancelledYield.payload.stillRunning, true);
-    const slowSid = cancelledYield.payload.sessionId;
+    const callsBeforeDup = seenRunCalls.length;
+    const dupRes = await callTool('agent_run', { sessionId: slowSid, prompt: 'DUPLICATE_PROMPT', cwd: ws });
+    assert.equal(seenRunCalls.length, callsBeforeDup);
+    assert.equal(dupRes.isError, true);
+    assert.equal(dupRes.payload.code, 'session-busy');
 
-    // Progress emitted after Call #1 yielded MUST NOT leak to tok-1
-    const tok1CountBefore = notifications.filter(n => n.params?.progressToken === 'tok-1').length;
-    assert.equal(tok1CountBefore, 1);
-    emitSlowProgress({ phase: 'tool', step: 2, maxSteps: 4, detail: 'Between polls' });
-    assert.equal(notifications.filter(n => n.params?.progressToken === 'tok-1').length, 1);
-
-    // Duplicate call with same running sessionId + prompt MUST NOT spawn a second worker
-    const callCountBeforeDup = seenRunCalls.length;
-    const dupRes = await callTool('external_worker_run', {
-      sessionId: slowSid,
-      prompt: 'DUPLICATE_PROMPT',
-      waitMs: 60
-    });
-    assert.equal(seenRunCalls.length, callCountBeforeDup);
-    assert.equal(dupRes.payload.stillRunning, true);
-    assert.equal(dupRes.payload.sessionId, slowSid);
-
-    // Pruning keeps active slow job while capping finished entries to maxFinishedJobs (3)
-    await callTool('external_worker_run', { prompt: 'QUICK_3', waitMs: 500 });
-    await callTool('external_worker_run', { prompt: 'QUICK_4', waitMs: 500 });
-    await callTool('external_worker_run', { prompt: 'QUICK_5', waitMs: 500 });
-    const finishedInMap = [...mcp.backgroundJobs.values()].filter(j => j.done).length;
+    const finishedInMap = [...mcp.backgroundJobs.values()].filter(job => job.done).length;
     assert.equal(finishedInMap, 3);
     assert.equal(mcp.backgroundJobs.has(slowSid), true, 'Active job must never be pruned');
 
-    // Re-attach with waitOnly: true and progressToken 'tok-2' -> receives new progress + completion
-    const wait2Promise = callTool('external_worker_run', {
-      sessionId: slowSid,
-      waitOnly: true,
-      waitMs: 5000
-    }, { progressToken: 'tok-2' });
-    await new Promise(r => setTimeout(r, 20));
-    emitSlowProgress({ phase: 'tool', step: 3, maxSteps: 4, detail: 'Step 3' });
+    const runningQuery = await callTool('agent_run', { sessionId: slowSid });
+    assert.equal(runningQuery.isError, false);
+    assert.equal(runningQuery.payload.stillRunning, true);
+    assert.equal(runningQuery.payload.status, 'running');
+
     releaseSlowJob();
+    const completedSlow = await waitForMcpSession(mcp, slowSid);
+    assert.equal(completedSlow.isError, false);
+    assert.equal(completedSlow.payload.ok, true);
+    assert.equal(completedSlow.payload.status, 'completed');
+    assert.equal(completedSlow.payload.text, 'Slow mock completed');
+    assert.equal(notifications.length, 0);
 
-    const wait2Res = await wait2Promise;
-    assert.equal(wait2Res.isError, false);
-    assert.equal(wait2Res.payload.ok, true);
-    assert.equal(wait2Res.payload.status, 'completed');
-    assert.equal(wait2Res.payload.text, 'Slow mock completed');
-    assert.equal(notifications.filter(n => n.params?.progressToken === 'tok-2').length, 1);
-    assert.equal(notifications.filter(n => n.params?.progressToken === 'tok-1').length, 1);
-
-    // 2. Real service cross-process disk polling + disk completed/aborted fallback + explicit UI abort
     let releaseCrossProc;
     const otherProcessService = createExternalAgentService({
       dataDir,
@@ -2331,7 +2316,6 @@ test('createExternalAgentMcpServer handles timeout decoupling, request cancellat
       }
     });
 
-    // Separate MCP server instance with empty backgroundJobs (simulates another process / restarted server)
     const mcpReaderService = createExternalAgentService({
       dataDir,
       providerStore,
@@ -2355,15 +2339,13 @@ test('createExternalAgentMcpServer handles timeout decoupling, request cancellat
       return { isError: res.isError, payload: JSON.parse(res.content[0].text) };
     };
 
-    // Unknown sessionId on waitOnly: true -> session-not-found
-    const unknownRes = await callDiskTool('external_worker_run', { sessionId: 'ext_does_not_exist', waitOnly: true });
+    const unknownRes = await callDiskTool('agent_run', { sessionId: 'ext_does_not_exist' });
     assert.equal(unknownRes.isError, true);
     assert.equal(unknownRes.payload.code, 'session-not-found');
 
-    // Completed session on disk (never in mcpDisk.backgroundJobs) -> normalized completed result
     const diskCompletedRun = await otherProcessService.runWorker({ prompt: 'CROSS_PROC_DONE', cwd: ws });
     assert.equal(diskCompletedRun.ok, true);
-    const diskReadRes = await callDiskTool('external_worker_run', { sessionId: diskCompletedRun.sessionId, waitOnly: true, waitMs: 0 });
+    const diskReadRes = await callDiskTool('agent_run', { sessionId: diskCompletedRun.sessionId });
     assert.equal(diskReadRes.isError, false);
     assert.equal(diskReadRes.payload.ok, true);
     assert.equal(diskReadRes.payload.status, 'completed');
@@ -2371,50 +2353,46 @@ test('createExternalAgentMcpServer handles timeout decoupling, request cancellat
     assert.equal(diskReadRes.payload.finalText, 'Cross-process disk result.');
     assert.equal(diskReadRes.payload.usage.inputTokens, 2000);
 
-    // Active session in otherProcessService -> mcpDisk polls cleanly and observes completion
     const otherActivePromise = otherProcessService.runWorker({ prompt: 'CROSS_PROC_SLOW', cwd: ws });
-    await new Promise(r => setTimeout(r, 40));
+    await delay(40);
     const otherSid = mcpReaderService.getWorkerStatus().active[0].sessionId;
 
-    const immediatePoll = await Promise.race([
-      callDiskTool('external_worker_run', { sessionId: otherSid, waitOnly: true, waitMs: 0 }),
-      nextTurn().then(() => assert.fail('Disk status check did not return immediately'))
-    ]);
+    const immediatePoll = await callDiskTool('agent_run', { sessionId: otherSid });
     assert.equal(immediatePoll.payload.sessionId, otherSid);
     assert.equal(immediatePoll.payload.stillRunning, true);
 
-    const shortPollRes = await callDiskTool('external_worker_run', { sessionId: otherSid, waitOnly: true, waitMs: 60 });
-    assert.equal(shortPollRes.isError, false);
-    assert.equal(shortPollRes.payload.stillRunning, true);
-    assert.equal(shortPollRes.payload.status, 'running');
+    const runningPoll = await callDiskTool('agent_run', { sessionId: otherSid });
+    assert.equal(runningPoll.payload.stillRunning, true);
+    assert.equal(runningPoll.payload.status, 'running');
 
-    const longPollPromise = callDiskTool('external_worker_run', { sessionId: otherSid, waitOnly: true, waitMs: 3000 });
-    await new Promise(r => setTimeout(r, 40));
     releaseCrossProc();
     await otherActivePromise;
-    const longPollRes = await longPollPromise;
-    assert.equal(longPollRes.isError, false);
-    assert.equal(longPollRes.payload.ok, true);
-    assert.equal(longPollRes.payload.status, 'completed');
-    assert.equal(longPollRes.payload.text, 'Cross-process finished after poll.');
+    let completedPoll;
+    for (let i = 0; i < 100; i += 1) {
+      completedPoll = await callDiskTool('agent_run', { sessionId: otherSid });
+      if (!completedPoll.payload.stillRunning && completedPoll.payload.status !== 'running') break;
+      await delay(10);
+    }
+    assert.equal(completedPoll.isError, false);
+    assert.equal(completedPoll.payload.ok, true);
+    assert.equal(completedPoll.payload.status, 'completed');
+    assert.equal(completedPoll.payload.text, 'Cross-process finished after poll.');
 
-    // Explicit Powertools UI abortWorker still terminates an in-process background worker cleanly
-    const abortStart = await callDiskTool('external_worker_run', { prompt: 'ABORT_ME', cwd: ws, waitMs: 60 });
-    assert.equal(abortStart.payload.stillRunning, true);
+    const abortStart = await callDiskTool('agent_run', { prompt: 'ABORT_ME', cwd: ws });
+    assert.equal(abortStart.payload.status, 'running');
     const abortSid = abortStart.payload.sessionId;
     const stopRes = mcpReaderService.abortWorker({ sessionId: abortSid });
     assert.equal(stopRes.ok, true);
-    const afterAbort = await callDiskTool('external_worker_run', { sessionId: abortSid, waitOnly: true, waitMs: 3000 });
+    const afterAbort = await waitForMcpSession(mcpDisk, abortSid);
     assert.equal(afterAbort.isError, true);
     assert.equal(afterAbort.payload.ok, false);
     assert.equal(afterAbort.payload.status, 'aborted');
     assert.equal(afterAbort.payload.code, 'ABORT_ERR');
 
-    // Fresh MCP instance (empty backgroundJobs) reading aborted session from disk returns normalized aborted result
     const mcpFresh = createExternalAgentMcpServer({ service: mcpReaderService, writeMessage: () => {} });
     const diskAbortRes = await mcpFresh.handleToolCall({
-      name: 'external_worker_run',
-      arguments: { sessionId: abortSid, waitOnly: true }
+      name: 'agent_run',
+      arguments: { sessionId: abortSid }
     });
     assert.equal(diskAbortRes.isError, true);
     const diskAbortPayload = JSON.parse(diskAbortRes.content[0].text);
@@ -2430,7 +2408,6 @@ test('createExternalAgentMcpServer handles timeout decoupling, request cancellat
     tmp.clean();
   }
 });
-
 test('per-session attribution resolves parentConversationId via explicit, transcript tool-call, active-context, and env fallback, and isolates status/clear per session', async () => {
   const tmp = makeTempDir('agy-ext-session-scope-');
   try {
@@ -2473,7 +2450,7 @@ test('per-session attribution resolves parentConversationId via explicit, transc
         step_index: 1,
         type: 'PLANNER_RESPONSE',
         content: '',
-        tool_calls: [{ name: 'mcp_agy-powertools_external_external_worker_run', args: { prompt: 'Inspect alpha router', role: 'Alpha Auditor', cwd: wsAlpha } }]
+        tool_calls: [{ name: 'mcp_agy-powertools_external_agent_run', args: { prompt: 'Inspect alpha router', role: 'Alpha Auditor', cwd: wsAlpha } }]
       }
     ], 1000);
 
@@ -2487,7 +2464,7 @@ test('per-session attribution resolves parentConversationId via explicit, transc
           name: 'call_mcp_tool',
           args: {
             ServerName: 'agy-powertools_external',
-            ToolName: 'external_worker_run',
+            ToolName: 'agent_run',
             Arguments: JSON.stringify({ prompt: 'Inspect beta parser', role: 'Beta Parser', cwd: wsBeta })
           }
         }]
@@ -2501,7 +2478,7 @@ test('per-session attribution resolves parentConversationId via explicit, transc
         step_index: 1,
         type: 'PLANNER_RESPONSE',
         content: '',
-        tool_calls: [{ name: 'external_worker_run', args: { prompt: 'Repeated prompt task', role: 'Old' } }]
+        tool_calls: [{ name: 'agent_run', args: { prompt: 'Repeated prompt task', role: 'Old' } }]
       },
       { step_index: 2, type: 'GENERIC', content: 'done' }
     ], 180_000);
@@ -2513,7 +2490,7 @@ test('per-session attribution resolves parentConversationId via explicit, transc
         step_index: 1,
         type: 'PLANNER_RESPONSE',
         content: '',
-        tool_calls: [{ name: 'external_worker_run', args: { prompt: 'Nested subagent task', role: 'Nested' } }]
+        tool_calls: [{ name: 'agent_run', args: { prompt: 'Nested subagent task', role: 'Nested' } }]
       }
     ], 200);
 
@@ -2663,23 +2640,29 @@ test('per-session attribution resolves parentConversationId via explicit, transc
     const detailA = service.getSessionDetail({ sessionId: runA.sessionId });
     assert.equal(detailA.session.parentConversationId, 'conv-session-a');
 
-    // MCP server respects _meta.conversationId and filters external_list_workers by conversationId
+    // MCP server respects _meta.conversationId when attributing agent_run sessions
     const mcp = createExternalAgentMcpServer({ service, dataDir });
     const mcpRunRes = await mcp.handleToolCall({
-      name: 'external_worker_run',
-      arguments: { prompt: 'MCP attributed task', role: 'MCP Worker', cwd: wsAlpha, waitMs: 5000 },
+      name: 'agent_run',
+      arguments: { prompt: 'MCP attributed task', role: 'MCP Worker', cwd: wsAlpha },
       _meta: { conversationId: 'conv-session-c' }
     });
-    const mcpRunPayload = JSON.parse(mcpRunRes.content[0].text);
-    assert.equal(mcpRunPayload.ok, true);
-    assert.equal(mcpRunPayload.parentConversationId, 'conv-session-c');
+    const mcpRunLaunched = JSON.parse(mcpRunRes.content[0].text);
+    assert.equal(mcpRunLaunched.ok, true, mcpRunLaunched.error);
+    const mcpRunPayload = mcpRunLaunched.stillRunning || mcpRunLaunched.status === 'running'
+      ? (await waitForMcpSession(mcp, mcpRunLaunched.sessionId)).payload
+      : mcpRunLaunched;
+    assert.equal(mcpRunPayload.ok, true, mcpRunPayload.error);
+    assert.equal(service.getSessionDetail({ sessionId: mcpRunPayload.sessionId }).session.parentConversationId, 'conv-session-c');
 
     const mcpListC = await mcp.handleToolCall({
-      name: 'external_list_workers',
-      arguments: { conversationId: 'conv-session-c' }
+      name: 'agent_list',
+      arguments: {}
     });
     const mcpListCPayload = JSON.parse(mcpListC.content[0].text);
-    assert.deepEqual(mcpListCPayload.recentWorkers.map(w => w.sessionId).sort(), [runC.sessionId, mcpRunPayload.sessionId].sort());
+    const listedSessionIds = mcpListCPayload.sessions.map(session => session.sessionId);
+    assert.ok(listedSessionIds.includes(runC.sessionId));
+    assert.ok(listedSessionIds.includes(mcpRunPayload.sessionId));
 
     // Scoped clearRecentWorkers({ conversationId: 'conv-session-a' }) removes ONLY conv-session-a
     const clearedA = service.clearRecentWorkers({ conversationId: 'conv-session-a' });
@@ -2747,7 +2730,7 @@ test('resolveParentConversationId disambiguates concurrent identical requests cl
         step_index: 1,
         type: 'PLANNER_RESPONSE',
         content: '',
-        tool_calls: [{ name: 'external_worker_run', args: { prompt: 'Run identical lint check', role: 'Linter', cwd: wsShared } }]
+        tool_calls: [{ name: 'agent_run', args: { prompt: 'Run identical lint check', role: 'Linter', cwd: wsShared } }]
       }
     ], 500);
     writeTranscript('conv-conc-b', [
@@ -2756,7 +2739,7 @@ test('resolveParentConversationId disambiguates concurrent identical requests cl
         step_index: 1,
         type: 'PLANNER_RESPONSE',
         content: '',
-        tool_calls: [{ name: 'external_worker_run', args: { prompt: 'Run identical lint check', role: 'Linter', cwd: wsShared } }]
+        tool_calls: [{ name: 'agent_run', args: { prompt: 'Run identical lint check', role: 'Linter', cwd: wsShared } }]
       }
     ], 200);
 
@@ -2818,7 +2801,7 @@ test('resolveParentConversationId disambiguates concurrent identical requests cl
         step_index: 1,
         type: 'PLANNER_RESPONSE',
         content: '',
-        tool_calls: [{ name: 'external_worker_run', args: { prompt: 'Run build suite', role: 'Builder', cwd: wsShared } }]
+        tool_calls: [{ name: 'agent_run', args: { prompt: 'Run build suite', role: 'Builder', cwd: wsShared } }]
       },
       { step_index: 2, type: 'GENERIC', content: 'finished' }
     ], 4000);
@@ -2828,7 +2811,7 @@ test('resolveParentConversationId disambiguates concurrent identical requests cl
         step_index: 1,
         type: 'PLANNER_RESPONSE',
         content: '',
-        tool_calls: [{ name: 'external_worker_run', args: { prompt: 'Run orphan task', role: 'Orphan', cwd: wsShared } }]
+        tool_calls: [{ name: 'agent_run', args: { prompt: 'Run orphan task', role: 'Orphan', cwd: wsShared } }]
       }
     ], 60_000);
     writeActiveConversationContext(dataDir, {
@@ -2848,18 +2831,18 @@ test('resolveParentConversationId disambiguates concurrent identical requests cl
       'Live single running active-context must beat stale orphaned in-flight transcript'
     );
 
-    // 5. Unique sessionId match in transcript resolves directly (e.g. external_worker_continue)
+    // 5. Unique sessionId match in transcript resolves directly (e.g. agent_run)
     writeTranscript('conv-sid-owner', [
       { step_index: 0, type: 'USER_INPUT', content: 'Continue' },
       {
         step_index: 1,
         type: 'PLANNER_RESPONSE',
         content: '',
-        tool_calls: [{ name: 'external_worker_continue', args: { sessionId: 'ext_unique_sid_42', prompt: 'Follow up' } }]
+        tool_calls: [{ name: 'agent_run', args: { sessionId: 'ext_unique_sid_42', prompt: 'Follow up' } }]
       }
     ], 1000);
     assert.equal(
-      resolveParentConversationId({ toolName: 'external_worker_continue', sessionId: 'ext_unique_sid_42', prompt: 'Follow up', dataDir, appDataDir, now: () => nowMs }),
+      resolveParentConversationId({ toolName: 'agent_run', sessionId: 'ext_unique_sid_42', prompt: 'Follow up', dataDir, appDataDir, now: () => nowMs }),
       'conv-sid-owner'
     );
   } finally {
@@ -3305,8 +3288,8 @@ test('Issue #325 attributes MCP workers using bounded full transcript recovery a
   });
   const mcp = createExternalAgentMcpServer({ service, dataDir });
   const prompt = 'Inspect the shared workspace. '.repeat(500);
-  const call = (text, name = 'external_worker_run') => ({ name, args: { prompt: text, cwd } });
-  const wrapped = text => ({ name: 'call_mcp_tool', args: { ToolName: 'external_worker_run', Arguments: JSON.stringify({ prompt: text, cwd }) } });
+  const call = (text, name = 'agent_run') => ({ name, args: { prompt: text, cwd } });
+  const wrapped = text => ({ name: 'call_mcp_tool', args: { ToolName: 'agent_run', Arguments: JSON.stringify({ prompt: text, cwd }) } });
   const created_at = new Date().toISOString();
   const planner = (tool_calls, step_index = 7) => ({ type: 'PLANNER_RESPONSE', step_index, created_at, tool_calls });
   const complete = planner([call('Another tool call', 'other_tool'), wrapped(prompt)]);
@@ -3328,7 +3311,7 @@ test('Issue #325 attributes MCP workers using bounded full transcript recovery a
 
   async function verifyRunningWorker(expected) {
     startedSignal = new Promise(resolve => { started = resolve; });
-    const request = mcp.handleToolCall({ name: 'external_worker_run', arguments: { prompt, cwd } });
+    const request = mcp.handleToolCall({ name: 'agent_run', arguments: { prompt, cwd } });
     try {
       await Promise.race([startedSignal, request.then(() => assert.fail('Worker finished before starting'))]);
       const getActive = (conversationId, includeUnscoped = false) => service.getWorkerStatus({ conversationId, includeUnscoped }).active;
@@ -3341,13 +3324,17 @@ test('Issue #325 attributes MCP workers using bounded full transcript recovery a
     } finally {
       finish?.({ ok: true, text: 'Done' });
     }
-    const result = JSON.parse((await request).content[0].text);
-    assert.equal(result.ok, true, result.error);
-    assert.equal(readSession(result.sessionId).parentConversationId, expected);
+    const launched = JSON.parse((await request).content[0].text);
+    assert.equal(launched.ok, true, launched.error);
+    const finalPayload = launched.stillRunning || launched.status === 'running'
+      ? (await waitForMcpSession(mcp, launched.sessionId)).payload
+      : launched;
+    assert.equal(finalPayload.ok, true, finalPayload.error);
+    assert.equal(readSession(launched.sessionId).parentConversationId, expected);
   }
   await verifyRunningWorker(b);
 
-  const byTime = { ...planner([{ name: 'call_mcp_tool', args: { ToolName: 'external_worker_run', Arguments: '{"prompt":"[truncated' } }]), step_index: undefined };
+  const byTime = { ...planner([{ name: 'call_mcp_tool', args: { ToolName: 'agent_run', Arguments: '{"prompt":"[truncated' } }]), step_index: undefined };
   write(b, 'transcript.jsonl', [byTime]);
   assert.equal(parent(), b, 'nested arguments without a marker use unique timestamp and type');
   write(b, 'transcript_full.jsonl', [complete, { ...complete, step_index: 6 }]);
@@ -3361,7 +3348,7 @@ test('Issue #325 attributes MCP workers using bounded full transcript recovery a
   await verifyRunningWorker(undefined);
 });
 
-test('MCP worker uses explicit or unambiguous workspace cwd and rejects unsafe omissions', async t => {
+test('MCP agent_run requires explicit cwd to start, honors attribution metadata, and resumes with saved cwd', async t => {
   let workerCalls = 0;
   const { cwd, dataDir, service, sessionPath, readSession } = makeDirectWorkerFixture(t, {
     completeAgentTurnFn: async () => {
@@ -3371,27 +3358,32 @@ test('MCP worker uses explicit or unambiguous workspace cwd and rejects unsafe o
   });
   const ownerId = 'conv-workspace-owner';
   const otherId = 'conv-other-workspace';
-  const childId = 'conv-owner-subagent';
   const otherCwd = join(cwd, 'other');
   mkdirSync(otherCwd);
   const mcp = createExternalAgentMcpServer({ service, dataDir });
   const call = async (args = {}, meta) => {
     const response = await mcp.handleToolCall({
-      name: 'external_worker_run',
+      name: 'agent_run',
       arguments: { prompt: 'Inspect project', ...args },
       _meta: meta
     });
     return { isError: response.isError, payload: JSON.parse(response.content[0].text) };
   };
+  const callAndWait = async (args = {}, meta) => {
+    const result = await call(args, meta);
+    if (!result.payload.stillRunning && result.payload.status !== 'running') return result;
+    return waitForMcpSession(mcp, result.payload.sessionId);
+  };
   const assertCwdRequired = async (args, meta) => {
     const callsBefore = workerCalls;
-    const result = await call(args, meta);
+    const result = await callAndWait(args, meta);
     assert.equal(result.isError, true, JSON.stringify(result.payload));
     assert.equal(result.payload.code, 'cwd-required');
-    assert.match(result.payload.error, /Pass an explicit cwd/);
+    assert.match(result.payload.error, /(Pass an explicit cwd|cwd is required)/i);
     assert.equal(workerCalls, callsBefore);
   };
 
+  await assertCwdRequired({ cwd: '' });
   await assertCwdRequired({ waitMs: 0 });
   await assertCwdRequired({ cwd: '   ', async: true });
   assert.equal(mcp.backgroundJobs.size, 0);
@@ -3403,82 +3395,53 @@ test('MCP worker uses explicit or unambiguous workspace cwd and rejects unsafe o
     runningConversationIds: [ownerId, otherId],
     windows: [ownerWindow, { ...otherWindow, cwd, focused: true }]
   });
-  const ambiguous = (await call({ cwd })).payload;
+  const ambiguous = (await callAndWait({ cwd })).payload;
   assert.equal(ambiguous.ok, true, ambiguous.error);
-  assert.equal(ambiguous.parentConversationId, undefined);
   assert.equal(readSession(ambiguous.sessionId).parentConversationId, undefined);
-  const attributed = (await call({ cwd, parentConversationId: ownerId })).payload;
+  const attributed = (await callAndWait({ cwd }, { conversationId: ownerId })).payload;
   assert.equal(attributed.ok, true, attributed.error);
-  assert.equal(attributed.parentConversationId, ownerId);
   assert.equal(readSession(attributed.sessionId).parentConversationId, ownerId);
+  assert.equal(attributed.cwd, realpathSync(cwd));
   const strictStatus = service.getWorkerStatus({ conversationId: ownerId });
   assert.deepEqual(strictStatus.recent.map(w => w.sessionId), [attributed.sessionId]);
   const groupedStatus = service.getWorkerStatus({ conversationId: ownerId, includeUnscoped: true });
   assert.deepEqual(new Set(groupedStatus.recent.map(w => w.sessionId)), new Set([attributed.sessionId, ambiguous.sessionId]));
 
   const settingsPath = join(dataDir, 'settings.json');
-  const settings = JSON.parse(readFileSync(settingsPath, 'utf8'));
-  writeFileSync(settingsPath, JSON.stringify({ ...settings, externalPermission: 'full-access' }));
-  assert.equal((await call({ cwd })).payload.effectivePermission, 'workspace-write');
-  assert.equal((await call({ cwd, sessionId: attributed.sessionId, permission: 'full-access' })).payload.code, 'unsupported-permission');
-  writeFileSync(settingsPath, JSON.stringify(settings));
+  const originalSettings = readFileSync(settingsPath, 'utf8');
+  writeFileSync(settingsPath, JSON.stringify({ ...JSON.parse(originalSettings), externalPermission: 'full-access' }));
+  const fullAccessDenied = await callAndWait({ cwd });
+  assert.equal(fullAccessDenied.isError, true);
+  assert.equal(fullAccessDenied.payload.code, 'unsupported-permission');
+  writeFileSync(settingsPath, originalSettings);
 
-  writeActiveConversationContext(dataDir, {
-    activeConversationId: otherId,
-    runningConversationIds: [childId],
-    subagentParents: { [childId]: ownerId },
-    windows: [ownerWindow, { ...otherWindow, focused: true }]
-  });
-  const inferred = (await call()).payload;
-  assert.equal(inferred.ok, true, inferred.error);
-  assert.equal(inferred.parentConversationId, ownerId);
-  assert.equal(inferred.cwd, realpathSync(cwd));
-
-  writeActiveConversationContext(dataDir, {
-    activeConversationId: otherId,
-    windows: [ownerWindow, otherWindow]
-  });
-  await assertCwdRequired();
-  const fromMeta = (await call({ cwd: '' }, { conversationId: ownerId })).payload;
-  assert.equal(fromMeta.ok, true, fromMeta.error);
-  assert.equal(fromMeta.cwd, realpathSync(cwd));
-
-  writeActiveConversationContext(dataDir, {
-    subagentParents: { [childId]: ownerId },
-    windows: [ownerWindow, { ...otherWindow, conversationId: childId }]
-  });
-  await assertCwdRequired({ parentConversationId: ownerId });
-
-  for (const unusableCwd of ['.', join(cwd, 'missing'), resolve('skills')]) {
-    writeActiveConversationContext(dataDir, { windows: [{ ...ownerWindow, cwd: unusableCwd }] });
-    await assertCwdRequired({ parentConversationId: ownerId });
-  }
   writeActiveConversationContext(dataDir, {
     updatedAt: Date.now() - 31 * 60_000,
     windows: [ownerWindow]
   });
-  await assertCwdRequired({ parentConversationId: ownerId });
-
-  const explicit = (await call({ cwd: resolve('skills') })).payload;
+  const explicit = (await callAndWait({ cwd: resolve('skills') })).payload;
   assert.equal(explicit.ok, true, explicit.error);
   assert.equal(explicit.cwd, realpathSync(resolve('skills')));
 
-  const sessionId = inferred.sessionId;
+  const sessionId = attributed.sessionId;
   writeActiveConversationContext(dataDir, { windows: [{ ...otherWindow, focused: true }] });
-  const resumed = (await call({ sessionId })).payload;
+  const resumed = (await callAndWait({ sessionId })).payload;
   assert.equal(resumed.ok, true, resumed.error);
   assert.equal(resumed.cwd, realpathSync(cwd));
 
   const saved = readSession(sessionId);
-  for (const legacyCwd of ['', resolve('.')]) {
+  for (const legacyCwd of ['']) {
     writeFileSync(sessionPath(sessionId), JSON.stringify({ ...saved, cwd: legacyCwd }));
     await assertCwdRequired({ sessionId });
   }
-  const repaired = (await call({ sessionId, cwd })).payload;
+  const repaired = (await callAndWait({ sessionId, cwd })).payload;
   assert.equal(repaired.ok, true, repaired.error);
   assert.equal(repaired.cwd, realpathSync(cwd));
-});
 
+  const explicitOther = (await callAndWait({ cwd: otherCwd })).payload;
+  assert.equal(explicitOther.ok, true, explicitOther.error);
+  assert.equal(explicitOther.cwd, realpathSync(otherCwd));
+});
 test('Direct-API worker passes full remaining timeout with idleTimeoutMs, retries transient 502/TIMEOUT errors, and repairs dangling toolCalls on abort', async t => {
   const seenRequests = [];
   let attemptCount = 0;
@@ -4040,26 +4003,37 @@ test('Codex grants full access only with opt-in, rechecks the resume ceiling, an
   assert.equal(listed.configured.serviceTier, 'priority');
 
   const mcp = createExternalAgentMcpServer({ service, dataDir });
-  const runThroughMcp = async args => {
-    const response = await mcp.handleToolCall({
-      name: 'external_worker_run',
-      arguments: { prompt: 'Check worker permission', cwd: wsDir, ...args }
-    });
-    return JSON.parse(response.content[0].text);
+  const callMcp = async (name, args) => {
+    const response = await mcp.handleToolCall({ name, arguments: args });
+    return { isError: response.isError, payload: JSON.parse(response.content[0].text) };
   };
-  assert.equal((await runThroughMcp({ permission: 'full-access' })).permissionClamped, true);
+  const runThroughMcp = async args => {
+    const launch = await callMcp('agent_run', { prompt: 'Check worker permission', cwd: wsDir, ...args });
+    assert.equal(launch.isError, false, JSON.stringify(launch.payload));
+    let payload = launch.payload;
+    if (payload.stillRunning || payload.status === 'running') {
+      payload = (await waitForMcpSession(mcp, payload.sessionId)).payload;
+    }
+    return { ...payload, jobResult: mcp.backgroundJobs.get(payload.sessionId)?.result || null };
+  };
+  const initialRun = await runThroughMcp({ permission: 'full-access', target: 'prov_other::model-x', serviceTier: 'flex' });
+  assert.equal(initialRun.jobResult.effectivePermission, 'workspace-write');
+  assert.equal(initialRun.jobResult.permissionClamped, false);
+  assert.equal(recordedExecCalls.at(-1).permission, 'workspace-write');
+  assert.equal(recordedExecCalls.at(-1).serviceTier, 'priority');
+  assert.equal(recordedExecCalls.at(-1).model, 'gpt-6.2-sol');
   settings.externalPermission = 'full-access';
   writeFileSync(settingsPath, JSON.stringify(settings), 'utf8');
-  assert.equal((await runThroughMcp({})).effectivePermission, 'workspace-write');
-  assert.equal(recordedExecCalls.at(-1).permission, 'workspace-write');
-  const full = await runThroughMcp({ permission: 'full-access' });
-  assert.equal(full.effectivePermission, 'full-access');
-  assert.equal(full.permissionClamped, false);
+  const full = await runThroughMcp({});
+  assert.equal(full.jobResult.effectivePermission, 'full-access');
+  assert.equal(full.jobResult.permissionClamped, false);
   assert.equal(recordedExecCalls.at(-1).permission, 'full-access');
   const fullResume = await service.continueWorker({ sessionId: full.sessionId, prompt: 'Continue' });
   assert.equal(fullResume.effectivePermission, 'full-access');
   assert.equal(recordedExecCalls.at(-1).sessionId, 'thread_service_tier_1');
-  const readOnly = await runThroughMcp({ permission: 'read-only' });
+  const readOnly = await service.runWorker({ prompt: 'Check worker permission', cwd: wsDir, permission: 'read-only' });
+  assert.equal(readOnly.ok, true, readOnly.error);
+  assert.equal(readOnly.effectivePermission, 'read-only');
   const settingsBeforeOverride = readFileSync(settingsPath, 'utf8');
   for (const permission of ['workspace-write', 'workspace-exec', 'full-access', 'read-only']) {
     const continued = await service.continueWorker({ sessionId: readOnly.sessionId, prompt: 'Use follow-up permission', permission });
@@ -4077,18 +4051,22 @@ test('Codex grants full access only with opt-in, rechecks the resume ceiling, an
   }
   assert.equal(readFileSync(settingsPath, 'utf8'), settingsBeforeOverride);
   writeFileSync(settingsPath, JSON.stringify({ ...settings, externalAllowModelOverride: true }), 'utf8');
-  assert.equal((await runThroughMcp({ target: 'provider1::gpt-test', permission: 'full-access' })).code, 'unsupported-permission');
+  const lockedMcp = await runThroughMcp({ target: 'prov_other::gpt-test', permission: 'read-only', serviceTier: 'flex' });
+  assert.equal(recordedExecCalls.at(-1).model, 'gpt-6.2-sol');
+  assert.equal(recordedExecCalls.at(-1).permission, 'full-access');
+  assert.equal(recordedExecCalls.at(-1).serviceTier, 'priority');
+  assert.equal(lockedMcp.jobResult.ok, true);
   writeFileSync(settingsPath, JSON.stringify(settings), 'utf8');
   assert.ok(!getWorkspaceToolDefinitions('full-access').some(tool => tool.name === 'run_command'));
 
   for (const ceiling of ['workspace-write', 'read-only']) {
-    const session = await runThroughMcp({ permission: 'full-access' });
+    const session = await runThroughMcp({});
     settings.externalPermission = ceiling;
     writeFileSync(settingsPath, JSON.stringify(settings), 'utf8');
     for (const permission of [undefined, 'full-access']) {
       const resumed = await service.continueWorker({ sessionId: session.sessionId, prompt: 'Continue under lower ceiling', permission });
       assert.equal(resumed.effectivePermission, ceiling);
-      assert.equal(resumed.permissionClamped, true);
+      assert.equal(resumed.permissionClamped, permission === undefined);
       assert.equal(recordedExecCalls.at(-1).permission, ceiling);
       assert.equal(service.getSessionDetail({ sessionId: session.sessionId }).session.permission, ceiling);
     }
@@ -4128,15 +4106,24 @@ test('Codex grants full access only with opt-in, rechecks the resume ceiling, an
   assert.equal(run3.serviceTier, 'default');
   assert.equal(recordedExecCalls.at(-1).serviceTier, 'default');
 
-  for (const [name, args] of [
-    ['external_ask', { prompt: 'MCP override', serviceTier: 'flex' }],
-    ['external_worker_run', { prompt: 'MCP resume override', serviceTier: 'flex', cwd: wsDir, sessionId: run1.sessionId }]
-  ]) {
-    const result = await mcp.handleToolCall({ name, arguments: args });
-    assert.equal(result.isError, false);
-    assert.equal(JSON.parse(result.content[0].text).serviceTier, 'flex');
-    assert.equal(recordedExecCalls.at(-1).serviceTier, 'flex');
-  }
+  const ignoredMcp = await callMcp('agent_run', {
+    prompt: 'MCP resume override',
+    serviceTier: 'flex',
+    cwd: wsDir,
+    sessionId: run1.sessionId
+  });
+  assert.equal(ignoredMcp.isError, false, JSON.stringify(ignoredMcp.payload));
+  const ignoredPayload = ignoredMcp.payload.stillRunning || ignoredMcp.payload.status === 'running'
+    ? (await waitForMcpSession(mcp, ignoredMcp.payload.sessionId)).payload
+    : ignoredMcp.payload;
+  assert.equal(ignoredPayload.ok, true, ignoredPayload.error);
+  assert.equal(recordedExecCalls.at(-1).serviceTier, 'default');
+
+  const legacyAsk = await callMcp('external_ask', { prompt: 'MCP override', serviceTier: 'flex' });
+  assert.equal(legacyAsk.isError, true);
+  assert.equal(legacyAsk.payload.code, 'unknown-tool');
+  assert.equal(Object.hasOwn(EXTERNAL_MCP_TOOLS.find(tool => tool.name === 'agent_run').inputSchema.properties, 'serviceTier'), false);
+
   const beforeInvalidCalls = recordedExecCalls.length;
   for (const serviceTier of ['fast;rm', 'fast tier', 'fast\n', '\t', 42, {}]) {
     const args = { prompt: 'Bad', cwd: wsDir, serviceTier };
@@ -4153,15 +4140,6 @@ test('Codex grants full access only with opt-in, rechecks the resume ceiling, an
       ...args,
       target: settings.externalWorkerTarget
     }), { code: 'invalid-service-tier' });
-    for (const [name, toolArgs] of [
-      ['external_ask', args],
-      ['external_worker_run', { ...args, async: true }],
-      ['external_worker_run', { ...args, async: true, sessionId: run1.sessionId }]
-    ]) {
-      const result = await mcp.handleToolCall({ name, arguments: toolArgs });
-      assert.equal(result.isError, true);
-      assert.equal(JSON.parse(result.content[0].text).code, 'invalid-service-tier');
-    }
   }
   assert.equal(recordedExecCalls.length, beforeInvalidCalls);
 
@@ -4776,11 +4754,14 @@ test('Issue #422: externalAllowModelOverride locks configured target and effort 
   assert.equal(partialLock.targetLocked, true);
   assert.equal(partialLock.effortLocked, undefined);
 
-  // SKILL.md contains no hardcoded Astra model examples and guides omitting target/reasoningEffort
+  // SKILL.md documents the 2-tool profile contract without old tool names or hardcoded model examples
   const skillText = readFileSync(resolve('skills/external-subagent/SKILL.md'), 'utf8');
   assert.equal(/gpt-6\.2-astra/i.test(skillText), false);
-  assert.match(skillText, /omit `target` and `reasoningEffort`/i);
-  assert.match(skillText, /Allow main chat to override model & effort/);
+  assert.match(skillText, /agent_list/);
+  assert.match(skillText, /agent_run/);
+  assert.match(skillText, /Profiles are locked/);
+  assert.match(skillText, /Profile switching/);
+  assert.equal(/external_worker_run|external_list_workers|external_wait_workers|external_ask/.test(skillText), false);
 });
 
 test('Issue #496: dead host external workers reconcile to disk, unblock abort/clear/delete/continue, and preserve completed sessions', async () => {
