@@ -380,3 +380,70 @@ test('subagent steps do not pollute primary usage chain', () => {
   assert.deepEqual(result.counts, { ...zeroCounts(), prefix_drift: 1 });
   assert.equal(result.totalBusts, 1);
 });
+
+test('non-compaction CHECKPOINT between turns is not attributed as compaction', () => {
+  const result = analyzeCacheAttribution([
+    step({ at: iso(0) }),
+    { type: 'CHECKPOINT', created_at: iso(1), isCompaction: false },
+    bust({ at: iso(400) })
+  ]);
+  assert.deepEqual(result.counts, { ...zeroCounts(), ttl_idle_expiry: 1 });
+  assert.equal(result.latest.cause, 'ttl_idle_expiry');
+
+  const shortGap = analyzeCacheAttribution([
+    step({ at: iso(0) }),
+    { type: 'CHECKPOINT', created_at: iso(1), isCompaction: false },
+    bust({ at: iso(10) })
+  ]);
+  assert.deepEqual(shortGap.counts, { ...zeroCounts(), prefix_drift: 1 });
+  assert.equal(shortGap.latest.cause, 'prefix_drift');
+
+  const summary = analyzeCacheAttribution([
+    step({ at: iso(0) }),
+    { type: 'CHECKPOINT', created_at: iso(1), summaryTokens: 500 },
+    bust({ at: iso(10) })
+  ]);
+  assert.deepEqual(summary.counts, { ...zeroCounts(), compaction_or_truncation: 1 });
+  assert.equal(summary.latest.cause, 'compaction_or_truncation');
+});
+
+test('non-compaction CHECKPOINT usage does not pollute primary usage chain', () => {
+  const result = analyzeCacheAttribution([
+    step({ at: iso(0) }),
+    {
+      type: 'CHECKPOINT',
+      created_at: iso(5),
+      isCompaction: false,
+      model: 'model-x',
+      modelUsage: { inputTokens: 9000, cacheReadTokens: 0, outputTokens: 0 }
+    },
+    bust({ at: iso(10) })
+  ]);
+  assert.deepEqual(result.counts, { ...zeroCounts(), prefix_drift: 1 });
+  assert.equal(result.totalBusts, 1);
+  assert.equal(result.latest.cause, 'prefix_drift');
+});
+
+test('SYSTEM_MESSAGE wrapped in USER_INPUT is recognized as system injection', () => {
+  const result = analyzeCacheAttribution([
+    step({ at: iso(0) }),
+    {
+      type: 'USER_INPUT',
+      created_at: iso(1),
+      content:
+        'The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n<SYSTEM_MESSAGE>updated instructions</SYSTEM_MESSAGE>\n<USER_REQUEST>hello</USER_REQUEST>'
+    },
+    bust({ at: iso(10) })
+  ]);
+  assert.deepEqual(result.counts, { ...zeroCounts(), system_injection: 1 });
+  assert.equal(result.latest.cause, 'system_injection');
+});
+
+test('tiny context fluctuations below threshold are not reported as busts', () => {
+  const result = analyzeCacheAttribution([
+    step({ at: iso(0), input: 50, cacheRead: 50 }),
+    step({ at: iso(10), input: 90, cacheRead: 0 })
+  ]);
+  assert.equal(result.totalBusts, 0);
+  assert.equal(result.latest, null);
+});
