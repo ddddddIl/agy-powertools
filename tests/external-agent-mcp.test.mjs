@@ -195,6 +195,32 @@ test('agent_list exposes only the default profile when switching is locked and a
   assert.deepEqual(empty.payload.profiles, []);
 });
 
+test('agent_list reports failed recent sessions that omit status instead of running', async t => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'agy-mcp-list-recent-fail-'));
+  t.after(() => rmSync(dataDir, { recursive: true, force: true }));
+  writeSettings(dataDir, baseSettings());
+  const service = {
+    getWorkerStatus: () => ({
+      ok: true,
+      active: [],
+      recent: [
+        { sessionId: 'ext_recent_fail_1', role: 'Recent Worker', ok: false, error: 'boom', code: 'E_X' },
+        { sessionId: 'ext_recent_done_1', role: 'Recent Worker', ok: true }
+      ]
+    })
+  };
+  const mcp = createExternalAgentMcpServer({ service, dataDir });
+
+  const res = await callMcpTool(mcp, 'agent_list', {});
+  assert.equal(res.isError, false);
+  const failed = res.payload.sessions.find(session => session.sessionId === 'ext_recent_fail_1');
+  assert.ok(failed);
+  assert.equal(failed.status, 'failed');
+  const done = res.payload.sessions.find(session => session.sessionId === 'ext_recent_done_1');
+  assert.ok(done);
+  assert.equal(done.status, 'completed');
+});
+
 test('agent_run launches asynchronously, queries running status, delivers output wake, and returns completed result', async t => {
   const dataDir = mkdtempSync(join(tmpdir(), 'agy-mcp-async-'));
   const cwd = join(dataDir, 'ws');

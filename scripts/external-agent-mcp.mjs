@@ -318,6 +318,10 @@ function isFailureStatus(status) {
   return Boolean(status) && status !== 'completed' && status !== 'running' && status !== 'missing';
 }
 
+function isRunningWorker(worker) {
+  return normalizeOutcomeStatus(null, worker, 'completed') === 'running';
+}
+
 function extractResultOutput(res, { includeError = true, status = '' } = {}) {
   if (!res || typeof res !== 'object') return '';
   if (typeof res.text === 'string' && res.text) return res.text;
@@ -528,7 +532,7 @@ export function createExternalAgentMcpServer({
       };
     }
     const live = readLiveWorker(sid);
-    if (live && live.status === 'running') {
+    if (isRunningWorker(live)) {
       return {
         sessionId: sid,
         status: 'running',
@@ -749,7 +753,12 @@ export function createExternalAgentMcpServer({
       ? { wakeArmed: false, note: '' }
       : await armJobWake(job);
     if (job.done) {
-      scheduleWakeEvaluation(job);
+      if (wakeInfo.wakeArmed && wakeInfo.batchId) {
+        try {
+          suppressBatchesForShutdown({ dataDir, batchIds: [wakeInfo.batchId], now });
+        } catch {}
+        ownedBatchIds.delete(wakeInfo.batchId);
+      }
       const result = job.result && typeof job.result === 'object'
         ? job.result
         : { ok: false, status: 'failed', error: 'Worker finished without a result' };
@@ -793,7 +802,8 @@ export function createExternalAgentMcpServer({
       const sid = normalizeSafeSessionId(record?.sessionId);
       if (!sid || seen.has(sid)) return;
       seen.add(sid);
-      const status = statusOverride || (typeof record?.status === 'string' && record.status ? record.status : 'running');
+      const rawStatus = statusOverride || (typeof record?.status === 'string' ? record.status : '');
+      const status = normalizeOutcomeStatus({ status: rawStatus, ok: record?.ok }, null, 'completed');
       entries.push({
         sessionId: sid,
         role: typeof record?.role === 'string' && record.role.trim()
@@ -886,7 +896,7 @@ export function createExternalAgentMcpServer({
       ? service.getWorkerStatus({ sessionId })
       : null;
     const worker = statusRes?.found ? statusRes.worker : null;
-    const diskDetail = worker?.status === 'running' ? null : readDiskDetail(sessionId, worker);
+    const diskDetail = isRunningWorker(worker) ? null : readDiskDetail(sessionId, worker);
     if (!statusRes?.found && !diskDetail) {
       return {
         ok: false,
@@ -996,10 +1006,10 @@ export function createExternalAgentMcpServer({
       ? service.getWorkerStatus({ sessionId })
       : null;
     const worker = statusRes?.found ? statusRes.worker : null;
-    if (worker?.status === 'running') {
+    if (isRunningWorker(worker)) {
       return { ok: false, code: 'session-busy', error: `Session ${sessionId} is currently running` };
     }
-    const diskDetail = worker?.status === 'running' ? null : readDiskDetail(sessionId, worker);
+    const diskDetail = isRunningWorker(worker) ? null : readDiskDetail(sessionId, worker);
     const hasLookup = typeof service.getWorkerStatus === 'function' || typeof service.getSessionDetail === 'function';
     if (hasLookup && !worker && !diskDetail) {
       return {
