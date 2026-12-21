@@ -983,6 +983,7 @@ export function createExternalAgentMcpServer({
       profile: profile.id,
       prompt,
       initialSessionId: jobSessionId,
+      initialRunId: job.runId,
       ...(resolvedParentConversationId ? { parentConversationId: resolvedParentConversationId } : {}),
       ...(meta ? { meta } : {}),
       role: jobRole,
@@ -1087,6 +1088,7 @@ export function createExternalAgentMcpServer({
     const runOpts = {
       prompt,
       sessionId,
+      initialRunId: job.runId,
       ...(resolvedParentConversationId ? { parentConversationId: resolvedParentConversationId } : {}),
       ...(meta ? { meta } : {}),
       role: jobRole,

@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -313,6 +313,264 @@ test('agent_run launches asynchronously, queries running status, delivers output
   assert.equal(done.payload.totalAdded, 3);
   assert.equal(done.payload.totalRemoved, 1);
   assert.deepEqual(done.payload.profile, { id: 'profile_default', name: 'Default' });
+});
+
+test('agent_run passes initialRunId on launch and resume and keeps wake, query, and batch ack consistent', async t => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'agy-mcp-runid-sync-'));
+  const cwd = join(dataDir, 'ws');
+  mkdirSync(cwd, { recursive: true });
+  t.after(() => rmSync(dataDir, { recursive: true, force: true }));
+  writeSettings(dataDir, baseSettings());
+
+  const sessionId = 'ext_runid_sync_1';
+  const pending = [];
+  const apiCalls = [];
+  const service = {
+    allocateSessionId: () => sessionId,
+    runWorker(opts) {
+      return new Promise(resolve => pending.push({ opts, resolve }));
+    }
+  };
+  const mcp = createExternalAgentMcpServer({
+    service,
+    dataDir,
+    env: {
+      ANTIGRAVITY_CONVERSATION_ID: 'conv-runid-sync',
+      ANTIGRAVITY_AGENTAPI_EXE: '/mock/bin/antigravity',
+      ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:49902'
+    },
+    execFileFn: async (exe, args, opts) => {
+      apiCalls.push({ exe, args, opts });
+      return { stdout: '', stderr: '' };
+    },
+    pluginRoot: PLUGIN_ROOT
+  });
+
+  const launch = await callMcpTool(mcp, 'agent_run', { prompt: 'First run', cwd });
+  assert.equal(launch.isError, false);
+  const firstJob = mcp.backgroundJobs.get(sessionId);
+  assert.ok(firstJob);
+  assert.equal(pending[0].opts.initialSessionId, sessionId);
+  assert.equal(pending[0].opts.initialRunId, firstJob.runId);
+  pending[0].resolve({
+    ok: true,
+    status: 'completed',
+    sessionId,
+    text: 'first output'
+  });
+  await flushWakes(mcp);
+
+  const firstMeta = JSON.parse(apiCalls[0].args[5].split('\n').find(line => line.startsWith('{')));
+  assert.equal(firstMeta.ready[0].runId, firstJob.runId);
+  const firstQuery = await callMcpTool(mcp, 'agent_run', { sessionId });
+  assert.equal(firstQuery.isError, false);
+  assert.equal(firstQuery.payload.runId, firstJob.runId);
+  assert.equal(firstQuery.payload.runId, firstMeta.ready[0].runId);
+  assert.equal(readBatch({ dataDir, batchId: firstJob.batchId }).state, 'acked');
+
+  const resume = await callMcpTool(mcp, 'agent_run', { sessionId, prompt: 'Second run' });
+  assert.equal(resume.isError, false);
+  assert.equal(resume.payload.status, 'running');
+  const secondJob = mcp.backgroundJobs.get(sessionId);
+  assert.ok(secondJob);
+  assert.notEqual(secondJob.runId, firstJob.runId);
+  assert.equal(pending[1].opts.initialRunId, secondJob.runId);
+  pending[1].resolve({
+    ok: true,
+    status: 'completed',
+    sessionId,
+    runId: secondJob.runId,
+    text: 'second output'
+  });
+  await flushWakes(mcp);
+
+  assert.equal(secondJob.serviceRunId, secondJob.runId);
+  const secondMeta = JSON.parse(apiCalls[1].args[5].split('\n').find(line => line.startsWith('{')));
+  assert.equal(secondMeta.ready[0].runId, secondJob.runId);
+  const secondQuery = await callMcpTool(mcp, 'agent_run', { sessionId });
+  assert.equal(secondQuery.isError, false);
+  assert.equal(secondQuery.payload.runId, secondJob.runId);
+  assert.equal(secondQuery.payload.runId, secondMeta.ready[0].runId);
+  assert.equal(readBatch({ dataDir, batchId: secondJob.batchId }).state, 'acked');
+});
+
+test('MCP disk fallback keeps wake, query, batch ack, and watchdog runId consistent after background job eviction', async t => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'agy-mcp-runid-disk-'));
+  const cwd = join(dataDir, 'ws');
+  mkdirSync(cwd, { recursive: true });
+  t.after(() => rmSync(dataDir, { recursive: true, force: true }));
+  const profile = {
+    id: 'profile_disk',
+    name: 'Disk',
+    description: '',
+    target: 'prov_disk::model-disk',
+    effort: '',
+    permission: 'read-only',
+    serviceTier: ''
+  };
+  writeSettings(dataDir, baseSettings([profile], { externalDefaultProfileId: profile.id }));
+
+  const provider = {
+    id: 'prov_disk',
+    name: 'Disk Provider',
+    protocol: 'openai',
+    baseUrl: 'https://api.example.com/v1',
+    apiKey: 'sk-test',
+    models: ['model-disk']
+  };
+  const providerStore = {
+    list: () => [provider],
+    get: id => (id === provider.id ? provider : null),
+    resolveModel: ref => {
+      const [pid, model] = ref.split('::');
+      if (pid !== provider.id) return { ok: false, code: 'provider-not-found', error: 'Not found' };
+      return {
+        ok: true,
+        provider: { id: provider.id, name: provider.name, protocol: 'openai' },
+        protocol: 'openai',
+        baseUrl: provider.baseUrl,
+        apiKey: provider.apiKey,
+        model
+      };
+    },
+    resolveModelAsync: async ref => providerStore.resolveModel(ref)
+  };
+
+  const pendingTurns = [];
+  const runOpts = [];
+  let pendingWorkerPromise = null;
+  const baseService = createExternalAgentService({
+    dataDir,
+    home: dataDir,
+    env: {},
+    providerStore,
+    listCodexModelsFn: async () => ({
+      available: false,
+      path: '',
+      version: '',
+      source: '',
+      fromPath: false,
+      hasCodexHome: false,
+      defaultModel: '',
+      defaultEffort: '',
+      defaultContextWindow: null,
+      models: []
+    }),
+    completeAgentTurnFn: callOpts => new Promise(resolve => {
+      pendingTurns.push({ resolve, signal: callOpts.signal });
+    })
+  });
+  const service = {
+    allocateSessionId: target => baseService.allocateSessionId(target),
+    runWorker: opts => {
+      runOpts.push(opts);
+      pendingWorkerPromise = baseService.runWorker(opts);
+      return pendingWorkerPromise;
+    },
+    getWorkerStatus: opts => baseService.getWorkerStatus(opts),
+    getSessionDetail: opts => baseService.getSessionDetail(opts),
+    abortWorker: opts => baseService.abortWorker(opts)
+  };
+  const apiCalls = [];
+  const mcp = createExternalAgentMcpServer({
+    service,
+    dataDir,
+    env: {
+      ANTIGRAVITY_CONVERSATION_ID: 'conv-disk-runid',
+      ANTIGRAVITY_AGENTAPI_EXE: '/mock/bin/antigravity',
+      ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:49905'
+    },
+    execFileFn: async (exe, args, opts) => {
+      apiCalls.push({ exe, args, opts });
+      return { stdout: '', stderr: '' };
+    },
+    pluginRoot: PLUGIN_ROOT
+  });
+
+  const launch = await callMcpTool(mcp, 'agent_run', { prompt: 'Complete on disk', cwd, role: 'Disk Worker' });
+  assert.equal(launch.isError, false);
+  assert.equal(launch.payload.status, 'running');
+  const sessionId = launch.payload.sessionId;
+  const job = mcp.backgroundJobs.get(sessionId);
+  assert.ok(job);
+  const jobRunId = job.runId;
+  assert.equal(runOpts[0].initialSessionId, sessionId);
+  assert.equal(runOpts[0].initialRunId, jobRunId);
+  const batchId = job.batchId;
+  const armedBatch = readBatch({ dataDir, batchId });
+  assert.equal(armedBatch.state, 'armed');
+  assert.equal(armedBatch.members[0].sessionId, sessionId);
+  assert.equal(armedBatch.members[0].runId, jobRunId);
+
+  for (let i = 0; i < 200 && pendingTurns.length < 1; i += 1) {
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+  assert.equal(pendingTurns.length, 1);
+
+  mcp.backgroundJobs.clear();
+  pendingTurns[0].resolve({ ok: true, thinking: '', text: 'disk output', toolCalls: [] });
+  await pendingWorkerPromise;
+  await flushWakes(mcp);
+
+  const liveRecord = JSON.parse(
+    readFileSync(join(dataDir, 'external-workers', 'live-status', `${sessionId}.json`), 'utf8')
+  ).record;
+  const sessionRecord = JSON.parse(
+    readFileSync(join(dataDir, 'external-workers', 'sessions', `${sessionId}.json`), 'utf8')
+  );
+  assert.equal(liveRecord.runId, jobRunId);
+  assert.equal(sessionRecord.runId, jobRunId);
+
+  assert.equal(apiCalls.length, 1);
+  const envelope = apiCalls[0].args[5];
+  const meta = JSON.parse(envelope.split('\n').find(line => line.startsWith('{')));
+  assert.equal(meta.ready.length, 1);
+  assert.equal(meta.ready[0].sessionId, sessionId);
+  assert.equal(meta.ready[0].runId, jobRunId);
+  assert.equal(meta.ready[0].output, 'disk output');
+  assert.equal(readBatch({ dataDir, batchId }).state, 'sent');
+
+  const diskQuery = await callMcpTool(mcp, 'agent_run', { sessionId });
+  assert.equal(diskQuery.isError, false);
+  assert.equal(diskQuery.payload.status, 'completed');
+  assert.equal(diskQuery.payload.runId, jobRunId);
+  assert.equal(diskQuery.payload.text, 'disk output');
+  const ackedBatch = readBatch({ dataDir, batchId });
+  assert.equal(ackedBatch.state, 'acked');
+  assert.equal(ackedBatch.ackedSessionIds.includes(sessionId), true);
+
+  const secondLaunch = await callMcpTool(mcp, 'agent_run', { prompt: 'Crash before finish', cwd });
+  assert.equal(secondLaunch.isError, false);
+  const secondSessionId = secondLaunch.payload.sessionId;
+  const secondJob = mcp.backgroundJobs.get(secondSessionId);
+  assert.ok(secondJob);
+  const secondRunId = secondJob.runId;
+  assert.equal(runOpts[1].initialRunId, secondRunId);
+  const secondBatchId = secondJob.batchId;
+  for (let i = 0; i < 200 && pendingTurns.length < 2; i += 1) {
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+  assert.equal(pendingTurns.length, 2);
+
+  const livePath = join(dataDir, 'external-workers', 'live-status', `${secondSessionId}.json`);
+  const liveWrapper = JSON.parse(readFileSync(livePath, 'utf8'));
+  assert.equal(liveWrapper.record.runId, secondRunId);
+  const deadPid = 999_991;
+  liveWrapper.record.pid = deadPid;
+  writeFileSync(livePath, JSON.stringify(liveWrapper), 'utf8');
+
+  const recovered = await reconcileDeadWorkerBatches({
+    dataDir,
+    env: {},
+    isPidAlive: pid => pid !== deadPid
+  });
+  assert.deepEqual(recovered.recorded, [{ batchId: secondBatchId, sessionId: secondSessionId, status: 'stale' }]);
+  const recoveredBatch = readBatch({ dataDir, batchId: secondBatchId });
+  assert.equal(recoveredBatch.ready[0].runId, secondRunId);
+
+  pendingTurns[1].resolve({ ok: true, thinking: '', text: 'late output', toolCalls: [] });
+  await pendingWorkerPromise;
+  await flushWakes(mcp);
 });
 
 test('agent_run locks the default profile when switching is off, honors switching when on, and rejects invalid profiles', async t => {

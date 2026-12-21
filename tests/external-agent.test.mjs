@@ -5838,3 +5838,169 @@ test('explicit profiles lock target, effort, permission, and serviceTier even wi
   assert.equal(codexCalls.at(-1).reasoningEffort, '');
   assert.equal(codexCalls.at(-1).serviceTier, '');
 });
+
+test('runWorker and continueWorker honor initialRunId across live, session, progress, and return values and fall back for invalid ids', async t => {
+  const tmp = makeTempDir('agy-ext-runid-');
+  t.after(tmp.clean);
+  const dataDir = join(tmp.dir, 'data');
+  const ws = join(tmp.dir, 'ws');
+  mkdirSync(dataDir, { recursive: true });
+  mkdirSync(ws, { recursive: true });
+  writeFileSync(join(dataDir, 'settings.json'), JSON.stringify({
+    enabled: true,
+    externalSubagents: true,
+    externalWorkerTarget: 'prov_runid::model-runid',
+    externalPermission: 'read-only'
+  }), 'utf8');
+
+  const provider = {
+    id: 'prov_runid',
+    name: 'Run ID Provider',
+    protocol: 'openai',
+    baseUrl: 'https://api.example.com/v1',
+    apiKey: 'sk-runid',
+    models: ['model-runid']
+  };
+  const providerStore = {
+    list: () => [provider],
+    get: id => (id === provider.id ? provider : null),
+    resolveModel: ref => {
+      const [pid, model] = ref.split('::');
+      if (pid !== provider.id) return { ok: false, code: 'provider-not-found', error: 'Not found' };
+      return {
+        ok: true,
+        provider: { id: provider.id, name: provider.name, protocol: 'openai' },
+        protocol: 'openai',
+        baseUrl: provider.baseUrl,
+        apiKey: provider.apiKey,
+        model
+      };
+    },
+    resolveModelAsync: async ref => providerStore.resolveModel(ref)
+  };
+
+  let holdNext = false;
+  let holdTurn = null;
+  const service = createExternalAgentService({
+    dataDir,
+    home: tmp.dir,
+    env: {},
+    providerStore,
+    listCodexModelsFn: async () => ({
+      available: false,
+      path: '',
+      version: '',
+      source: '',
+      fromPath: false,
+      hasCodexHome: false,
+      defaultModel: '',
+      defaultEffort: '',
+      defaultContextWindow: null,
+      models: []
+    }),
+    completeAgentTurnFn: callOpts => {
+      if (!holdNext) {
+        return Promise.resolve({ ok: true, thinking: '', text: 'ok', toolCalls: [] });
+      }
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => resolve({ ok: true, thinking: '', text: 'released', toolCalls: [] }), 5000);
+        const onAbort = () => {
+          clearTimeout(timer);
+          const err = new Error('Aborted');
+          err.name = 'AbortError';
+          err.code = 'ABORT_ERR';
+          reject(err);
+        };
+        if (callOpts.signal?.aborted) {
+          onAbort();
+          return;
+        }
+        callOpts.signal?.addEventListener('abort', onAbort, { once: true });
+        holdTurn = {
+          resolve: value => {
+            clearTimeout(timer);
+            callOpts.signal?.removeEventListener('abort', onAbort);
+            resolve(value);
+          }
+        };
+      });
+    }
+  });
+
+  const livePath = sessionId => join(dataDir, 'external-workers', 'live-status', `${sessionId}.json`);
+  const sessionPath = sessionId => join(dataDir, 'external-workers', 'sessions', `${sessionId}.json`);
+  const readLiveRecord = sessionId => JSON.parse(readFileSync(livePath(sessionId), 'utf8')).record;
+  const readSessionRecord = sessionId => JSON.parse(readFileSync(sessionPath(sessionId), 'utf8'));
+
+  const firstRunId = 'run_custom_first_turn';
+  const firstProgress = [];
+  const first = await service.runWorker({
+    prompt: 'First turn',
+    cwd: ws,
+    initialRunId: firstRunId,
+    onProgress: evt => firstProgress.push(evt)
+  });
+  assert.equal(first.ok, true, first.error);
+  assert.equal(first.runId, firstRunId);
+  assert.ok(firstProgress.length > 0);
+  assert.ok(firstProgress.every(evt => evt.runId === firstRunId));
+  assert.equal(readLiveRecord(first.sessionId).runId, firstRunId);
+  assert.equal(readSessionRecord(first.sessionId).runId, firstRunId);
+  assert.equal(service.getWorkerStatus({ sessionId: first.sessionId }).worker.runId, firstRunId);
+
+  const secondRunId = 'run_custom_second_turn';
+  const secondProgress = [];
+  const continued = await service.runWorker({
+    sessionId: first.sessionId,
+    prompt: 'Second turn',
+    initialRunId: secondRunId,
+    onProgress: evt => secondProgress.push(evt)
+  });
+  assert.equal(continued.ok, true, continued.error);
+  assert.equal(continued.sessionId, first.sessionId);
+  assert.equal(continued.runId, secondRunId);
+  assert.ok(secondProgress.length > 0);
+  assert.ok(secondProgress.every(evt => evt.runId === secondRunId));
+  assert.equal(readLiveRecord(first.sessionId).runId, secondRunId);
+  assert.equal(readSessionRecord(first.sessionId).runId, secondRunId);
+  assert.equal(readSessionRecord(first.sessionId).turns.at(-1).runId, secondRunId);
+
+  holdNext = true;
+  const activeRunId = 'run_custom_active_turn';
+  const activeProgress = [];
+  const activePromise = service.runWorker({
+    prompt: 'Hold turn',
+    cwd: ws,
+    initialRunId: activeRunId,
+    onProgress: evt => activeProgress.push(evt)
+  });
+  for (let i = 0; i < 200 && !holdTurn; i += 1) await delay(5);
+  assert.ok(holdTurn);
+  const activeSnap = service.getWorkerStatus();
+  assert.equal(activeSnap.active.length, 1);
+  const activeSessionId = activeSnap.active[0].sessionId;
+  assert.equal(activeSnap.active[0].runId, activeRunId);
+  assert.equal(readLiveRecord(activeSessionId).runId, activeRunId);
+  const abortRes = service.abortWorker({ sessionId: activeSessionId });
+  assert.equal(abortRes.ok, true);
+  const aborted = await activePromise;
+  assert.equal(aborted.ok, false);
+  assert.equal(aborted.status, 'aborted');
+  assert.equal(aborted.runId, activeRunId);
+  assert.ok(activeProgress.some(evt => evt.runId === activeRunId));
+  holdNext = false;
+
+  const invalidProgress = [];
+  const fallback = await service.runWorker({
+    prompt: 'Invalid run id',
+    cwd: ws,
+    initialRunId: '../bad run id!',
+    onProgress: evt => invalidProgress.push(evt)
+  });
+  assert.equal(fallback.ok, true, fallback.error);
+  assert.match(fallback.runId, /^run_[a-f0-9]{16}$/);
+  assert.notEqual(fallback.runId, '../bad run id!');
+  assert.ok(invalidProgress.every(evt => evt.runId === fallback.runId));
+  assert.equal(readLiveRecord(fallback.sessionId).runId, fallback.runId);
+  assert.equal(readSessionRecord(fallback.sessionId).runId, fallback.runId);
+});
