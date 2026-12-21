@@ -30,5 +30,27 @@
         ]
       }
     ]
+  },
+  "agy-powertools/cache-guard": {
+    "enabled": true,
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "node ./scripts/cache-guard-hook.mjs PreInvocation",
+        "timeout": 5
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "^run_command$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./scripts/cache-guard-hook.mjs PreToolUse",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
   }
 }
