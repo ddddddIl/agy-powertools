@@ -49,8 +49,21 @@ function resolveDataDir() {
   return join(homedir(), '.gemini', 'antigravity', 'plugin_data', 'agy-powertools');
 }
 
+function profileMatchesQuery(profile, rawQuery) {
+  if (!profile || typeof profile !== 'object') return false;
+  const query = typeof rawQuery === 'string' ? rawQuery : '';
+  const trimmed = query.trim();
+  if (!trimmed) return false;
+  if (profile.id === query || profile.id === trimmed) return true;
+  if (typeof profile.name !== 'string') return false;
+  if (profile.name === query || profile.name === trimmed) return true;
+  return profile.name.trim().toLowerCase() === trimmed.toLowerCase();
+}
+
 function fallbackResolveEffectiveProfile(requestedProfile, settings) {
-  const profiles = Array.isArray(settings?.externalProfiles) ? settings.externalProfiles : [];
+  const profiles = Array.isArray(settings?.externalProfiles)
+    ? settings.externalProfiles.filter(profile => profile && typeof profile === 'object' && typeof profile.id === 'string')
+    : [];
   if (!profiles.length) {
     return {
       ok: false,
@@ -61,25 +74,24 @@ function fallbackResolveEffectiveProfile(requestedProfile, settings) {
   const defaultId = typeof settings?.externalDefaultProfileId === 'string'
     ? settings.externalDefaultProfileId.trim()
     : '';
-  const defaultProfile = profiles.find(p => p?.id === defaultId) || profiles[0];
+  const defaultProfile = profiles.find(profile => profile?.id === defaultId) || profiles[0];
   const allowSwitch = settings?.externalAllowProfileSwitch === true;
-  const requested = typeof requestedProfile === 'string' ? requestedProfile.trim() : '';
+  const rawRequested = typeof requestedProfile === 'string' ? requestedProfile : '';
+  const requested = rawRequested.trim();
   if (!allowSwitch) {
-    const wantsDifferent = Boolean(requested)
-      && requested !== defaultProfile.id
-      && requested !== defaultProfile.name;
+    const wantsDifferent = Boolean(requested) && !profileMatchesQuery(defaultProfile, rawRequested);
     return { ok: true, profile: defaultProfile, profileLocked: wantsDifferent, allowSwitch: false };
   }
   if (!requested) {
     return { ok: true, profile: defaultProfile, profileLocked: false, allowSwitch: true };
   }
-  const found = profiles.find(p => p?.id === requested || p?.name === requested);
+  const found = profiles.find(profile => profileMatchesQuery(profile, rawRequested));
   if (!found) {
     return {
       ok: false,
       code: 'profile-not-found',
       error: `Profile not found: ${requested}`,
-      availableProfiles: profiles.map(p => ({ id: p.id, name: p.name }))
+      availableProfiles: profiles.map(profile => ({ id: profile.id, name: profile.name }))
     };
   }
   return { ok: true, profile: found, profileLocked: false, allowSwitch: true };
@@ -291,12 +303,45 @@ function attachRunId(res, fallbackRunId) {
   return { ...res, runId: fallbackRunId };
 }
 
-function extractResultOutput(res) {
+function normalizeOutcomeStatus(session, worker, fallback = 'completed') {
+  const sessionStatus = typeof session?.status === 'string' ? session.status.trim() : '';
+  const workerStatus = typeof worker?.status === 'string' ? worker.status.trim() : '';
+  const failed = worker?.ok === false || session?.ok === false;
+  if (sessionStatus && sessionStatus !== 'running') return sessionStatus;
+  if (workerStatus && workerStatus !== 'running') return workerStatus;
+  if (failed) return 'failed';
+  if (sessionStatus === 'running' || workerStatus === 'running') return 'running';
+  return fallback;
+}
+
+function isFailureStatus(status) {
+  return Boolean(status) && status !== 'completed' && status !== 'running' && status !== 'missing';
+}
+
+function extractResultOutput(res, { includeError = true, status = '' } = {}) {
   if (!res || typeof res !== 'object') return '';
   if (typeof res.text === 'string' && res.text) return res.text;
   if (typeof res.finalText === 'string' && res.finalText) return res.finalText;
-  if (typeof res.summary === 'string') return res.summary;
+  if (typeof res.summary === 'string' && res.summary) return res.summary;
+  const resolvedStatus = status || normalizeOutcomeStatus(null, res);
+  if (includeError && isFailureStatus(resolvedStatus) && typeof res.error === 'string' && res.error.trim()) {
+    return res.error.trim();
+  }
   return '';
+}
+
+function profileFromSessionRecord(record) {
+  const rec = record && typeof record === 'object' ? record : {};
+  const recProfile = rec.profile && typeof rec.profile === 'object' ? rec.profile : {};
+  const id = (typeof rec.profileId === 'string' && rec.profileId.trim())
+    || (typeof recProfile.id === 'string' ? recProfile.id.trim() : '');
+  const name = (typeof rec.profileName === 'string' && rec.profileName.trim())
+    || (typeof recProfile.name === 'string' ? recProfile.name.trim() : '');
+  const target = typeof rec.target === 'string' ? rec.target.trim() : '';
+  const permission = (typeof rec.permission === 'string' && rec.permission.trim())
+    || (typeof rec.effectivePermission === 'string' && rec.effectivePermission.trim())
+    || '';
+  return { id, name: name || target, target, permission };
 }
 
 function compactRunningPayload(sessionId, worker = null, job = null, profile = null, nowMs = Date.now()) {
@@ -322,25 +367,24 @@ function compactRunningPayload(sessionId, worker = null, job = null, profile = n
 function normalizeSessionResult(sessionId, session = null, worker = null, { profile = null, fallbackProfileName = '' } = {}) {
   const turns = Array.isArray(session?.turns) ? session.turns : [];
   const lastTurn = turns.length > 0 ? turns[turns.length - 1] : null;
-  const sessionStatus = typeof session?.status === 'string' ? session.status : '';
-  const workerStatus = typeof worker?.status === 'string' ? worker.status : '';
-  const status = (sessionStatus && sessionStatus !== 'running')
-    ? sessionStatus
-    : (workerStatus || sessionStatus || 'completed');
+  const status = normalizeOutcomeStatus(session, worker);
   const ok = status === 'completed';
   const finalText = (typeof lastTurn?.finalText === 'string' && lastTurn.finalText)
     ? lastTurn.finalText
-    : extractResultOutput(worker);
+    : extractResultOutput(worker, { includeError: false, status });
   const errorMsg = (typeof session?.error === 'string' && session.error)
     || (typeof lastTurn?.error === 'string' && lastTurn.error)
     || (typeof worker?.error === 'string' && worker.error)
     || (!ok ? `Worker ended with status: ${status}` : '');
+  const explicitCode = (typeof session?.code === 'string' && session.code)
+    || (typeof worker?.code === 'string' && worker.code)
+    || '';
   const code = !ok
-    ? (status === 'aborted'
+    ? (explicitCode || (status === 'aborted'
       ? 'ABORT_ERR'
       : (status === 'timeout'
         ? 'TIMEOUT'
-        : (status === 'stale' ? 'worker-stale' : 'worker-failed')))
+        : (status === 'stale' ? 'worker-stale' : 'worker-failed'))))
     : undefined;
   const touchedFiles = Array.isArray(session?.touchedFiles)
     ? session.touchedFiles
@@ -460,9 +504,7 @@ export function createExternalAgentMcpServer({
     if (job) {
       if (job.done) {
         const res = job.result || {};
-        const status = typeof res.status === 'string' && res.status
-          ? res.status
-          : (res.ok === true ? 'completed' : 'failed');
+        const status = normalizeOutcomeStatus(null, res);
         const durationMs = Number.isFinite(Number(res.durationMs))
           ? Math.max(0, Number(res.durationMs))
           : Math.max(0, (job.finishedAt ?? now()) - job.startedAt);
@@ -496,10 +538,16 @@ export function createExternalAgentMcpServer({
     }
     const disk = readDiskDetail(sid, live);
     if (live || disk) {
-      const status = live?.status || disk?.status || 'completed';
+      const status = normalizeOutcomeStatus(disk, live);
       const turns = Array.isArray(disk?.turns) ? disk.turns : [];
       const lastTurn = turns.length ? turns[turns.length - 1] : null;
-      const output = typeof lastTurn?.finalText === 'string' ? lastTurn.finalText : '';
+      const errorMsg = (typeof lastTurn?.error === 'string' && lastTurn.error)
+        || (typeof disk?.error === 'string' && disk.error)
+        || (typeof live?.error === 'string' && live.error)
+        || '';
+      const output = (typeof lastTurn?.finalText === 'string' && lastTurn.finalText)
+        || (typeof disk?.summary === 'string' && disk.summary)
+        || (isFailureStatus(status) ? errorMsg : '');
       const durationMs = Number(lastTurn?.durationMs ?? disk?.durationMs ?? live?.durationMs);
       return {
         sessionId: sid,
@@ -563,43 +611,53 @@ export function createExternalAgentMcpServer({
   }
 
   async function armJobWake(job) {
-    if (shuttingDown) {
-      return { batchId: '', wakeArmed: false, wakeMode: 'schedule_fallback', wakeFallbackReason: 'shutdown' };
-    }
-    const settingEnabled = readExternalNativeWakeupSetting(dataDir);
-    let wakeFallbackReason = '';
-    let canPush = false;
-    if (!settingEnabled) {
-      wakeFallbackReason = 'setting_disabled';
-    } else if (!job.ownerVerified || !job.verifiedOwnerId) {
-      wakeFallbackReason = 'owner_unverified';
-    } else {
-      const cap = await probeWakeupCapability({ dataDir, runtimeDir, env, fetchFn, pluginRoot });
-      if (cap.nativePushAvailable) {
-        canPush = true;
-      } else {
-        wakeFallbackReason = cap.sidecarAvailable ? 'agentapi_unavailable' : 'sidecar_unavailable';
+    try {
+      if (shuttingDown) {
+        return { batchId: '', wakeArmed: false, wakeMode: 'schedule_fallback', wakeFallbackReason: 'shutdown' };
       }
+      const settingEnabled = readExternalNativeWakeupSetting(dataDir);
+      let wakeFallbackReason = '';
+      let canPush = false;
+      if (!settingEnabled) {
+        wakeFallbackReason = 'setting_disabled';
+      } else if (!job.ownerVerified || !job.verifiedOwnerId) {
+        wakeFallbackReason = 'owner_unverified';
+      } else {
+        const cap = await probeWakeupCapability({ dataDir, runtimeDir, env, fetchFn, pluginRoot });
+        if (cap.nativePushAvailable) {
+          canPush = true;
+        } else {
+          wakeFallbackReason = cap.sidecarAvailable ? 'agentapi_unavailable' : 'sidecar_unavailable';
+        }
+      }
+      if (!canPush) {
+        return { batchId: '', wakeArmed: false, wakeMode: 'schedule_fallback', wakeFallbackReason };
+      }
+      const batch = createOrUpdateBatch({
+        dataDir,
+        members: [{ sessionId: job.sessionId, runId: job.runId, role: job.role }],
+        until: 'all',
+        ownerConversationId: job.verifiedOwnerId,
+        ownerVerified: true,
+        notifyOnComplete: true,
+        autoSingleWorker: true,
+        now
+      });
+      if (!batch?.batchId) {
+        return { batchId: '', wakeArmed: false, wakeMode: 'schedule_fallback', wakeFallbackReason: 'batch-create-failed' };
+      }
+      job.batchId = batch.batchId;
+      ownedBatchIds.add(batch.batchId);
+      return { batchId: batch.batchId, wakeArmed: true, wakeMode: 'push', wakeFallbackReason: '' };
+    } catch {
+      return {
+        batchId: '',
+        wakeArmed: false,
+        wakeMode: 'schedule_fallback',
+        wakeFallbackReason: 'wake-arm-failed',
+        note: PUSH_UNAVAILABLE_NOTE
+      };
     }
-    if (!canPush) {
-      return { batchId: '', wakeArmed: false, wakeMode: 'schedule_fallback', wakeFallbackReason };
-    }
-    const batch = createOrUpdateBatch({
-      dataDir,
-      members: [{ sessionId: job.sessionId, runId: job.runId, role: job.role }],
-      until: 'all',
-      ownerConversationId: job.verifiedOwnerId,
-      ownerVerified: true,
-      notifyOnComplete: true,
-      autoSingleWorker: true,
-      now
-    });
-    if (!batch?.batchId) {
-      return { batchId: '', wakeArmed: false, wakeMode: 'schedule_fallback', wakeFallbackReason: 'batch-create-failed' };
-    }
-    job.batchId = batch.batchId;
-    ownedBatchIds.add(batch.batchId);
-    return { batchId: batch.batchId, wakeArmed: true, wakeMode: 'push', wakeFallbackReason: '' };
   }
 
   function createJob({
@@ -687,14 +745,25 @@ export function createExternalAgentMcpServer({
   }
 
   async function finishLaunch({ job, profile, fallbackProfileName = '' }) {
-    const wakeInfo = await armJobWake(job);
-    if (job.done) scheduleWakeEvaluation(job);
+    const wakeInfo = job.done
+      ? { wakeArmed: false, note: '' }
+      : await armJobWake(job);
+    if (job.done) {
+      scheduleWakeEvaluation(job);
+      const result = job.result && typeof job.result === 'object'
+        ? job.result
+        : { ok: false, status: 'failed', error: 'Worker finished without a result' };
+      return normalizeSessionResult(job.sessionId, null, result, {
+        profile,
+        fallbackProfileName
+      });
+    }
     return {
       ok: true,
       status: 'running',
       sessionId: job.sessionId,
       profile: profileRef(profile, fallbackProfileName),
-      ...(wakeInfo.wakeArmed ? {} : { note: PUSH_UNAVAILABLE_NOTE })
+      ...(wakeInfo.wakeArmed ? {} : { note: wakeInfo.note || PUSH_UNAVAILABLE_NOTE })
     };
   }
 
@@ -762,7 +831,7 @@ export function createExternalAgentMcpServer({
       } catch {}
     }
     for (const worker of serviceActive) {
-      add(worker, worker?.status === 'running' || !worker?.status ? 'running' : worker.status);
+      add(worker, normalizeOutcomeStatus(worker, null, 'running'));
     }
     for (const worker of serviceRecent) add(worker);
     for (const [sid, job] of backgroundJobs.entries()) {
@@ -771,7 +840,7 @@ export function createExternalAgentMcpServer({
       add({
         sessionId: sid,
         role: job.role,
-        status: res.status || (res.ok === true ? 'completed' : 'failed'),
+        status: normalizeOutcomeStatus(null, res),
         target: job.target,
         profileName: job.profile?.name,
         profile: job.profile
@@ -825,7 +894,7 @@ export function createExternalAgentMcpServer({
         error: statusRes?.error || `Worker session not found: ${sessionId}`
       };
     }
-    const currentStatus = worker?.status || diskDetail?.status || 'completed';
+    const currentStatus = normalizeOutcomeStatus(diskDetail, worker);
     const matched = resolveSessionProfile(settings, diskDetail || worker);
     if (currentStatus === 'running') {
       return compactRunningPayload(sessionId, worker || diskDetail, null, matched, now());
@@ -943,18 +1012,25 @@ export function createExternalAgentMcpServer({
       ? existingJob.result
       : null;
     const record = diskDetail || worker || priorResult || {};
-    let profile = existingJob?.profile || resolveSessionProfile(settings, record);
-    if (!profile) {
-      const fallback = resolveEffectiveProfile('', settings);
-      if (fallback?.ok) profile = fallback.profile;
+    const matchedProfile = existingJob?.profile || resolveSessionProfile(settings, record);
+    const profileData = matchedProfile ? toProfileData(matchedProfile) : null;
+    const recordProfile = profileFromSessionRecord(record);
+    const reportedProfile = profileData
+      || (recordProfile.id || recordProfile.name || recordProfile.target ? recordProfile : null);
+    if (!reportedProfile) {
+      return {
+        ok: false,
+        code: 'profile-not-found',
+        error: `Unable to resolve the original profile for session ${sessionId}`
+      };
     }
-    const profileData = profile ? toProfileData(profile) : null;
+    const resumePermission = recordProfile.permission || profileData?.permission || '';
     const rawCwd = typeof args?.cwd === 'string' ? args.cwd.trim() : '';
     const effectiveCwd = rawCwd || (typeof record.cwd === 'string' ? record.cwd.trim() : '');
     const claimRole = typeof args?.role === 'string' ? args.role.trim().slice(0, 80) : '';
     const jobRole = claimRole
       || (typeof record.role === 'string' && record.role.trim() ? record.role.trim().slice(0, 80) : 'External Worker');
-    const jobTarget = profileData?.target || (typeof record.target === 'string' ? record.target.trim() : '');
+    const jobTarget = profileData?.target || recordProfile.target;
     const wakeOwner = resolveVerifiedWakeOwner({
       dataDir,
       toolName: 'agent_run',
@@ -992,7 +1068,7 @@ export function createExternalAgentMcpServer({
       sessionId,
       role: jobRole,
       target: jobTarget,
-      profile: profileData,
+      profile: profileData || reportedProfile,
       parentConversationId: resolvedParentConversationId,
       ownerVerified: effectiveOwnerVerified,
       verifiedOwnerId: effectiveVerifiedOwnerId,
@@ -1005,14 +1081,15 @@ export function createExternalAgentMcpServer({
       ...(meta ? { meta } : {}),
       role: jobRole,
       ...(effectiveCwd ? { cwd: effectiveCwd } : {}),
+      ...(resumePermission ? { permission: resumePermission } : {}),
       timeoutMs: DEFAULT_WORKER_TIMEOUT_MS,
       onProgress: evt => forwardJobProgress(job, evt)
     };
     startJobPromise(job, runOpts);
     return await finishLaunch({
       job,
-      profile: profileData,
-      fallbackProfileName: typeof record.profileName === 'string' ? record.profileName : ''
+      profile: reportedProfile,
+      fallbackProfileName: recordProfile.name || recordProfile.target || ''
     });
   }
 

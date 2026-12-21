@@ -1578,3 +1578,143 @@ test('Wake envelope includes status, duration, concise output, truncation hint a
   assert.equal(parsedShort.ready[0].outputTruncated, undefined);
   assert.match(shortEnv, /Call agent_run\(\{ sessionId: "ext_short_1" \}\) to view details or continue the session\./);
 });
+
+test('Failed task wake payload carries the error summary with truncation and agent_run guidance', async t => {
+  const tmp = makeTempDir('agy-wakeup-failure-');
+  t.after(() => tmp.clean());
+  const dataDir = join(tmp.dir, 'data');
+  const runtimeDir = join(dataDir, 'runtime');
+  mkdirSync(runtimeDir, { recursive: true });
+  writeFileSync(join(dataDir, 'settings.json'), JSON.stringify({
+    enabled: true,
+    externalSubagents: true,
+    externalProfiles: [{
+      id: 'profile_default',
+      name: 'Default',
+      target: 'codex::default',
+      effort: '',
+      permission: 'read-only',
+      serviceTier: ''
+    }],
+    externalDefaultProfileId: 'profile_default',
+    externalAllowProfileSwitch: false
+  }), 'utf8');
+
+  const pending = new Map();
+  const localCalls = [];
+  const mcp = createExternalAgentMcpServer({
+    dataDir,
+    runtimeDir,
+    env: {
+      ANTIGRAVITY_CONVERSATION_ID: 'conv-failure-wake',
+      ANTIGRAVITY_AGENTAPI_EXE: '/mock/bin/antigravity',
+      ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:49920'
+    },
+    execFileFn: async (exe, args, opts) => {
+      localCalls.push({ exe, args, opts });
+      return { stdout: '', stderr: '' };
+    },
+    pluginRoot: PLUGIN_ROOT,
+    service: {
+      runWorker({ initialSessionId }) {
+        return new Promise(resolve => pending.set(initialSessionId, resolve));
+      }
+    }
+  });
+
+  const first = await callMcpTool(mcp, 'agent_run', { prompt: 'Fail one', cwd: tmp.dir });
+  assert.equal(first.payload.ok, true);
+  const errorText = 'Provider API key is invalid';
+  pending.get(first.payload.sessionId)({ ok: false, error: errorText, durationMs: 77 });
+  await flushWakes(mcp);
+
+  assert.equal(localCalls.length, 1);
+  const firstEnvelope = localCalls[0].args[5];
+  const firstMeta = JSON.parse(firstEnvelope.split('\n').find(line => line.startsWith('{')));
+  assert.equal(firstMeta.ready.length, 1);
+  assert.equal(firstMeta.ready[0].sessionId, first.payload.sessionId);
+  assert.equal(firstMeta.ready[0].status, 'failed');
+  assert.equal(firstMeta.ready[0].durationMs, 77);
+  assert.equal(firstMeta.ready[0].output, errorText);
+  assert.equal(firstEnvelope.includes(`agent_run({ sessionId: "${first.payload.sessionId}" })`), true);
+
+  const query = await callMcpTool(mcp, 'agent_run', { sessionId: first.payload.sessionId });
+  assert.equal(query.isError, true);
+  assert.equal(query.payload.status, 'failed');
+  assert.equal(query.payload.code, 'worker-failed');
+  assert.equal(query.payload.error, errorText);
+
+  const second = await callMcpTool(mcp, 'agent_run', { prompt: 'Fail two', cwd: tmp.dir });
+  assert.equal(second.payload.ok, true);
+  const longError = 'Fatal error: ' + 'X'.repeat(400);
+  pending.get(second.payload.sessionId)({ ok: false, error: longError, durationMs: 88 });
+  await flushWakes(mcp);
+
+  assert.equal(localCalls.length, 2);
+  const secondEnvelope = localCalls[1].args[5];
+  const secondMeta = JSON.parse(secondEnvelope.split('\n').find(line => line.startsWith('{')));
+  assert.equal(secondMeta.ready[0].status, 'failed');
+  assert.equal(secondMeta.ready[0].outputTruncated, true);
+  assert.equal(secondMeta.ready[0].output.length, MAX_WAKEUP_OUTPUT_CHARS + 1);
+  assert.match(secondMeta.ready[0].output, /…$/);
+  assert.equal(
+    secondEnvelope.includes(`Call agent_run({ sessionId: "${second.payload.sessionId}" }) to view the full output.`),
+    true
+  );
+});
+
+test('Reconcile wake payload includes the error for a failed dead worker', async t => {
+  const tmp = makeTempDir('agy-wakeup-failed-reconcile-');
+  t.after(() => tmp.clean());
+  const dataDir = join(tmp.dir, 'data');
+  mkdirSync(dataDir, { recursive: true });
+  const deadPid = 999_994;
+  const sessionId = 'ext_failed_dead';
+  writeLiveStatusFixture(dataDir, sessionId, {
+    sessionId,
+    runId: 'run_failed_dead',
+    hostPid: deadPid,
+    role: 'Failed Worker',
+    status: 'failed',
+    phase: 'failed',
+    startedAt: 1_000,
+    updatedAt: 2_000,
+    finishedAt: 2_000,
+    durationMs: 1_000,
+    error: 'Out of memory'
+  });
+  createOrUpdateBatch({
+    dataDir,
+    batchId: 'batch_failed_dead',
+    members: [{ sessionId, runId: 'run_failed_dead', role: 'Failed Worker' }],
+    ownerConversationId: 'conv-failed-dead',
+    ownerVerified: true,
+    notifyOnComplete: true
+  });
+
+  const wakes = [];
+  const env = { ANTIGRAVITY_AGENTAPI_EXE: process.execPath, ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:49921' };
+  const result = await reconcileDeadWorkerBatches({
+    dataDir,
+    env,
+    execFileFn: async (_exe, args) => {
+      wakes.push({ recipientId: args[4], envelope: args[5] });
+      return { stdout: '', stderr: '' };
+    },
+    isPidAlive: pid => pid !== deadPid
+  });
+
+  assert.deepEqual(result.recorded.map(entry => [entry.batchId, entry.sessionId, entry.status]), [
+    ['batch_failed_dead', sessionId, 'failed']
+  ]);
+  assert.deepEqual(result.dispatchedBatchIds, ['batch_failed_dead']);
+  assert.equal(wakes.length, 1);
+  const metadata = JSON.parse(wakes[0].envelope.split('\n').find(line => line.startsWith('{')));
+  assert.equal(metadata.ready[0].sessionId, sessionId);
+  assert.equal(metadata.ready[0].status, 'failed');
+  assert.equal(metadata.ready[0].output, 'Out of memory');
+  assert.equal(
+    wakes[0].envelope.includes(`Call agent_run({ sessionId: "${sessionId}" }) to view details or continue the session.`),
+    true
+  );
+});
