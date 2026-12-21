@@ -437,6 +437,49 @@ test('runClaudeExec rejects workspace-exec on Claude Code < 2.1.259 without spaw
   assert.ok(roArgs[0].includes('--disallowedTools'));
 });
 
+test('runClaudeExec default permission omits permission flags, skips workspace-exec version checks, and omits empty or default model/effort', async () => {
+  for (const model of ['', 'default']) {
+    let probedVersion = false;
+    let seenArgs = null;
+    const res = await runClaudeExec({
+      binPath: '/usr/local/bin/claude',
+      prompt: 'Use local CLI configuration',
+      permission: 'default',
+      permissionCeiling: 'read-only',
+      model,
+      reasoningEffort: '',
+      execFileFn: async () => {
+        probedVersion = true;
+        throw new Error('version probe must not run for default permission');
+      },
+      spawnFn: (cmd, args, opts) => {
+        seenArgs = args;
+        assert.equal(opts.shell, false);
+        return makeFakeChild({
+          onStdinEnd: (_stdin, child) => {
+            child.stdout.write(`${JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: 'OK', usage: { input_tokens: 1, output_tokens: 1 } })}\n`);
+            child.stdout.end();
+            child.emit('close', 0);
+          }
+        });
+      }
+    });
+    assert.equal(res.text, 'OK');
+    assert.equal(probedVersion, false);
+    for (const flag of [
+      '--permission-mode',
+      '--disallowedTools',
+      '--dangerously-skip-permissions',
+      '--permission-prompts',
+      '--model',
+      '--effort',
+      '--resume'
+    ]) {
+      assert.equal(seenArgs.includes(flag), false, `unexpected ${flag} for model=${JSON.stringify(model)}`);
+    }
+  }
+});
+
 test('runClaudeExec isolates stream-json state by (parent_tool_use_id, message.id) across interleaved parent and nested subagent events', async () => {
   const progressSnapshots = [];
   const lines = [
