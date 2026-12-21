@@ -404,3 +404,120 @@ test('scheduler processes candidates independently and ignores after dispose', a
   assert.deepEqual(afterDispose, []);
   assert.equal(calls.length, 1);
 });
+
+test('scheduler falls back to candidate level config and session state', async () => {
+  const calls = [];
+  const records = [];
+  const scheduler = createKeepaliveScheduler({
+    sendPrompt: async (payload) => calls.push(payload),
+    recordKeepaliveSent: (id, meta) => records.push({ id, meta }),
+    now: () => NOW
+  });
+
+  const results = await scheduler.tick([
+    {
+      conversationId: 'c1',
+      conversation: {},
+      contextTokens: 500,
+      effectiveConfig: makeConfig(),
+      sessionState: makeSession()
+    }
+  ]);
+
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].conversationId, 'c1');
+  assert.equal(records.length, 1);
+  assert.equal(results[0].sent, true);
+  assert.equal(results[0].allow, true);
+  scheduler.dispose();
+});
+
+test('computeCacheCountdown falls back when fractional ttlSec floors below 1', () => {
+  for (const ttlSec of [0.5, 0.9, 0, -1, 'bad', NaN]) {
+    const idle = computeCacheCountdown({ lastRequestTs: 0, ttlSec, now: NOW });
+    assert.equal(idle.ttlSec, 300);
+    const active = computeCacheCountdown({ lastRequestTs: NOW - 10_000, ttlSec, now: NOW });
+    assert.equal(active.ttlSec, 300);
+    assert.equal(active.remainingSec, 290);
+    assert.equal(active.status, 'ok');
+    assert.equal(active.expired, false);
+  }
+});
+
+test('scheduler reports in_flight while a send is pending without ack window', async () => {
+  const calls = [];
+  const records = [];
+  let release;
+  const gate = new Promise((resolve) => {
+    release = resolve;
+  });
+  const scheduler = createKeepaliveScheduler({
+    sendPrompt: async (payload) => {
+      calls.push(payload);
+      await gate;
+    },
+    getEffectiveConfig: () => makeConfig(),
+    getSessionState: () => makeSession(),
+    recordKeepaliveSent: (id, meta) => records.push({ id, meta }),
+    now: () => NOW,
+    pendingAckMs: 0
+  });
+  const candidates = [{ conversationId: 'c1', conversation: {}, contextTokens: 500 }];
+
+  const first = scheduler.tick(candidates);
+  const second = await scheduler.tick(candidates);
+  assert.equal(calls.length, 1);
+  assert.equal(second[0].sent, false);
+  assert.equal(second[0].reason, 'in_flight');
+  assert.equal(records.length, 0);
+
+  release();
+  const firstResults = await first;
+  assert.equal(firstResults[0].sent, true);
+  assert.equal(records.length, 1);
+  scheduler.dispose();
+});
+
+test('scheduler absorbs errors thrown by onError', async () => {
+  const scheduler = createKeepaliveScheduler({
+    sendPrompt: async () => {
+      throw new Error('send failed');
+    },
+    getEffectiveConfig: () => makeConfig(),
+    getSessionState: () => makeSession(),
+    onError: () => {
+      throw new Error('handler failed');
+    },
+    now: () => NOW
+  });
+
+  const results = await scheduler.tick([{ conversationId: 'c1', conversation: {}, contextTokens: 500 }]);
+  assert.equal(results[0].sent, false);
+  assert.equal(results[0].error.message, 'send failed');
+  scheduler.dispose();
+});
+
+test('scheduler skips recording when disposed mid-flight', async () => {
+  const records = [];
+  let release;
+  const gate = new Promise((resolve) => {
+    release = resolve;
+  });
+  const scheduler = createKeepaliveScheduler({
+    sendPrompt: async () => {
+      await gate;
+    },
+    getEffectiveConfig: () => makeConfig(),
+    getSessionState: () => makeSession(),
+    recordKeepaliveSent: (id, meta) => records.push({ id, meta }),
+    now: () => NOW
+  });
+
+  const pending = scheduler.tick([{ conversationId: 'c1', conversation: {}, contextTokens: 500 }]);
+  await Promise.resolve();
+  scheduler.dispose();
+  release();
+  const results = await pending;
+  assert.equal(records.length, 0);
+  assert.equal(results[0].sent, true);
+});
