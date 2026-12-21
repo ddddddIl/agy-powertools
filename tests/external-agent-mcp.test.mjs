@@ -8,8 +8,19 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createExternalAgentService } from '../lib/external-agent.mjs';
-import { createOrUpdateBatch, readBatch, reconcileDeadWorkerBatches } from '../lib/external-wakeup.mjs';
-import { createExternalAgentMcpServer } from '../scripts/external-agent-mcp.mjs';
+import {
+  createOrUpdateBatch,
+  listArmedBatchesForSession,
+  readBatch,
+  reconcileDeadWorkerBatches
+} from '../lib/external-wakeup.mjs';
+import {
+  PUSH_UNAVAILABLE_NOTE,
+  TOOLS,
+  createExternalAgentMcpServer
+} from '../scripts/external-agent-mcp.mjs';
+
+const PLUGIN_ROOT = fileURLToPath(new URL('../', import.meta.url));
 
 function isolatedChildEnv(dataDir) {
   const env = { ...process.env, PLUGIN_DATA: dataDir };
@@ -24,6 +35,536 @@ function isolatedChildEnv(dataDir) {
   }
   return env;
 }
+
+const DEFAULT_PROFILE = {
+  id: 'profile_default',
+  name: 'Default',
+  description: 'Default profile',
+  target: 'p1::model-default',
+  effort: 'high',
+  permission: 'default',
+  serviceTier: 'priority'
+};
+
+function baseSettings(profiles = [DEFAULT_PROFILE], extra = {}) {
+  return {
+    enabled: true,
+    externalSubagents: true,
+    externalProfiles: profiles,
+    externalDefaultProfileId: profiles[0]?.id || '',
+    externalAllowProfileSwitch: false,
+    ...extra
+  };
+}
+
+function writeSettings(dataDir, settings) {
+  writeFileSync(join(dataDir, 'settings.json'), JSON.stringify(settings), 'utf8');
+}
+
+async function callMcpTool(mcp, name, args = {}) {
+  const res = await mcp.handleToolCall({ name, arguments: args });
+  return {
+    isError: res.isError,
+    payload: JSON.parse(res.content[0].text)
+  };
+}
+
+async function flushWakes(mcp, rounds = 8) {
+  for (let i = 0; i < rounds; i++) {
+    await Promise.resolve();
+    if (mcp.inFlightWakes.size > 0) {
+      await Promise.allSettled([...mcp.inFlightWakes]);
+    }
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+}
+
+test('MCP exposes only agent_list and agent_run with 5 parameters under 1200 schema chars', () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'agy-mcp-schema-'));
+  try {
+    assert.deepEqual(TOOLS.map(tool => tool.name), ['agent_list', 'agent_run']);
+    const totalParams = TOOLS.reduce(
+      (sum, tool) => sum + Object.keys(tool.inputSchema.properties || {}).length,
+      0
+    );
+    assert.equal(totalParams, 5);
+
+    const listTool = TOOLS.find(tool => tool.name === 'agent_list');
+    const runTool = TOOLS.find(tool => tool.name === 'agent_run');
+    assert.deepEqual(listTool.inputSchema.properties, {});
+    assert.deepEqual(
+      Object.keys(runTool.inputSchema.properties).sort(),
+      ['cwd', 'profile', 'prompt', 'role', 'sessionId']
+    );
+
+    const serialized = JSON.stringify(TOOLS);
+    assert.ok(serialized.length < 1200, `schema is ${serialized.length} chars`);
+    for (const forbidden of [
+      'target',
+      'reasoningEffort',
+      'permission',
+      'serviceTier',
+      'async',
+      'waitMs',
+      'batchId',
+      'notifyOnComplete',
+      'waitOnly',
+      'external_ask',
+      'external_worker_run',
+      'external_list_workers',
+      'external_wait_workers'
+    ]) {
+      assert.equal(serialized.includes(forbidden), false, `unexpected schema token: ${forbidden}`);
+    }
+
+    const mcp = createExternalAgentMcpServer({ service: {}, dataDir });
+    assert.deepEqual(mcp.tools.map(tool => tool.name), ['agent_list', 'agent_run']);
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('agent_list exposes only the default profile when switching is locked and all profiles when allowed', async t => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'agy-mcp-list-'));
+  t.after(() => rmSync(dataDir, { recursive: true, force: true }));
+  const profiles = [
+    {
+      id: 'p-default',
+      name: 'Default',
+      description: 'General work',
+      target: 'p1::model-default',
+      effort: 'high',
+      permission: 'default',
+      serviceTier: ''
+    },
+    {
+      id: 'p-review',
+      name: 'Review',
+      target: 'claude::sonnet',
+      effort: 'low',
+      permission: 'read-only',
+      serviceTier: ''
+    }
+  ];
+  const service = {
+    getWorkerStatus: () => ({
+      ok: true,
+      active: [{ sessionId: 'ext_active_1', role: 'Active Worker', status: 'running', target: 'p1::model-default' }],
+      recent: [{ sessionId: 'ext_recent_1', role: 'Recent Worker', status: 'completed', target: 'claude::sonnet' }]
+    })
+  };
+  writeSettings(dataDir, baseSettings(profiles));
+  const mcp = createExternalAgentMcpServer({ service, dataDir });
+
+  const locked = await callMcpTool(mcp, 'agent_list', {});
+  assert.equal(locked.isError, false);
+  assert.equal(locked.payload.enabled, true);
+  assert.equal(locked.payload.allowSwitch, false);
+  assert.equal(locked.payload.profiles.length, 1);
+  assert.deepEqual(locked.payload.profiles[0], {
+    id: 'p-default',
+    name: 'Default',
+    description: 'General work',
+    isDefault: true
+  });
+  assert.equal('target' in locked.payload.profiles[0], false);
+  assert.deepEqual(locked.payload.sessions, [
+    { sessionId: 'ext_active_1', role: 'Active Worker', status: 'running', profileName: 'Default' },
+    { sessionId: 'ext_recent_1', role: 'Recent Worker', status: 'completed', profileName: 'Review' }
+  ]);
+
+  writeSettings(dataDir, baseSettings(profiles, { externalAllowProfileSwitch: true }));
+  const unlocked = await callMcpTool(mcp, 'agent_list', {});
+  assert.equal(unlocked.payload.allowSwitch, true);
+  assert.equal(unlocked.payload.profiles.length, 2);
+  assert.deepEqual(unlocked.payload.profiles[0], {
+    id: 'p-default',
+    name: 'Default',
+    description: 'General work',
+    isDefault: true
+  });
+  assert.deepEqual(unlocked.payload.profiles[1], {
+    id: 'p-review',
+    name: 'Review',
+    isDefault: false
+  });
+
+  writeSettings(dataDir, baseSettings([], { externalDefaultProfileId: '' }));
+  const empty = await callMcpTool(mcp, 'agent_list', {});
+  assert.equal(empty.payload.enabled, true);
+  assert.deepEqual(empty.payload.profiles, []);
+});
+
+test('agent_list reports failed recent sessions that omit status instead of running', async t => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'agy-mcp-list-recent-fail-'));
+  t.after(() => rmSync(dataDir, { recursive: true, force: true }));
+  writeSettings(dataDir, baseSettings());
+  const service = {
+    getWorkerStatus: () => ({
+      ok: true,
+      active: [],
+      recent: [
+        { sessionId: 'ext_recent_fail_1', role: 'Recent Worker', ok: false, error: 'boom', code: 'E_X' },
+        { sessionId: 'ext_recent_done_1', role: 'Recent Worker', ok: true }
+      ]
+    })
+  };
+  const mcp = createExternalAgentMcpServer({ service, dataDir });
+
+  const res = await callMcpTool(mcp, 'agent_list', {});
+  assert.equal(res.isError, false);
+  const failed = res.payload.sessions.find(session => session.sessionId === 'ext_recent_fail_1');
+  assert.ok(failed);
+  assert.equal(failed.status, 'failed');
+  const done = res.payload.sessions.find(session => session.sessionId === 'ext_recent_done_1');
+  assert.ok(done);
+  assert.equal(done.status, 'completed');
+});
+
+test('agent_run launches asynchronously, queries running status, delivers output wake, and returns completed result', async t => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'agy-mcp-async-'));
+  const cwd = join(dataDir, 'ws');
+  mkdirSync(cwd, { recursive: true });
+  t.after(() => rmSync(dataDir, { recursive: true, force: true }));
+  writeSettings(dataDir, baseSettings());
+
+  const pending = new Map();
+  const calls = [];
+  const apiCalls = [];
+  const service = {
+    allocateSessionId: () => 'ext_async_1',
+    runWorker(opts) {
+      calls.push(opts);
+      return new Promise(resolve => pending.set(opts.initialSessionId || opts.sessionId, resolve));
+    }
+  };
+  const mcp = createExternalAgentMcpServer({
+    service,
+    dataDir,
+    env: {
+      ANTIGRAVITY_CONVERSATION_ID: 'conv-async',
+      ANTIGRAVITY_AGENTAPI_EXE: '/mock/bin/antigravity',
+      ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:49901'
+    },
+    execFileFn: async (exe, args, opts) => {
+      apiCalls.push({ exe, args, opts });
+      return { stdout: '', stderr: '' };
+    },
+    pluginRoot: PLUGIN_ROOT
+  });
+
+  const launch = await callMcpTool(mcp, 'agent_run', { prompt: 'Fix bug', cwd, role: 'Fixer' });
+  assert.equal(launch.isError, false);
+  assert.equal(launch.payload.ok, true);
+  assert.equal(launch.payload.status, 'running');
+  assert.equal(launch.payload.sessionId, 'ext_async_1');
+  assert.deepEqual(launch.payload.profile, { id: 'profile_default', name: 'Default' });
+  assert.equal(launch.payload.note, undefined);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].target, DEFAULT_PROFILE.target);
+  assert.equal(calls[0].prompt, 'Fix bug');
+  assert.equal(calls[0].role, 'Fixer');
+  assert.equal(calls[0].cwd, cwd);
+  assert.equal(calls[0].permission, DEFAULT_PROFILE.permission);
+  assert.equal(calls[0].reasoningEffort, DEFAULT_PROFILE.effort);
+  assert.equal(calls[0].serviceTier, DEFAULT_PROFILE.serviceTier);
+  assert.equal(calls[0].initialSessionId, 'ext_async_1');
+  assert.equal('sessionId' in calls[0], false);
+
+  const running = await callMcpTool(mcp, 'agent_run', { sessionId: 'ext_async_1' });
+  assert.equal(running.isError, false);
+  assert.equal(running.payload.ok, true);
+  assert.equal(running.payload.status, 'running');
+  assert.equal(running.payload.sessionId, 'ext_async_1');
+  assert.equal(running.payload.stillRunning, true);
+  assert.equal(running.payload.role, 'Fixer');
+  assert.deepEqual(running.payload.profile, { id: 'profile_default', name: 'Default' });
+
+  pending.get('ext_async_1')({
+    ok: true,
+    status: 'completed',
+    sessionId: 'ext_async_1',
+    text: 'patched bug',
+    durationMs: 2222,
+    touchedFiles: ['src/a.js'],
+    totalAdded: 3,
+    totalRemoved: 1
+  });
+  await flushWakes(mcp);
+
+  assert.equal(apiCalls.length, 1);
+  const envelope = apiCalls[0].args[5];
+  assert.equal(envelope.includes('patched bug'), true);
+  const meta = JSON.parse(envelope.split('\n').find(line => line.startsWith('{')));
+  assert.equal(meta.ready[0].status, 'completed');
+  assert.equal(meta.ready[0].durationMs, 2222);
+  assert.equal(meta.ready[0].output, 'patched bug');
+  assert.match(envelope, /agent_run\(\{ sessionId: "ext_async_1" \}\)/);
+
+  const done = await callMcpTool(mcp, 'agent_run', { sessionId: 'ext_async_1' });
+  assert.equal(done.isError, false);
+  assert.equal(done.payload.ok, true);
+  assert.equal(done.payload.status, 'completed');
+  assert.equal(done.payload.sessionId, 'ext_async_1');
+  assert.equal(done.payload.text, 'patched bug');
+  assert.equal(done.payload.finalText, 'patched bug');
+  assert.equal(done.payload.durationMs, 2222);
+  assert.deepEqual(done.payload.touchedFiles, ['src/a.js']);
+  assert.equal(done.payload.totalAdded, 3);
+  assert.equal(done.payload.totalRemoved, 1);
+  assert.deepEqual(done.payload.profile, { id: 'profile_default', name: 'Default' });
+});
+
+test('agent_run locks the default profile when switching is off, honors switching when on, and rejects invalid profiles', async t => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'agy-mcp-profiles-'));
+  const cwd = join(dataDir, 'ws');
+  mkdirSync(cwd, { recursive: true });
+  t.after(() => rmSync(dataDir, { recursive: true, force: true }));
+  const profiles = [
+    {
+      id: 'p-def',
+      name: 'Default',
+      target: 'codex::default',
+      effort: 'high',
+      permission: 'default',
+      serviceTier: 'priority'
+    },
+    {
+      id: 'p-review',
+      name: 'Review',
+      target: 'claude::sonnet',
+      effort: 'low',
+      permission: 'read-only',
+      serviceTier: ''
+    }
+  ];
+  writeSettings(dataDir, baseSettings(profiles, { externalDefaultProfileId: 'p-def' }));
+  const calls = [];
+  const service = {
+    runWorker(opts) {
+      calls.push(opts);
+      return new Promise(() => {});
+    }
+  };
+  const mcp = createExternalAgentMcpServer({ service, dataDir, env: {}, pluginRoot: PLUGIN_ROOT });
+
+  const locked = await callMcpTool(mcp, 'agent_run', { prompt: 'Work', cwd, profile: 'p-review' });
+  assert.equal(locked.isError, false);
+  assert.equal(locked.payload.ok, true);
+  assert.equal(locked.payload.profile.id, 'p-def');
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].target, 'codex::default');
+  assert.equal(calls[0].reasoningEffort, 'high');
+  assert.equal(calls[0].permission, 'default');
+  assert.equal(calls[0].serviceTier, 'priority');
+
+  const lockedByName = await callMcpTool(mcp, 'agent_run', { prompt: 'Work 2', cwd, profile: 'Review' });
+  assert.equal(lockedByName.payload.profile.id, 'p-def');
+  assert.equal(calls[1].target, 'codex::default');
+
+  writeSettings(dataDir, baseSettings(profiles, {
+    externalDefaultProfileId: 'p-def',
+    externalAllowProfileSwitch: true
+  }));
+  const switched = await callMcpTool(mcp, 'agent_run', { prompt: 'Review code', cwd, profile: 'Review' });
+  assert.equal(switched.isError, false);
+  assert.deepEqual(switched.payload.profile, { id: 'p-review', name: 'Review' });
+  assert.equal(calls[2].target, 'claude::sonnet');
+  assert.equal(calls[2].reasoningEffort, 'low');
+  assert.equal(calls[2].permission, 'read-only');
+  assert.equal(calls[2].serviceTier, '');
+  const switchedById = await callMcpTool(mcp, 'agent_run', { prompt: 'Default work', cwd, profile: 'p-def' });
+  assert.deepEqual(switchedById.payload.profile, { id: 'p-def', name: 'Default' });
+  assert.equal(calls[3].target, 'codex::default');
+  const defaulted = await callMcpTool(mcp, 'agent_run', { prompt: 'No profile', cwd });
+  assert.deepEqual(defaulted.payload.profile, { id: 'p-def', name: 'Default' });
+  assert.equal(calls.length, 5);
+
+  const missing = await callMcpTool(mcp, 'agent_run', { prompt: 'Bad profile', cwd, profile: 'missing' });
+  assert.equal(missing.isError, true);
+  assert.equal(missing.payload.ok, false);
+  assert.equal(missing.payload.code, 'profile-not-found');
+  assert.deepEqual(missing.payload.availableProfiles, [
+    { id: 'p-def', name: 'Default' },
+    { id: 'p-review', name: 'Review' }
+  ]);
+  assert.equal(calls.length, 5);
+
+  const noCwd = await callMcpTool(mcp, 'agent_run', { prompt: 'No cwd' });
+  assert.equal(noCwd.isError, true);
+  assert.equal(noCwd.payload.code, 'cwd-required');
+  const noPrompt = await callMcpTool(mcp, 'agent_run', { cwd });
+  assert.equal(noPrompt.isError, true);
+  assert.equal(noPrompt.payload.code, 'prompt-required');
+
+  writeSettings(dataDir, baseSettings([], { externalDefaultProfileId: '' }));
+  const noProfile = await callMcpTool(mcp, 'agent_run', { prompt: 'No profiles', cwd });
+  assert.equal(noProfile.isError, true);
+  assert.equal(noProfile.payload.code, 'no-profile-configured');
+
+  writeSettings(dataDir, baseSettings(profiles, { externalDefaultProfileId: 'p-def', externalSubagents: false }));
+  const disabledList = await callMcpTool(mcp, 'agent_list', {});
+  assert.equal(disabledList.payload.enabled, false);
+  const disabled = await callMcpTool(mcp, 'agent_run', { prompt: 'Disabled', cwd });
+  assert.equal(disabled.isError, true);
+  assert.equal(disabled.payload.code, 'disabled');
+});
+
+test('agent_run resumes a session with its original profile and sessionId', async t => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'agy-mcp-resume-'));
+  const cwd = join(dataDir, 'ws');
+  mkdirSync(cwd, { recursive: true });
+  t.after(() => rmSync(dataDir, { recursive: true, force: true }));
+  const profiles = [
+    {
+      id: 'p-def',
+      name: 'Default',
+      target: 'codex::default',
+      effort: 'high',
+      permission: 'default',
+      serviceTier: ''
+    },
+    {
+      id: 'p-claude',
+      name: 'Claude',
+      target: 'claude::sonnet',
+      effort: 'low',
+      permission: 'read-only',
+      serviceTier: ''
+    }
+  ];
+  writeSettings(dataDir, baseSettings(profiles, {
+    externalDefaultProfileId: 'p-def',
+    externalAllowProfileSwitch: false
+  }));
+  const calls = [];
+  const resolvers = [];
+  const sessionRecord = {
+    sessionId: 'ext_resume_1',
+    role: 'Original',
+    target: 'claude::sonnet',
+    status: 'completed',
+    cwd,
+    permission: 'read-only',
+    reasoningEffort: 'low',
+    turns: [{ status: 'completed', finalText: 'first output', durationMs: 100 }]
+  };
+  const service = {
+    getWorkerStatus: ({ sessionId } = {}) => sessionId === 'ext_resume_1'
+      ? ({
+          ok: true,
+          found: true,
+          worker: {
+            sessionId: 'ext_resume_1',
+            role: 'Original',
+            target: 'claude::sonnet',
+            status: 'completed',
+            cwd
+          }
+        })
+      : ({ ok: false, found: false }),
+    getSessionDetail: ({ sessionId } = {}) => sessionId === 'ext_resume_1'
+      ? ({ ok: true, session: sessionRecord })
+      : ({ ok: false, code: 'session-not-found' }),
+    runWorker(opts) {
+      calls.push(opts);
+      return new Promise(resolve => resolvers.push(resolve));
+    }
+  };
+  const mcp = createExternalAgentMcpServer({ service, dataDir, env: {}, pluginRoot: PLUGIN_ROOT });
+
+  const resume = await callMcpTool(mcp, 'agent_run', { sessionId: 'ext_resume_1', prompt: 'Follow up' });
+  assert.equal(resume.isError, false);
+  assert.equal(resume.payload.ok, true);
+  assert.equal(resume.payload.status, 'running');
+  assert.equal(resume.payload.sessionId, 'ext_resume_1');
+  assert.deepEqual(resume.payload.profile, { id: 'p-claude', name: 'Claude' });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].sessionId, 'ext_resume_1');
+  assert.equal(calls[0].prompt, 'Follow up');
+  assert.equal(calls[0].role, 'Original');
+  assert.equal(calls[0].cwd, cwd);
+  assert.equal('target' in calls[0], false);
+  assert.equal(calls[0].permission, 'read-only');
+  assert.equal('reasoningEffort' in calls[0], false);
+  assert.equal('serviceTier' in calls[0], false);
+
+  const busy = await callMcpTool(mcp, 'agent_run', { sessionId: 'ext_resume_1', prompt: 'Again' });
+  assert.equal(busy.isError, true);
+  assert.equal(busy.payload.code, 'session-busy');
+
+  resolvers[0]({
+    ok: true,
+    status: 'completed',
+    sessionId: 'ext_resume_1',
+    text: 'follow up done',
+    durationMs: 50
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  const done = await callMcpTool(mcp, 'agent_run', { sessionId: 'ext_resume_1' });
+  assert.equal(done.payload.status, 'completed');
+  assert.equal(done.payload.text, 'follow up done');
+  assert.deepEqual(done.payload.profile, { id: 'p-claude', name: 'Claude' });
+
+  const missing = await callMcpTool(mcp, 'agent_run', { sessionId: 'ext_missing_1', prompt: 'Nope' });
+  assert.equal(missing.isError, true);
+  assert.equal(missing.payload.code, 'session-not-found');
+});
+
+test('agent_run returns a fallback note when push wakeup cannot be armed', async t => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'agy-mcp-note-'));
+  const cwd = join(dataDir, 'ws');
+  mkdirSync(cwd, { recursive: true });
+  t.after(() => rmSync(dataDir, { recursive: true, force: true }));
+  writeSettings(dataDir, baseSettings());
+  const service = {
+    runWorker() {
+      return new Promise(() => {});
+    }
+  };
+
+  const mcpUnverified = createExternalAgentMcpServer({ service, dataDir, env: {}, pluginRoot: PLUGIN_ROOT });
+  const resUnverified = await callMcpTool(mcpUnverified, 'agent_run', { prompt: 'Work', cwd });
+  assert.equal(resUnverified.isError, false);
+  assert.equal(resUnverified.payload.ok, true);
+  assert.equal(resUnverified.payload.note, PUSH_UNAVAILABLE_NOTE);
+  assert.match(resUnverified.payload.note, /当前环境无法自动通知/);
+  assert.match(resUnverified.payload.note, /agent_run\(\{ sessionId \}\)/);
+  assert.equal(listArmedBatchesForSession({
+    dataDir,
+    sessionId: resUnverified.payload.sessionId
+  }).length, 0);
+
+  const mcpNoTransport = createExternalAgentMcpServer({
+    service,
+    dataDir,
+    env: { ANTIGRAVITY_CONVERSATION_ID: 'conv-note' },
+    pluginRoot: PLUGIN_ROOT
+  });
+  const resNoTransport = await callMcpTool(mcpNoTransport, 'agent_run', { prompt: 'Work 2', cwd });
+  assert.equal(resNoTransport.payload.ok, true);
+  assert.equal(resNoTransport.payload.note, PUSH_UNAVAILABLE_NOTE);
+
+  writeSettings(dataDir, baseSettings([DEFAULT_PROFILE], { externalNativeWakeup: false }));
+  const mcpSettingOff = createExternalAgentMcpServer({
+    service,
+    dataDir,
+    env: {
+      ANTIGRAVITY_CONVERSATION_ID: 'conv-note-2',
+      ANTIGRAVITY_AGENTAPI_EXE: '/mock/bin/antigravity',
+      ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:49902'
+    },
+    execFileFn: async () => ({ stdout: '', stderr: '' }),
+    pluginRoot: PLUGIN_ROOT
+  });
+  const resSettingOff = await callMcpTool(mcpSettingOff, 'agent_run', { prompt: 'Work 3', cwd });
+  assert.equal(resSettingOff.payload.ok, true);
+  assert.equal(resSettingOff.payload.note, PUSH_UNAVAILABLE_NOTE);
+  assert.equal(listArmedBatchesForSession({
+    dataDir,
+    sessionId: resSettingOff.payload.sessionId
+  }).length, 0);
+});
 
 test('MCP stdio shutdown cancels an in-flight call and its worker without clobbering another process', { timeout: 10_000 }, async t => {
   const dataDir = mkdtempSync(join(tmpdir(), 'agy-mcp-shutdown-'));
@@ -65,10 +606,21 @@ test('MCP stdio shutdown cancels an in-flight call and its worker without clobbe
   writeFileSync(join(dataDir, 'settings.json'), JSON.stringify({
     enabled: true,
     externalSubagents: true,
-    externalWorkerTarget: 'prov_local::gpt-test'
+    externalProfiles: [{
+      id: 'profile_default',
+      name: 'Default',
+      target: 'prov_local::gpt-test',
+      effort: '',
+      permission: 'read-only',
+      serviceTier: ''
+    }],
+    externalDefaultProfileId: 'profile_default',
+    externalAllowProfileSwitch: false,
+    externalWorkerTarget: 'prov_local::gpt-test',
+    externalPermission: 'read-only'
   }));
 
-  const startWorker = waitMs => {
+  const startWorker = () => {
     const entry = fileURLToPath(new URL('../scripts/external-agent-mcp.mjs', import.meta.url));
     const child = spawn(process.execPath, [entry], {
       env: isolatedChildEnv(dataDir),
@@ -82,14 +634,14 @@ test('MCP stdio shutdown cancels an in-flight call and its worker without clobbe
       jsonrpc: '2.0',
       id: 1,
       method: 'tools/call',
-      params: { name: 'external_worker_run', arguments: { prompt: 'Wait for provider', cwd, waitMs } }
+      params: { name: 'agent_run', arguments: { prompt: 'Wait for provider', cwd } }
     }) + '\n');
     return child;
   };
   const reader = createExternalAgentService({ dataDir });
-  const waiting = startWorker(150_000);
+  const waiting = startWorker();
   await once(upstream, 'worker-request');
-  const background = startWorker(0);
+  const background = startWorker();
   await once(upstream, 'worker-request');
 
   const active = reader.getWorkerStatus().active;
@@ -115,7 +667,7 @@ test('MCP stdio shutdown cancels an in-flight call and its worker without clobbe
   assert.ok(requests.every(res => res.destroyed));
 
   await t.test('the watchdog recovers an armed batch after an abrupt MCP host exit', async () => {
-    const host = startWorker(0);
+    const host = startWorker();
     await once(upstream, 'worker-request');
     const [worker] = reader.getWorkerStatus().active;
     assert.equal(worker.pid, host.pid);
@@ -139,286 +691,17 @@ test('MCP stdio shutdown cancels an in-flight call and its worker without clobbe
   });
 });
 
-test('external_worker_run exposes and forwards Codex idleTimeoutMs for launches and follow-ups', async t => {
-  const dataDir = mkdtempSync(join(tmpdir(), 'agy-mcp-idle-'));
-  t.after(() => rmSync(dataDir, { recursive: true, force: true }));
-  writeFileSync(join(dataDir, 'settings.json'), JSON.stringify({ enabled: true, externalSubagents: true }));
-  const calls = [];
-  const service = createExternalAgentService({
-    dataDir,
-    listCodexModelsFn: async () => ({ available: true, path: 'fake-codex', defaultModel: 'gpt-test', models: [] }),
-    runCodexExecFn: async options => {
-      calls.push(options);
-      return { ok: true, text: 'Done', threadId: 'thread_idle_mcp', durationMs: 1 };
-    }
-  });
-  const mcp = createExternalAgentMcpServer({ service, dataDir });
-  const tool = mcp.tools.find(tool => tool.name === 'external_worker_run');
-  assert.equal(tool.inputSchema.properties.idleTimeoutMs.type, 'integer');
-  assert.match(tool.description, /15-minute.*idleTimeoutMs/);
-  const run = async args => {
-    const result = await mcp.handleToolCall({
-      name: 'external_worker_run',
-      arguments: { target: 'codex::default', prompt: 'Do work', cwd: dataDir, ...args }
-    });
-    const payload = JSON.parse(result.content[0].text);
-    assert.equal(payload.ok, true, payload.error);
-    return payload.sessionId;
-  };
-
-  const sessionId = await run({ idleTimeoutMs: 60_000 });
-  await run({ sessionId, idleTimeoutMs: 1 });
-  await run({ sessionId, idleTimeoutMs: 2_000_000, timeoutMs: 90_000 });
-  await run({ idleTimeoutMs: 10_000, timeoutMs: 1000 });
-  await run({});
-  assert.deepEqual(calls.map(options => options.idleTimeoutMs), [60_000, 30_000, 90_000, 1000, undefined]);
-  assert.deepEqual(calls.map(options => options.sessionId), ['', 'thread_idle_mcp', 'thread_idle_mcp', '', '']);
-});
-
-test('Issue #307: MCP tools expose and forward Codex images & ephemeral, block resuming ephemeral sessions, and reject images on Direct-API targets', async t => {
-  const dataDir = mkdtempSync(join(tmpdir(), 'agy-mcp-307-'));
-  t.after(() => rmSync(dataDir, { recursive: true, force: true }));
-  const imgPath = join(dataDir, 'ui.png');
-  writeFileSync(imgPath, 'pngdata');
-  writeFileSync(join(dataDir, 'settings.json'), JSON.stringify({ enabled: true, externalSubagents: true }));
-  writeFileSync(join(dataDir, 'ai-providers.json'), JSON.stringify({
-    providers: [{ id: 'p1', name: 'Direct', protocol: 'openai', baseUrl: 'https://api.example.com/v1', apiKey: 'sk-test', models: ['gpt-test'] }]
-  }));
-
-  const calls = [];
-  const service = createExternalAgentService({
-    dataDir,
-    listCodexModelsFn: async () => ({ available: true, path: 'fake-codex', defaultModel: 'gpt-test', models: [] }),
-    runCodexExecFn: async options => {
-      calls.push(options);
-      return {
-        ok: true,
-        text: 'Analyzed image',
-        threadId: 'thread_ephem_mcp',
-        resumeCommand: options.ephemeral ? '' : 'codex resume thread_ephem_mcp',
-        ...(options.ephemeral ? { ephemeral: true, resumable: false } : {}),
-        durationMs: 1
-      };
-    }
-  });
-  const mcp = createExternalAgentMcpServer({ service, dataDir });
-  for (const name of ['external_ask', 'external_worker_run']) {
-    const tool = mcp.tools.find(item => item.name === name);
-    assert.equal(tool.inputSchema.properties.images.type, 'array');
-    assert.equal(tool.inputSchema.properties.ephemeral.type, 'boolean');
-  }
-
-  // 1. external_ask forwards images & ephemeral to Codex
-  const askRes = await mcp.handleToolCall({
-    name: 'external_ask',
-    arguments: { target: 'codex::default', prompt: 'check image', images: [imgPath], ephemeral: true }
-  });
-  const askPayload = JSON.parse(askRes.content[0].text);
-  assert.equal(askPayload.ok, true);
-  assert.equal(askPayload.ephemeral, true);
-  assert.equal(askPayload.resumable, false);
-  assert.equal(askPayload.resumeCommand, '');
-  assert.deepEqual(calls[0].images, [imgPath]);
-  assert.equal(calls[0].ephemeral, true);
-
-  // 2. external_worker_run forwards images & ephemeral, and refuses resuming that ephemeral session
-  const runRes = await mcp.handleToolCall({
-    name: 'external_worker_run',
-    arguments: { target: 'codex::default', prompt: 'check layout', cwd: dataDir, images: ['ui.png'], ephemeral: true }
-  });
-  const runPayload = JSON.parse(runRes.content[0].text);
-  assert.equal(runPayload.ok, true);
-  assert.equal(runPayload.ephemeral, true);
-  assert.equal(runPayload.resumable, false);
-  assert.equal(runPayload.resumeCommand, '');
-  assert.deepEqual(calls[1].images, [imgPath]);
-  assert.equal(calls[1].ephemeral, true);
-
-  const resumeRes = await mcp.handleToolCall({
-    name: 'external_worker_run',
-    arguments: { sessionId: runPayload.sessionId, prompt: 'continue', cwd: dataDir }
-  });
-  const resumePayload = JSON.parse(resumeRes.content[0].text);
-  assert.equal(resumePayload.ok, false);
-  assert.equal(resumePayload.code, 'ephemeral-session-not-resumable');
-
-  // 3. Direct-API target rejects images with a clear coded error
-  const apiImgRes = await mcp.handleToolCall({
-    name: 'external_ask',
-    arguments: { target: 'p1::gpt-test', prompt: 'check', images: [imgPath] }
-  });
-  const apiImgPayload = JSON.parse(apiImgRes.content[0].text);
-  assert.equal(apiImgPayload.ok, false);
-  assert.equal(apiImgPayload.code, 'unsupported-images');
-});
-
-test('Issue #422: MCP server exposes lock guidance and enforces configured target and effort unless override is enabled', async t => {
-  const dataDir = mkdtempSync(join(tmpdir(), 'agy-mcp-422-'));
-  const cwd = join(dataDir, 'ws');
-  mkdirSync(cwd, { recursive: true });
-  t.after(() => rmSync(dataDir, { recursive: true, force: true }));
-
-  const settingsPath = join(dataDir, 'settings.json');
-  writeFileSync(settingsPath, JSON.stringify({
-    enabled: true,
-    externalSubagents: true,
-    externalWorkerTarget: 'p1::model-configured',
-    externalWorkerEffort: 'high',
-    externalPermission: 'read-only'
-  }), 'utf8');
-
-  const seenCalls = [];
-  const providerStore = {
-    list: () => [{ id: 'p1', name: 'Direct', protocol: 'openai', baseUrl: 'https://api.example.com/v1', apiKey: 'sk-test', models: ['model-configured', 'model-other'] }],
-    resolveModel: ref => ({
-      ok: true,
-      provider: { id: 'p1', name: 'Direct', protocol: 'openai' },
-      protocol: 'openai',
-      baseUrl: 'https://api.example.com/v1',
-      apiKey: 'sk-test',
-      model: String(ref || '').split('::')[1]
-    }),
-    resolveModelAsync: async ref => providerStore.resolveModel(ref)
-  };
-  const service = createExternalAgentService({
-    dataDir,
-    providerStore,
-    listCodexModelsFn: async () => ({ available: false, path: '', defaultModel: '', models: [] }),
-    completeAgentTurnFn: async opts => {
-      seenCalls.push({ model: opts.model, reasoningEffort: opts.reasoningEffort });
-      return { ok: true, text: 'done', thinking: '', toolCalls: [], usage: { inputTokens: 10, outputTokens: 5 } };
-    }
-  });
-  const mcp = createExternalAgentMcpServer({ service, dataDir });
-
-  // Tool descriptions document lock and omit-by-default guidance
-  const listTool = mcp.tools.find(item => item.name === 'external_list_workers');
-  const askTool = mcp.tools.find(item => item.name === 'external_ask');
-  const runTool = mcp.tools.find(item => item.name === 'external_worker_run');
-  assert.match(listTool.description, /allowModelOverride/);
-  assert.match(askTool.description, /Omit target and reasoningEffort/i);
-  assert.match(runTool.description, /Omit target and reasoningEffort/i);
-  assert.match(askTool.inputSchema.properties.target.description, /locked/i);
-  assert.match(askTool.inputSchema.properties.reasoningEffort.description, /locked/i);
-  assert.match(runTool.inputSchema.properties.target.description, /locked/i);
-  assert.match(runTool.inputSchema.properties.reasoningEffort.description, /locked/i);
-
-  const listPayload = JSON.parse((await mcp.handleToolCall({ name: 'external_list_workers', arguments: {} })).content[0].text);
-  assert.equal(listPayload.configured.allowModelOverride, false);
-
-  const askPayload = JSON.parse((await mcp.handleToolCall({
-    name: 'external_ask',
-    arguments: { target: 'p1::model-other', reasoningEffort: 'low', prompt: 'Hello' }
-  })).content[0].text);
-  assert.equal(askPayload.ok, true);
-  assert.equal(askPayload.target, 'p1::model-configured');
-  assert.equal(askPayload.reasoningEffort, 'high');
-  assert.equal(askPayload.targetLocked, true);
-  assert.equal(askPayload.effortLocked, true);
-
-  const runPayload = JSON.parse((await mcp.handleToolCall({
-    name: 'external_worker_run',
-    arguments: { target: 'codex::other', reasoningEffort: 'low', prompt: 'Work', cwd }
-  })).content[0].text);
-  assert.equal(runPayload.ok, true);
-  assert.ok(runPayload.sessionId.startsWith('ext_'));
-  assert.equal(runPayload.target, 'p1::model-configured');
-  assert.equal(runPayload.reasoningEffort, 'high');
-  assert.equal(runPayload.targetLocked, true);
-  assert.equal(runPayload.effortLocked, true);
-
-  writeFileSync(settingsPath, JSON.stringify({
-    enabled: true,
-    externalSubagents: true,
-    externalWorkerTarget: 'p1::model-configured',
-    externalWorkerEffort: 'high',
-    externalAllowModelOverride: true,
-    externalPermission: 'read-only'
-  }), 'utf8');
-
-  const unlockedPayload = JSON.parse((await mcp.handleToolCall({
-    name: 'external_ask',
-    arguments: { target: 'p1::model-other', reasoningEffort: 'low', prompt: 'Hello override' }
-  })).content[0].text);
-  assert.equal(unlockedPayload.ok, true);
-  assert.equal(unlockedPayload.target, 'p1::model-other');
-  assert.equal(unlockedPayload.reasoningEffort, 'low');
-  assert.equal(unlockedPayload.targetLocked, undefined);
-  assert.equal(unlockedPayload.effortLocked, undefined);
-  assert.deepEqual(seenCalls.at(-1), { model: 'model-other', reasoningEffort: 'low' });
-});
-
-test('external_worker_run exposes and forwards contextWindow overrides and reset on launch and resume', async t => {
-  const dataDir = mkdtempSync(join(tmpdir(), 'agy-mcp-ctx-window-'));
-  t.after(() => rmSync(dataDir, { recursive: true, force: true }));
-  writeFileSync(join(dataDir, 'settings.json'), JSON.stringify({ enabled: true, externalSubagents: true }));
-  writeFileSync(join(dataDir, 'ai-providers.json'), JSON.stringify({
-    providers: [{
-      id: 'p1',
-      name: 'Direct',
-      protocol: 'openai',
-      baseUrl: 'https://api.example.com/v1',
-      apiKey: 'sk-test',
-      models: ['gpt-test'],
-      modelMeta: { 'gpt-test': { contextWindow: 1_000_000 } }
-    }]
-  }));
-
-  const service = createExternalAgentService({
-    dataDir,
-    completeAgentTurnFn: async () => ({
-      ok: true,
-      text: 'Completed turn',
-      finishReason: 'stop',
-      toolCalls: [],
-      usage: { inputTokens: 1200, outputTokens: 80, cachedInputTokens: 0, totalTokens: 1280 }
-    })
-  });
-  const mcp = createExternalAgentMcpServer({ service, dataDir });
-  const tool = mcp.tools.find(item => item.name === 'external_worker_run');
-  assert.deepEqual(tool.inputSchema.properties.contextWindow.anyOf, [
-    { type: 'integer', minimum: 0 },
-    { type: 'string' }
-  ]);
-
-  const launchRes = await mcp.handleToolCall({
-    name: 'external_worker_run',
-    arguments: { target: 'p1::gpt-test', prompt: 'First turn', cwd: dataDir, contextWindow: '512k' }
-  });
-  const launchPayload = JSON.parse(launchRes.content[0].text);
-  assert.equal(launchPayload.ok, true, launchPayload.error);
-  assert.equal(launchPayload.contextWindow?.maxTokens, 512_000);
-
-  const inheritRes = await mcp.handleToolCall({
-    name: 'external_worker_run',
-    arguments: { sessionId: launchPayload.sessionId, prompt: 'Second turn inherits override', cwd: dataDir }
-  });
-  const inheritPayload = JSON.parse(inheritRes.content[0].text);
-  assert.equal(inheritPayload.ok, true, inheritPayload.error);
-  assert.equal(inheritPayload.contextWindow?.maxTokens, 512_000);
-
-  const resetRes = await mcp.handleToolCall({
-    name: 'external_worker_run',
-    arguments: { sessionId: launchPayload.sessionId, prompt: 'Third turn resets to model default', cwd: dataDir, contextWindow: 0 }
-  });
-  const resetPayload = JSON.parse(resetRes.content[0].text);
-  assert.equal(resetPayload.ok, true, resetPayload.error);
-  assert.equal(resetPayload.contextWindow?.maxTokens, 1_000_000);
-
-  const invalidRes = await mcp.handleToolCall({
-    name: 'external_worker_run',
-    arguments: { target: 'p1::gpt-test', prompt: 'Invalid window', cwd: dataDir, contextWindow: 'not-a-window' }
-  });
-  const invalidPayload = JSON.parse(invalidRes.content[0].text);
-  assert.equal(invalidRes.isError, true);
-  assert.equal(invalidPayload.ok, false);
-  assert.equal(invalidPayload.code, 'INVALID_CONTEXT_WINDOW');
-});
-
-test('Issue #496: MCP external_worker_run waitOnly and external_list_workers report dead-host sessions as stale instead of running', async t => {
+test('Issue #496: agent_run query and agent_list report dead-host sessions as stale instead of running', async t => {
   const dataDir = mkdtempSync(join(tmpdir(), 'agy-mcp-dead-host-'));
   t.after(() => rmSync(dataDir, { recursive: true, force: true }));
-  writeFileSync(join(dataDir, 'settings.json'), JSON.stringify({ enabled: true, externalSubagents: true }));
+  writeSettings(dataDir, baseSettings([{
+    id: 'profile_default',
+    name: 'Default',
+    target: 'codex::gpt-test',
+    effort: '',
+    permission: 'read-only',
+    serviceTier: ''
+  }]));
 
   const liveDir = join(dataDir, 'external-workers', 'live-status');
   const sessionsDir = join(dataDir, 'external-workers', 'sessions');
@@ -469,27 +752,25 @@ test('Issue #496: MCP external_worker_run waitOnly and external_list_workers rep
   const service = createExternalAgentService({ dataDir });
   const mcp = createExternalAgentMcpServer({ service, dataDir });
 
-  const waitRes = await mcp.handleToolCall({
-    name: 'external_worker_run',
-    arguments: { sessionId: deadSid, waitOnly: true, waitMs: 0 }
-  });
-  const waitPayload = JSON.parse(waitRes.content[0].text);
-  assert.equal(waitRes.isError, true);
-  assert.equal(waitPayload.ok, false);
-  assert.equal(waitPayload.status, 'stale');
-  assert.equal(waitPayload.code, 'worker-stale');
+  const queryRes = await callMcpTool(mcp, 'agent_run', { sessionId: deadSid });
+  assert.equal(queryRes.isError, true);
+  assert.equal(queryRes.payload.ok, false);
+  assert.equal(queryRes.payload.status, 'stale');
+  assert.equal(queryRes.payload.code, 'worker-stale');
 
-  const listRes = await mcp.handleToolCall({ name: 'external_list_workers', arguments: {} });
-  const listPayload = JSON.parse(listRes.content[0].text);
-  assert.equal(listPayload.ok, true);
-  assert.deepEqual(listPayload.activeWorkers, []);
-  assert.equal(listPayload.recentWorkers.some(w => w.sessionId === deadSid && w.status === 'stale'), true);
+  const listRes = await callMcpTool(mcp, 'agent_list', {});
+  assert.equal(listRes.isError, false);
+  assert.equal(listRes.payload.enabled, true);
+  const entry = listRes.payload.sessions.find(session => session.sessionId === deadSid);
+  assert.ok(entry);
+  assert.equal(entry.status, 'stale');
+  assert.equal(entry.role, 'Dead MCP Worker');
 });
 
-test('MCP waitOnly reports the dead second run without using the first run result', async t => {
+test('agent_run query reports the dead second run without using the first run result', async t => {
   const dataDir = mkdtempSync(join(tmpdir(), 'agy-mcp-resumed-dead-host-'));
   t.after(() => rmSync(dataDir, { recursive: true, force: true }));
-  writeFileSync(join(dataDir, 'settings.json'), JSON.stringify({ enabled: true, externalSubagents: true }));
+  writeSettings(dataDir, baseSettings());
   const liveDir = join(dataDir, 'external-workers', 'live-status');
   const sessionsDir = join(dataDir, 'external-workers', 'sessions');
   mkdirSync(liveDir, { recursive: true });
@@ -497,26 +778,384 @@ test('MCP waitOnly reports the dead second run without using the first run resul
   const sessionId = 'codex_resumed_dead';
   const startedAt = Date.now() - 10_000;
   const oldResult = {
-    sessionId, runId: 'run_completed_first', status: 'completed', backend: 'codex',
-    startedAt, finishedAt: startedAt + 1000, updatedAt: startedAt + 1000,
+    sessionId,
+    runId: 'run_completed_first',
+    status: 'completed',
+    backend: 'codex',
+    startedAt,
+    finishedAt: startedAt + 1000,
+    updatedAt: startedAt + 1000,
     turns: [{ status: 'completed', startedAt, finishedAt: startedAt + 1000, finalText: 'First run output' }]
   };
   writeFileSync(join(sessionsDir, `${sessionId}.json`), JSON.stringify(oldResult));
-  writeFileSync(join(liveDir, `${sessionId}.json`), JSON.stringify({ record: {
-    sessionId, runId: 'run_crashed_second', status: 'running', backend: 'codex', pid: process.pid,
-    startedAt, updatedAt: startedAt + 2000
-  } }));
+  writeFileSync(join(liveDir, `${sessionId}.json`), JSON.stringify({
+    record: {
+      sessionId,
+      runId: 'run_crashed_second',
+      status: 'running',
+      backend: 'codex',
+      pid: process.pid,
+      startedAt,
+      updatedAt: startedAt + 2000
+    }
+  }));
   const service = createExternalAgentService({ dataDir });
   const mcp = createExternalAgentMcpServer({ service, dataDir });
-  const waitRes = await mcp.handleToolCall({
-    name: 'external_worker_run', arguments: { sessionId, waitOnly: true, waitMs: 0 }
-  });
-  const result = JSON.parse(waitRes.content[0].text);
-  assert.equal(waitRes.isError, true);
+  const queryRes = await callMcpTool(mcp, 'agent_run', { sessionId });
+  const result = queryRes.payload;
+  assert.equal(queryRes.isError, true);
   assert.equal(result.status, 'stale');
   assert.equal(result.runId, 'run_crashed_second');
   assert.equal(result.code, 'worker-stale');
   assert.match(result.error, /host process exited/);
-  assert.doesNotMatch(waitRes.content[0].text, /First run output/);
+  assert.doesNotMatch(JSON.stringify(result), /First run output/);
   assert.equal(service.getSessionDetail({ sessionId }).session.runId, 'run_completed_first');
+});
+
+test('agent_run resume preserves original permission and profile identity and ignores model overrides', async t => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'agy-mcp-resume-preserve-'));
+  const cwd = join(dataDir, 'ws');
+  mkdirSync(cwd, { recursive: true });
+  t.after(() => rmSync(dataDir, { recursive: true, force: true }));
+  const profiles = [
+    {
+      id: 'p-def',
+      name: 'Default',
+      target: 'codex::default',
+      effort: 'high',
+      permission: 'default',
+      serviceTier: ''
+    },
+    {
+      id: 'p-claude-full',
+      name: 'Claude Full',
+      target: 'claude::sonnet',
+      effort: 'high',
+      permission: 'workspace-write',
+      serviceTier: ''
+    }
+  ];
+  writeSettings(dataDir, baseSettings(profiles, {
+    externalDefaultProfileId: 'p-def',
+    externalAllowProfileSwitch: false
+  }));
+  const sessionRecord = {
+    sessionId: 'claude_full_resume',
+    runId: 'run_claude_full_resume',
+    role: 'Claude Worker',
+    target: 'claude::sonnet',
+    profileId: 'p-claude-full',
+    profileName: 'Claude Full',
+    status: 'completed',
+    cwd,
+    permission: 'full-access',
+    reasoningEffort: 'high',
+    turns: [{ status: 'completed', finalText: 'done', durationMs: 5 }]
+  };
+  const calls = [];
+  const service = {
+    getWorkerStatus: ({ sessionId } = {}) => sessionId === sessionRecord.sessionId
+      ? ({
+          ok: true,
+          found: true,
+          worker: {
+            sessionId: sessionRecord.sessionId,
+            runId: sessionRecord.runId,
+            role: sessionRecord.role,
+            target: sessionRecord.target,
+            status: 'completed',
+            cwd
+          }
+        })
+      : ({ ok: false, found: false }),
+    getSessionDetail: ({ sessionId } = {}) => sessionId === sessionRecord.sessionId
+      ? ({ ok: true, session: sessionRecord })
+      : ({ ok: false, code: 'session-not-found' }),
+    runWorker(opts) {
+      calls.push(opts);
+      return new Promise(() => {});
+    }
+  };
+  const mcp = createExternalAgentMcpServer({ service, dataDir, env: {}, pluginRoot: PLUGIN_ROOT });
+
+  const res = await callMcpTool(mcp, 'agent_run', {
+    sessionId: sessionRecord.sessionId,
+    prompt: 'Continue',
+    profile: 'p-def',
+    target: 'codex::evil',
+    permission: 'read-only',
+    reasoningEffort: 'low',
+    serviceTier: 'flex'
+  });
+  assert.equal(res.isError, false);
+  assert.equal(res.payload.ok, true);
+  assert.deepEqual(res.payload.profile, { id: 'p-claude-full', name: 'Claude Full' });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].sessionId, sessionRecord.sessionId);
+  assert.equal(calls[0].prompt, 'Continue');
+  assert.equal(calls[0].permission, 'full-access');
+  assert.equal('target' in calls[0], false);
+  assert.equal('reasoningEffort' in calls[0], false);
+  assert.equal('serviceTier' in calls[0], false);
+});
+
+test('agent_run resume keeps the original session identity instead of falling back to the default profile', async t => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'agy-mcp-resume-retired-'));
+  const cwd = join(dataDir, 'ws');
+  mkdirSync(cwd, { recursive: true });
+  t.after(() => rmSync(dataDir, { recursive: true, force: true }));
+  writeSettings(dataDir, baseSettings([{
+    id: 'p-def',
+    name: 'Default',
+    target: 'codex::default',
+    effort: 'high',
+    permission: 'default',
+    serviceTier: ''
+  }], {
+    externalDefaultProfileId: 'p-def',
+    externalAllowProfileSwitch: false
+  }));
+  const sessionRecord = {
+    sessionId: 'claude_retired_resume',
+    runId: 'run_claude_retired_resume',
+    role: 'Retired Worker',
+    target: 'claude::haiku',
+    profileId: 'p-retired',
+    profileName: 'Retired Claude',
+    status: 'completed',
+    cwd,
+    permission: 'read-only',
+    turns: [{ status: 'completed', finalText: 'old output', durationMs: 5 }]
+  };
+  const calls = [];
+  const service = {
+    getWorkerStatus: ({ sessionId } = {}) => sessionId === sessionRecord.sessionId
+      ? ({
+          ok: true,
+          found: true,
+          worker: {
+            sessionId: sessionRecord.sessionId,
+            runId: sessionRecord.runId,
+            role: sessionRecord.role,
+            target: sessionRecord.target,
+            status: 'completed',
+            cwd
+          }
+        })
+      : ({ ok: false, found: false }),
+    getSessionDetail: ({ sessionId } = {}) => sessionId === sessionRecord.sessionId
+      ? ({ ok: true, session: sessionRecord })
+      : ({ ok: false, code: 'session-not-found' }),
+    runWorker(opts) {
+      calls.push(opts);
+      return new Promise(() => {});
+    }
+  };
+  const mcp = createExternalAgentMcpServer({ service, dataDir, env: {}, pluginRoot: PLUGIN_ROOT });
+
+  const res = await callMcpTool(mcp, 'agent_run', {
+    sessionId: sessionRecord.sessionId,
+    prompt: 'Continue anyway'
+  });
+  assert.equal(res.isError, false);
+  assert.equal(res.payload.ok, true);
+  assert.equal(res.payload.status, 'running');
+  assert.deepEqual(res.payload.profile, { id: 'p-retired', name: 'Retired Claude' });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].sessionId, sessionRecord.sessionId);
+  assert.equal(calls[0].permission, 'read-only');
+  assert.equal('target' in calls[0], false);
+});
+
+test('agent_run returns immediate completed and failed results with their real status', async t => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'agy-mcp-immediate-'));
+  const cwd = join(dataDir, 'ws');
+  mkdirSync(cwd, { recursive: true });
+  t.after(() => rmSync(dataDir, { recursive: true, force: true }));
+  writeSettings(dataDir, baseSettings());
+  const outcomes = [
+    Promise.resolve({ ok: true, status: 'completed', text: 'immediate ok', durationMs: 9 }),
+    Promise.resolve({ ok: false, error: 'Provider rejected the request', code: 'E_PROVIDER' }),
+    Promise.reject(Object.assign(new Error('spawn failed'), { code: 'E_SPAWN' }))
+  ];
+  let counter = 0;
+  const service = {
+    allocateSessionId: () => `ext_immediate_${++counter}`,
+    runWorker() {
+      return outcomes.shift();
+    }
+  };
+  const mcp = createExternalAgentMcpServer({ service, dataDir, env: {}, pluginRoot: PLUGIN_ROOT });
+
+  const completed = await callMcpTool(mcp, 'agent_run', { prompt: 'Fast ok', cwd });
+  assert.equal(completed.isError, false);
+  assert.equal(completed.payload.ok, true);
+  assert.equal(completed.payload.status, 'completed');
+  assert.equal(completed.payload.sessionId, 'ext_immediate_1');
+  assert.equal(completed.payload.text, 'immediate ok');
+  assert.equal(completed.payload.durationMs, 9);
+  assert.equal(completed.payload.note, undefined);
+
+  const failed = await callMcpTool(mcp, 'agent_run', { prompt: 'Fast fail', cwd });
+  assert.equal(failed.isError, true);
+  assert.equal(failed.payload.ok, false);
+  assert.equal(failed.payload.status, 'failed');
+  assert.equal(failed.payload.sessionId, 'ext_immediate_2');
+  assert.equal(failed.payload.code, 'E_PROVIDER');
+  assert.equal(failed.payload.error, 'Provider rejected the request');
+
+  const rejected = await callMcpTool(mcp, 'agent_run', { prompt: 'Fast reject', cwd });
+  assert.equal(rejected.isError, true);
+  assert.equal(rejected.payload.ok, false);
+  assert.equal(rejected.payload.status, 'failed');
+  assert.equal(rejected.payload.code, 'E_SPAWN');
+  assert.equal(rejected.payload.error, 'spawn failed');
+});
+
+test('agent_run query reports ok:false without status as failed and preserves code and error', async t => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'agy-mcp-query-fail-'));
+  const cwd = join(dataDir, 'ws');
+  mkdirSync(cwd, { recursive: true });
+  t.after(() => rmSync(dataDir, { recursive: true, force: true }));
+  writeSettings(dataDir, baseSettings());
+  let resolveJob;
+  const service = {
+    allocateSessionId: () => 'ext_query_failed_1',
+    runWorker() {
+      return new Promise(resolve => {
+        resolveJob = resolve;
+      });
+    }
+  };
+  const mcp = createExternalAgentMcpServer({ service, dataDir, env: {}, pluginRoot: PLUGIN_ROOT });
+  const launch = await callMcpTool(mcp, 'agent_run', { prompt: 'Will fail', cwd });
+  assert.equal(launch.payload.ok, true);
+  assert.equal(launch.payload.status, 'running');
+
+  resolveJob({ ok: false, error: 'Compilation failed', code: 'E_COMPILE' });
+  await new Promise(resolve => setImmediate(resolve));
+
+  const query = await callMcpTool(mcp, 'agent_run', { sessionId: 'ext_query_failed_1' });
+  assert.equal(query.isError, true);
+  assert.equal(query.payload.ok, false);
+  assert.equal(query.payload.status, 'failed');
+  assert.equal(query.payload.code, 'E_COMPILE');
+  assert.equal(query.payload.error, 'Compilation failed');
+  assert.equal(query.payload.text, '');
+
+  const list = await callMcpTool(mcp, 'agent_list', {});
+  const entry = list.payload.sessions.find(session => session.sessionId === 'ext_query_failed_1');
+  assert.ok(entry);
+  assert.equal(entry.status, 'failed');
+
+  const lookupFailMcp = createExternalAgentMcpServer({
+    service: {
+      getWorkerStatus: ({ sessionId } = {}) => sessionId === 'ext_lookup_failed_1'
+        ? ({
+            ok: true,
+            found: true,
+            worker: {
+              sessionId: 'ext_lookup_failed_1',
+              role: 'Crashing Worker',
+              ok: false,
+              error: 'Worker crashed',
+              code: 'E_CRASH'
+            }
+          })
+        : ({ ok: false, found: false })
+    },
+    dataDir,
+    env: {},
+    pluginRoot: PLUGIN_ROOT
+  });
+  const lookup = await callMcpTool(lookupFailMcp, 'agent_run', { sessionId: 'ext_lookup_failed_1' });
+  assert.equal(lookup.isError, true);
+  assert.equal(lookup.payload.ok, false);
+  assert.equal(lookup.payload.status, 'failed');
+  assert.equal(lookup.payload.code, 'E_CRASH');
+  assert.equal(lookup.payload.error, 'Worker crashed');
+});
+
+test('agent_run degrades to a note when arming wakeup throws', async t => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'agy-mcp-wake-arm-fail-'));
+  const cwd = join(dataDir, 'ws');
+  mkdirSync(cwd, { recursive: true });
+  t.after(() => rmSync(dataDir, { recursive: true, force: true }));
+  writeSettings(dataDir, baseSettings());
+  mkdirSync(join(dataDir, 'external-wakeup'), { recursive: true });
+  writeFileSync(join(dataDir, 'external-wakeup', 'batches'), 'not a directory', 'utf8');
+  const calls = [];
+  const service = {
+    allocateSessionId: () => 'ext_wake_arm_fail',
+    runWorker(opts) {
+      calls.push(opts);
+      return new Promise(() => {});
+    }
+  };
+  const mcp = createExternalAgentMcpServer({
+    service,
+    dataDir,
+    env: {
+      ANTIGRAVITY_CONVERSATION_ID: 'conv-wake-arm-fail',
+      ANTIGRAVITY_AGENTAPI_EXE: '/mock/bin/antigravity',
+      ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:49905'
+    },
+    execFileFn: async () => ({ stdout: '', stderr: '' }),
+    pluginRoot: PLUGIN_ROOT
+  });
+
+  const res = await callMcpTool(mcp, 'agent_run', { prompt: 'Work', cwd });
+  assert.equal(res.isError, false);
+  assert.equal(res.payload.ok, true);
+  assert.equal(res.payload.status, 'running');
+  assert.equal(res.payload.sessionId, 'ext_wake_arm_fail');
+  assert.equal(res.payload.note, PUSH_UNAVAILABLE_NOTE);
+  assert.equal(calls.length, 1);
+});
+
+test('agent_run matches profile names case-insensitively in the fallback resolver', async t => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'agy-mcp-profile-case-'));
+  const cwd = join(dataDir, 'ws');
+  mkdirSync(cwd, { recursive: true });
+  t.after(() => rmSync(dataDir, { recursive: true, force: true }));
+  const profiles = [
+    {
+      id: 'p-def',
+      name: 'Default',
+      target: 'codex::default',
+      effort: 'high',
+      permission: 'default',
+      serviceTier: ''
+    },
+    {
+      id: 'p-review',
+      name: 'Review',
+      target: 'claude::sonnet',
+      effort: 'low',
+      permission: 'read-only',
+      serviceTier: ''
+    }
+  ];
+  writeSettings(dataDir, baseSettings(profiles, {
+    externalDefaultProfileId: 'p-def',
+    externalAllowProfileSwitch: true
+  }));
+  const calls = [];
+  const service = {
+    runWorker(opts) {
+      calls.push(opts);
+      return new Promise(() => {});
+    }
+  };
+  const mcp = createExternalAgentMcpServer({ service, dataDir, env: {}, pluginRoot: PLUGIN_ROOT });
+
+  const byName = await callMcpTool(mcp, 'agent_run', { prompt: 'Case', cwd, profile: '  rEvIeW  ' });
+  assert.equal(byName.isError, false);
+  assert.deepEqual(byName.payload.profile, { id: 'p-review', name: 'Review' });
+  assert.equal(calls[0].target, 'claude::sonnet');
+
+  const byId = await callMcpTool(mcp, 'agent_run', { prompt: 'Trimmed', cwd, profile: ' p-def ' });
+  assert.equal(byId.isError, false);
+  assert.deepEqual(byId.payload.profile, { id: 'p-def', name: 'Default' });
+  assert.equal(calls[1].target, 'codex::default');
 });

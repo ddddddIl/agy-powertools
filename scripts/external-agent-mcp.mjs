@@ -3,48 +3,37 @@ import { readFileSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import * as externalAgentModule from '../lib/external-agent.mjs';
 import {
-  normalizeOptionalCodexImages,
-  normalizeOptionalEphemeral,
-  normalizeOptionalServiceTier
-} from '../lib/codex-bridge.mjs';
-import {
-  createExternalAgentService,
-  DEFAULT_WORKER_TIMEOUT_MS,
-  isSameWorkerRun,
-  MAX_WORKER_TIMEOUT_MS,
-  normalizeConversationId,
-  parseExternalTarget,
-  resolveParentConversationId
-} from '../lib/external-agent.mjs';
-import {
-  allocateBatchId,
   allocateRunId,
   createOrUpdateBatch,
   dispatchWakeViaSidecarOrLocal,
   evaluateBatchWakeup,
   listArmedBatchesForSession,
   markBatchAcked,
-  normalizeBatchId,
   normalizeSafeSessionId,
   probeWakeupCapability,
-  readBatch,
   readExternalNativeWakeupSetting,
   resolveVerifiedWakeOwner,
-  supersedeAutoSingleBatches,
   suppressBatchesForShutdown
 } from '../lib/external-wakeup.mjs';
 
+const {
+  createExternalAgentService,
+  DEFAULT_WORKER_TIMEOUT_MS,
+  isSameWorkerRun,
+  normalizeConversationId,
+  parseExternalTarget,
+  readExternalSubagentSettings,
+  resolveParentConversationId
+} = externalAgentModule;
+
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT = join(__dirname, '..');
+const DISABLED_ERROR_MESSAGE = 'Powertools external subagents are disabled in Settings.';
 
-export const DEFAULT_WAIT_MS = 120_000;
-export const MIN_WAIT_MS = 50;
-export const MAX_WAIT_MS = 150_000;
 export const MAX_FINISHED_BACKGROUND_JOBS = 64;
-
-const STILL_RUNNING_MESSAGE = 'Worker is still running in the background. Call external_worker_run({ sessionId, waitOnly: true }) to continue waiting without restarting.';
-const LIST_WORKERS_WAIT_HINT = 'Active workers continue running in the background across MCP calls. Call external_wait_workers({ members, until: "all", waitMs: 0 }) to await a batch with coalesced native wakeup, or external_worker_run({ sessionId, waitOnly: true }) to continue waiting for any active worker without restarting it.';
+export const PUSH_UNAVAILABLE_NOTE = '当前环境无法自动通知，请稍后调用 agent_run({ sessionId }) 查看结果';
 
 function readPluginVersion() {
   try {
@@ -60,26 +49,57 @@ function resolveDataDir() {
   return join(homedir(), '.gemini', 'antigravity', 'plugin_data', 'agy-powertools');
 }
 
-function normalizeWaitMs(raw, asyncRequested) {
-  const num = typeof raw === 'string' && raw.trim() ? Number(raw) : raw;
-  if (Number.isFinite(num) && num > 0) {
-    return Math.min(MAX_WAIT_MS, Math.max(MIN_WAIT_MS, Math.floor(num)));
+function profileMatchesQuery(profile, rawQuery) {
+  if (!profile || typeof profile !== 'object') return false;
+  const query = typeof rawQuery === 'string' ? rawQuery : '';
+  const trimmed = query.trim();
+  if (!trimmed) return false;
+  if (profile.id === query || profile.id === trimmed) return true;
+  if (typeof profile.name !== 'string') return false;
+  if (profile.name === query || profile.name === trimmed) return true;
+  return profile.name.trim().toLowerCase() === trimmed.toLowerCase();
+}
+
+function fallbackResolveEffectiveProfile(requestedProfile, settings) {
+  const profiles = Array.isArray(settings?.externalProfiles)
+    ? settings.externalProfiles.filter(profile => profile && typeof profile === 'object' && typeof profile.id === 'string')
+    : [];
+  if (!profiles.length) {
+    return {
+      ok: false,
+      code: 'no-profile-configured',
+      error: 'No external subagent profile configured in Settings.'
+    };
   }
-  return num === 0 || asyncRequested ? 0 : DEFAULT_WAIT_MS;
+  const defaultId = typeof settings?.externalDefaultProfileId === 'string'
+    ? settings.externalDefaultProfileId.trim()
+    : '';
+  const defaultProfile = profiles.find(profile => profile?.id === defaultId) || profiles[0];
+  const allowSwitch = settings?.externalAllowProfileSwitch === true;
+  const rawRequested = typeof requestedProfile === 'string' ? requestedProfile : '';
+  const requested = rawRequested.trim();
+  if (!allowSwitch) {
+    const wantsDifferent = Boolean(requested) && !profileMatchesQuery(defaultProfile, rawRequested);
+    return { ok: true, profile: defaultProfile, profileLocked: wantsDifferent, allowSwitch: false };
+  }
+  if (!requested) {
+    return { ok: true, profile: defaultProfile, profileLocked: false, allowSwitch: true };
+  }
+  const found = profiles.find(profile => profileMatchesQuery(profile, rawRequested));
+  if (!found) {
+    return {
+      ok: false,
+      code: 'profile-not-found',
+      error: `Profile not found: ${requested}`,
+      availableProfiles: profiles.map(profile => ({ id: profile.id, name: profile.name }))
+    };
+  }
+  return { ok: true, profile: found, profileLocked: false, allowSwitch: true };
 }
 
-function normalizeWorkerTimeoutMs(raw) {
-  if (raw === undefined || raw === null || raw === '') return DEFAULT_WORKER_TIMEOUT_MS;
-  const num = Number(raw);
-  if (!Number.isFinite(num) || num <= 0) return DEFAULT_WORKER_TIMEOUT_MS;
-  return Math.min(MAX_WORKER_TIMEOUT_MS, Math.max(50, Math.floor(num)));
-}
-
-function fallbackAllocateSessionId(target = '') {
-  const kind = parseExternalTarget(target).kind;
-  const prefix = kind === 'codex' || kind === 'claude' ? kind : (kind === 'companion' ? 'mod' : 'ext');
-  return `${prefix}_${randomBytes(8).toString('hex')}`;
-}
+const resolveEffectiveProfile = typeof externalAgentModule.resolveEffectiveProfile === 'function'
+  ? externalAgentModule.resolveEffectiveProfile
+  : fallbackResolveEffectiveProfile;
 
 export const SERVER_INFO = {
   name: 'agy-powertools_external',
@@ -88,221 +108,39 @@ export const SERVER_INFO = {
 
 export const TOOLS = [
   {
-    name: 'external_list_workers',
-    description: 'Inspect whether Powertools external subagents (子智能体 (Powertools)) are enabled in Settings, view the user configured default target, effort, allowModelOverride lock state, permission ceiling, and native reactive wakeupCapability, inspect local OpenAI Codex and on-demand Claude Code CLI availability and model catalogs, list Direct-API providers, and check active/recent subagent sessions. When allowModelOverride is false (default), omit target and reasoningEffort on external_ask / external_worker_run because configured settings are locked. Active workers include stillRunning: true and can be awaited with external_wait_workers or external_worker_run({ sessionId, waitOnly: true }).',
+    name: 'agent_list',
+    description: 'List subagent profiles and active or recent sessions.',
     inputSchema: {
       type: 'object',
-      properties: {
-        forceCatalog: {
-          type: 'boolean',
-          description: 'Optional flag to force-refresh both local Codex and Claude Code CLI catalogs.'
-        },
-        forceCodexCatalog: {
-          type: 'boolean',
-          description: 'Optional flag to bypass the 60s cache and force-refresh local OpenAI Codex binary detection and model discovery.'
-        },
-        includeClaudeCatalog: {
-          type: 'boolean',
-          description: 'Optional flag to probe local Claude Code CLI availability and model preferences on demand.'
-        },
-        forceClaudeCatalog: {
-          type: 'boolean',
-          description: 'Optional flag to bypass the cache and force-refresh local Claude Code CLI detection.'
-        },
-        includeCompanionCatalog: {
-          type: 'boolean',
-          description: 'Optional flag to probe trusted companion subagent adapters (mod:<adapterId>::<model>) on demand.'
-        },
-        forceCompanionCatalog: {
-          type: 'boolean',
-          description: 'Optional flag to bypass the 60s cache and force-refresh trusted companion subagent adapters.'
-        },
-        conversationId: {
-          type: 'string',
-          description: 'Optional Antigravity conversation ID to filter activeWorkers and recentWorkers to a single session.'
-        }
-      },
+      properties: {},
       additionalProperties: false
     }
   },
   {
-    name: 'external_ask',
-    description: 'Send a fast single-turn question, code explanation, or second-opinion request to the user configured Direct-API model, Native OpenAI Codex target, or native Claude Code target (子智能体 (Powertools)). Omit target and reasoningEffort by default to use the user configured Settings; when the user has not enabled model override in Settings, explicit target and reasoningEffort overrides are locked to the user configured settings. Returns a disabled notice when external subagents are turned off in Settings.',
+    name: 'agent_run',
+    description: 'Run a background subagent task, resume a session, or query a result.',
     inputSchema: {
       type: 'object',
       properties: {
-        target: {
-          type: 'string',
-          description: 'Optional target reference in <providerId>::<model>, codex::default, codex::<exact_slug>, claude::default, claude::<model>, mod:<adapterId>::default, or mod:<adapterId>::<model> format. Omit to use the user configured externalWorkerTarget; when the user has not enabled model override in Settings, explicit target overrides are locked to the configured externalWorkerTarget.'
-        },
         prompt: {
           type: 'string',
-          description: 'Question or prompt to send.'
-        },
-        systemPrompt: {
-          type: 'string',
-          description: 'Optional system instruction.'
-        },
-        reasoningEffort: {
-          type: 'string',
-          description: 'Optional thinking/reasoning effort override. Omit to use the user configured effort; when the user has not enabled model override in Settings, explicit reasoningEffort overrides are locked to the configured effort. Codex accepts the selected model supported values; Claude Code accepts low, medium, high, xhigh, and max; Custom Providers accept none, low, medium, high, xhigh.'
-        },
-        serviceTier: {
-          type: 'string',
-          description: 'Optional service tier override for Native Codex targets (e.g. default, priority, fast, flex, ultrafast). Omit to inherit externalCodexServiceTier or ~/.codex/config.toml.'
-        },
-        images: {
-          type: 'array',
-          items: { type: 'string' },
-          description: 'Optional local image file paths to attach via Codex --image (Native Codex targets only).'
-        },
-        ephemeral: {
-          type: 'boolean',
-          description: 'Disable native CLI session persistence with Codex --ephemeral or Claude --no-session-persistence.'
-        },
-        timeoutMs: {
-          type: 'integer',
-          description: 'Optional request timeout in milliseconds.'
-        }
-      },
-      required: ['prompt'],
-      additionalProperties: false
-    }
-  },
-  {
-    name: 'external_worker_run',
-    description: 'Delegate a local-codebase task to a Direct-API, Native OpenAI Codex, or native Claude Code external subagent (子智能体 (Powertools)). Always pass the absolute project cwd on launch or follow-up. Omit target and reasoningEffort by default to use the user configured Settings; when the user has not enabled model override in Settings, explicit target and reasoningEffort overrides are locked to the user configured settings. For parallel workers, launch each with waitMs: 0 (or async: true) so workers start even when Antigravity dispatches MCP calls serially, then group them with external_wait_workers({ members, until: "all", waitMs: 0 }). When a background call yields wakeArmed: true, stop polling and end your turn now because Antigravity will automatically wake you via <SYSTEM_MESSAGE> when finished; when wakeArmed is false, prefer Antigravity native schedule timer or bounded wait rather than tight polling. Ordinary calls default to a 120s wait (max 150s). Background workers have a 30-minute default execution timeout (max 60 min). Codex defaults to a 15-minute inactivity watchdog, and Claude Code defaults to 90 seconds. Use idleTimeoutMs to override it. Pass sessionId with a new prompt after completion to continue the session with full history. Permissions respect the user configured ceiling.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        target: {
-          type: 'string',
-          description: 'Optional target reference in <providerId>::<model>, codex::default, codex::<exact_slug>, claude::default, claude::<model>, mod:<adapterId>::default, or mod:<adapterId>::<model> format. Omit to use the user configured externalWorkerTarget; when the user has not enabled model override in Settings, explicit target overrides are locked to the configured externalWorkerTarget.'
-        },
-        prompt: {
-          type: 'string',
-          description: 'Clear task prompt or follow-up instructions for the external subagent. Required unless waitOnly is true with an existing sessionId.'
-        },
-        sessionId: {
-          type: 'string',
-          description: 'Optional sessionId returned by a previous external_worker_run call. Pass with waitOnly: true to continue waiting for a running background worker, or with prompt after completion to continue that session with full conversation history.'
-        },
-        role: {
-          type: 'string',
-          description: 'Short role title displayed in the Powertools subagent header and overview.'
+          description: 'Task prompt. Required to start or resume; omit to query.'
         },
         cwd: {
           type: 'string',
-          description: 'Always pass the absolute project workspace directory for launches and follow-ups. Omit for waitOnly status and result checks.'
+          description: 'Absolute project path. Required to start.'
         },
-        permission: {
+        profile: {
           type: 'string',
-          enum: ['read-only', 'workspace-write', 'workspace-exec', 'full-access'],
-          description: 'Requested permission tier, capped by user settings. Full access requires an explicit request and a full-access ceiling, and is available only for local Codex and Claude Code.'
+          description: 'Profile id or name when switching is enabled.'
         },
-        reasoningEffort: {
+        role: {
           type: 'string',
-          description: 'Optional thinking/reasoning effort override. Omit to use the user configured effort; when the user has not enabled model override in Settings, explicit reasoningEffort overrides are locked to the configured effort. Codex accepts the selected model supported values; Claude Code accepts low, medium, high, xhigh, and max; Custom Providers accept none, low, medium, high, xhigh.'
+          description: 'Short task title.'
         },
-        serviceTier: {
+        sessionId: {
           type: 'string',
-          description: 'Optional service tier override for Native Codex targets (e.g. default, priority, fast, flex, ultrafast). Omit to inherit externalCodexServiceTier or ~/.codex/config.toml.'
-        },
-        images: {
-          type: 'array',
-          items: { type: 'string' },
-          description: 'Optional local image file paths to attach via Codex --image (Native Codex targets only).'
-        },
-        ephemeral: {
-          type: 'boolean',
-          description: 'Disable native CLI session persistence and resume with Codex --ephemeral or Claude --no-session-persistence (Claude also omits prompt, steps, and output body from local run records).'
-        },
-        maxSteps: {
-          type: 'integer',
-          description: 'Maximum multi-turn tool steps for Direct-API targets (default 12, max 32).'
-        },
-        timeoutMs: {
-          type: 'integer',
-          description: 'Optional total background worker execution timeout in milliseconds (default 1800000 = 30 min, clamped up to 3600000 = 60 min). Decoupled from per-call waitMs.'
-        },
-        idleTimeoutMs: {
-          type: 'integer',
-          minimum: 1,
-          description: 'Optional native CLI inactivity timeout in milliseconds. Defaults to 15 minutes for Codex and 90 seconds for Claude Code.'
-        },
-        waitMs: {
-          type: 'integer',
-          description: 'Per-call wait in milliseconds (default 120000, positive values clamped to 50..150000). Set 0 to launch or check status immediately, yielding { status: "running", stillRunning: true, sessionId } if the worker is active.'
-        },
-        async: {
-          type: 'boolean',
-          description: 'When true, use waitMs: 0 unless a positive waitMs is explicitly supplied.'
-        },
-        contextWindow: {
-          anyOf: [{ type: 'integer', minimum: 0 }, { type: 'string' }],
-          description: 'Optional context window in tokens (for example 512000 or 512k). Omit to inherit; pass 0 to restore the model default.'
-        },
-        waitOnly: {
-          type: 'boolean',
-          description: 'When true with sessionId, attach to an already-running background worker (or retrieve its completed result) without starting a new turn or requiring prompt.'
-        },
-        batchId: {
-          type: 'string',
-          description: 'Optional batchId to group multiple background workers into a single coalesced completion wakeup.'
-        },
-        notifyOnComplete: {
-          type: 'boolean',
-          description: 'When true (default), arm native Antigravity reactive wakeup when this worker runs in the background so you can end your turn without polling.'
-        },
-        parentConversationId: {
-          type: 'string',
-          description: 'ID of the owning Antigravity conversation. Pass it when known, especially for parallel dispatch. Without a unique owner, the session appears under Unattributed.'
-        }
-      },
-      additionalProperties: false
-    }
-  },
-  {
-    name: 'external_wait_workers',
-    description: 'Await or inspect a batch of one or more background external workers (until "all" or "any") and arm a single coalesced native Antigravity reactive wakeup when still pending. Pass batchId or members: [{ sessionId, runId? }] with until: "all" (default) or "any". With waitMs: 0 (default), returns immediately and arms native push wakeup if available (wakeArmed: true -> stop polling and end your turn now). When wakeArmed is false, prefer Antigravity native schedule timer or bounded wait rather than repeated polling.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        batchId: {
-          type: 'string',
-          description: 'Optional batchId previously returned by external_worker_run or external_wait_workers.'
-        },
-        members: {
-          type: 'array',
-          items: {
-            type: 'object',
-            properties: {
-              sessionId: {
-                type: 'string',
-                description: 'Worker sessionId to include in this batch.'
-              },
-              runId: {
-                type: 'string',
-                description: 'Optional pinned runId for this worker.'
-              }
-            },
-            required: ['sessionId'],
-            additionalProperties: false
-          },
-          description: 'Optional list of background worker members to group and await in this batch.'
-        },
-        until: {
-          type: 'string',
-          enum: ['all', 'any'],
-          description: 'Wake/return condition: "all" (default, wait until every member is terminal) or "any" (wake/return as soon as at least one member finishes).'
-        },
-        waitMs: {
-          type: 'integer',
-          description: 'Per-call wait in milliseconds (default 0 to inspect/arm immediately; positive values clamped to 50..150000 for bounded synchronous waiting).'
-        },
-        notifyOnComplete: {
-          type: 'boolean',
-          description: 'When true (default), arm native Antigravity reactive wakeup when members are still pending.'
+          description: 'Resume with prompt, or query alone.'
         }
       },
       additionalProperties: false
@@ -310,123 +148,247 @@ export const TOOLS = [
   }
 ];
 
-function sleepWithAbort(ms, signal) {
-  return new Promise(resolvePromise => {
-    if (signal?.aborted) {
-      resolvePromise('cancelled');
-      return;
-    }
-    let settled = false;
-    let timer = null;
-    const finish = reason => {
-      if (settled) return;
-      settled = true;
-      if (timer) clearTimeout(timer);
-      if (signal && onAbort) signal.removeEventListener('abort', onAbort);
-      resolvePromise(reason);
-    };
-    const onAbort = () => finish('cancelled');
-    if (signal) signal.addEventListener('abort', onAbort, { once: true });
-    timer = setTimeout(() => finish('elapsed'), ms);
-  });
-}
-
-function inferNativeBackend(target, sessionId) {
-  const kind = parseExternalTarget(target).kind;
-  if (kind === 'companion' || String(sessionId || '').startsWith('mod_')) return 'companion';
-  if (kind === 'claude' || String(sessionId || '').startsWith('claude_')) return 'claude';
-  if (kind === 'codex' || String(sessionId || '').startsWith('codex_')) return 'codex';
-  return 'api';
-}
-
-function formatYieldMessage(wakeInfo = null) {
-  if (!wakeInfo) return STILL_RUNNING_MESSAGE;
-  if (wakeInfo.wakeArmed) {
-    const batchPart = wakeInfo.batchId ? ` (batchId: ${wakeInfo.batchId})` : '';
-    return `Worker is running in the background with native wakeup armed${batchPart}. Stop polling and end your turn now; Antigravity will automatically wake you via <SYSTEM_MESSAGE> when finished, then collect the result with external_wait_workers({ batchId }) or external_worker_run({ sessionId, waitOnly: true }).`;
+function normalizeProfiles(settings) {
+  const rawList = Array.isArray(settings?.externalProfiles) ? settings.externalProfiles : [];
+  const out = [];
+  for (const raw of rawList) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+    const id = typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim() : `profile_${out.length + 1}`;
+    const name = typeof raw.name === 'string' && raw.name.trim() ? raw.name.trim() : id;
+    const description = typeof raw.description === 'string' ? raw.description.trim() : '';
+    const target = typeof raw.target === 'string' ? raw.target.trim() : '';
+    const effort = typeof raw.effort === 'string' ? raw.effort.trim() : '';
+    const permission = typeof raw.permission === 'string' && raw.permission.trim()
+      ? raw.permission.trim()
+      : 'default';
+    const serviceTier = typeof raw.serviceTier === 'string' ? raw.serviceTier.trim() : '';
+    out.push({
+      ...raw,
+      id,
+      name,
+      ...(description ? { description } : {}),
+      target,
+      effort,
+      permission,
+      serviceTier
+    });
   }
-  const reason = wakeInfo.wakeFallbackReason ? ` (${wakeInfo.wakeFallbackReason})` : '';
-  return `Worker is still running in the background; native push wakeup is unavailable${reason}. Prefer Antigravity native schedule (a single timer) or a bounded wait instead of tight polling, then call external_wait_workers or external_worker_run({ sessionId, waitOnly: true }) to continue waiting without restarting.`;
+  return out;
 }
 
-function buildStillRunningPayload(sessionId, worker = null, job = null, wakeInfo = null) {
-  const serviceTier = normalizeOptionalServiceTier(worker?.serviceTier);
-  const nowTs = Date.now();
-  const startedAt = Number(worker?.startedAt) || Number(job?.startedAt) || nowTs;
-  const elapsedMs = Math.max(0, nowTs - startedAt);
-  const durationMs = Math.max(Number(worker?.durationMs) || 0, elapsedMs);
-  const target = worker?.target || job?.target || '';
-  const backend = worker?.backend || inferNativeBackend(target, sessionId);
-  const effectiveRunId = worker?.runId || job?.runId || '';
-
-  const parentConversationId = normalizeConversationId(worker?.parentConversationId || job?.parentConversationId || '');
-
+function normalizeSettings(settings) {
   return {
-    ok: true,
-    status: 'running',
-    stillRunning: true,
-    sessionId,
-    ...(effectiveRunId ? { runId: effectiveRunId } : {}),
-    ...(parentConversationId ? { parentConversationId } : {}),
-    role: worker?.role || job?.role || 'External Worker',
-    backend,
-    ...(target ? { target } : {}),
-    ...(worker?.providerName ? { providerName: worker.providerName } : {}),
-    model: worker?.model || '',
-    phase: worker?.phase || 'running',
-    step: Number(worker?.step) || 0,
-    ...(Number.isFinite(worker?.maxSteps) && worker.maxSteps > 0 ? { maxSteps: worker.maxSteps } : {}),
-    durationMs,
-    ...(worker?.contextWindow ? { contextWindow: worker.contextWindow } : {}),
-    ...(worker?.usage ? { usage: worker.usage } : {}),
-    ...(worker?.speedTps !== undefined && worker?.speedTps !== null ? { speedTps: worker.speedTps } : {}),
-    touchedFiles: Array.isArray(worker?.touchedFiles) ? worker.touchedFiles : [],
-    ...(Number.isFinite(worker?.totalAdded) ? { totalAdded: worker.totalAdded } : {}),
-    ...(Number.isFinite(worker?.totalRemoved) ? { totalRemoved: worker.totalRemoved } : {}),
-    ...(worker?.claudeSessionId && !worker?.ephemeral ? { claudeSessionId: worker.claudeSessionId } : {}),
-    ...(worker?.adapterId ? { adapterId: worker.adapterId } : {}),
-    ...(worker?.adapterModId ? { adapterModId: worker.adapterModId } : {}),
-    ...(worker?.adapterSessionId && !worker?.ephemeral ? { adapterSessionId: worker.adapterSessionId } : {}),
-    ...(backend === 'claude' && worker?.ephemeral ? { ephemeral: true, resumable: false } : {}),
-    ...(worker?.codexThreadId ? { codexThreadId: worker.codexThreadId } : {}),
-    ...(worker?.reasoningEffort ? { reasoningEffort: worker.reasoningEffort } : {}),
-    ...(serviceTier ? { serviceTier } : {}),
-    resumeCommand: worker?.ephemeral ? '' : (worker?.resumeCommand || ''),
-    ...(wakeInfo ? {
-      ...(wakeInfo.batchId ? { batchId: wakeInfo.batchId } : {}),
-      wakeArmed: Boolean(wakeInfo.wakeArmed),
-      wakeMode: wakeInfo.wakeMode,
-      ...(wakeInfo.wakeFallbackReason ? { wakeFallbackReason: wakeInfo.wakeFallbackReason } : {})
-    } : {}),
-    message: formatYieldMessage(wakeInfo)
+    ...settings,
+    externalProfiles: normalizeProfiles(settings),
+    externalDefaultProfileId: typeof settings?.externalDefaultProfileId === 'string'
+      ? settings.externalDefaultProfileId.trim()
+      : '',
+    externalAllowProfileSwitch: settings?.externalAllowProfileSwitch === true
   };
 }
 
-function normalizeDiskSessionResult(sessionId, session = null, worker = null) {
+function readSettings(dataDir) {
+  const settings = readExternalSubagentSettings(dataDir);
+  if (Array.isArray(settings?.externalProfiles)) {
+    return normalizeSettings(settings);
+  }
+  let raw = null;
+  try {
+    raw = JSON.parse(readFileSync(join(dataDir, 'settings.json'), 'utf8'));
+  } catch {}
+  return normalizeSettings({
+    ...settings,
+    externalProfiles: Array.isArray(raw?.externalProfiles) ? raw.externalProfiles : [],
+    externalDefaultProfileId: typeof raw?.externalDefaultProfileId === 'string' ? raw.externalDefaultProfileId : '',
+    externalAllowProfileSwitch: raw?.externalAllowProfileSwitch === true
+  });
+}
+
+function isSubagentsEnabled(settings) {
+  return settings?.enabled !== false && settings?.externalSubagents === true;
+}
+
+function toProfileData(profile) {
+  const permission = typeof profile?.permission === 'string' && profile.permission.trim()
+    ? profile.permission.trim()
+    : 'default';
+  return {
+    ...(profile && typeof profile === 'object' ? profile : {}),
+    id: typeof profile?.id === 'string' ? profile.id : '',
+    name: typeof profile?.name === 'string' ? profile.name : '',
+    description: typeof profile?.description === 'string' ? profile.description : '',
+    target: typeof profile?.target === 'string' ? profile.target.trim() : '',
+    effort: typeof profile?.effort === 'string' ? profile.effort.trim() : '',
+    permission,
+    serviceTier: typeof profile?.serviceTier === 'string' ? profile.serviceTier.trim() : ''
+  };
+}
+
+function profileRef(profile, fallbackName = '') {
+  const id = typeof profile?.id === 'string' ? profile.id : '';
+  const name = typeof profile?.name === 'string' && profile.name
+    ? profile.name
+    : (typeof fallbackName === 'string' ? fallbackName : '');
+  return { id, name };
+}
+
+function publicProfile(profile, isDefault) {
+  const data = toProfileData(profile);
+  return {
+    id: data.id,
+    name: data.name,
+    ...(data.description ? { description: data.description } : {}),
+    isDefault: Boolean(isDefault)
+  };
+}
+
+function resolveDefaultProfile(settings) {
+  const res = resolveEffectiveProfile('', settings);
+  if (res?.ok && res.profile) return toProfileData(res.profile);
+  const profiles = normalizeProfiles(settings);
+  if (!profiles.length) return null;
+  const wanted = typeof settings?.externalDefaultProfileId === 'string'
+    ? settings.externalDefaultProfileId.trim()
+    : '';
+  return toProfileData(profiles.find(p => p.id === wanted) || profiles[0]);
+}
+
+function resolveSessionProfile(settings, record) {
+  const profiles = normalizeProfiles(settings);
+  if (!profiles.length) return null;
+  const rec = record || {};
+  const recProfile = rec.profile && typeof rec.profile === 'object' ? rec.profile : null;
+  const pid = typeof rec.profileId === 'string' && rec.profileId.trim()
+    ? rec.profileId.trim()
+    : (typeof recProfile?.id === 'string' ? recProfile.id.trim() : '');
+  const pname = typeof rec.profileName === 'string' && rec.profileName.trim()
+    ? rec.profileName.trim()
+    : (typeof recProfile?.name === 'string' ? recProfile.name.trim() : '');
+  if (pid) {
+    const found = profiles.find(p => p.id === pid);
+    if (found) return found;
+  }
+  if (pname) {
+    const found = profiles.find(p => p.name === pname);
+    if (found) return found;
+  }
+  const target = typeof rec.target === 'string' ? rec.target.trim() : '';
+  if (target) {
+    const sameTarget = profiles.filter(p => p.target === target);
+    if (sameTarget.length === 1) return sameTarget[0];
+    if (sameTarget.length > 1) {
+      const effort = typeof rec.reasoningEffort === 'string' ? rec.reasoningEffort : '';
+      const permission = typeof rec.permission === 'string' ? rec.permission : '';
+      const serviceTier = typeof rec.serviceTier === 'string' ? rec.serviceTier : '';
+      const exact = sameTarget.find(
+        p => (p.effort || '') === effort
+          && (p.permission || '') === permission
+          && (p.serviceTier || '') === serviceTier
+      );
+      return exact || sameTarget[0];
+    }
+  }
+  return null;
+}
+
+function fallbackAllocateSessionId(target = '') {
+  const kind = parseExternalTarget(target).kind;
+  const prefix = kind === 'codex' || kind === 'claude' ? kind : (kind === 'companion' ? 'mod' : 'ext');
+  return `${prefix}_${randomBytes(8).toString('hex')}`;
+}
+
+function attachRunId(res, fallbackRunId) {
+  if (!res || typeof res !== 'object' || Array.isArray(res)) return res;
+  if (res.runId || !fallbackRunId || !res.sessionId) return res;
+  return { ...res, runId: fallbackRunId };
+}
+
+function normalizeOutcomeStatus(session, worker, fallback = 'completed') {
+  const sessionStatus = typeof session?.status === 'string' ? session.status.trim() : '';
+  const workerStatus = typeof worker?.status === 'string' ? worker.status.trim() : '';
+  const failed = worker?.ok === false || session?.ok === false;
+  if (sessionStatus && sessionStatus !== 'running') return sessionStatus;
+  if (workerStatus && workerStatus !== 'running') return workerStatus;
+  if (failed) return 'failed';
+  if (sessionStatus === 'running' || workerStatus === 'running') return 'running';
+  return fallback;
+}
+
+function isFailureStatus(status) {
+  return Boolean(status) && status !== 'completed' && status !== 'running' && status !== 'missing';
+}
+
+function isRunningWorker(worker) {
+  return normalizeOutcomeStatus(null, worker, 'completed') === 'running';
+}
+
+function extractResultOutput(res, { includeError = true, status = '' } = {}) {
+  if (!res || typeof res !== 'object') return '';
+  if (typeof res.text === 'string' && res.text) return res.text;
+  if (typeof res.finalText === 'string' && res.finalText) return res.finalText;
+  if (typeof res.summary === 'string' && res.summary) return res.summary;
+  const resolvedStatus = status || normalizeOutcomeStatus(null, res);
+  if (includeError && isFailureStatus(resolvedStatus) && typeof res.error === 'string' && res.error.trim()) {
+    return res.error.trim();
+  }
+  return '';
+}
+
+function profileFromSessionRecord(record) {
+  const rec = record && typeof record === 'object' ? record : {};
+  const recProfile = rec.profile && typeof rec.profile === 'object' ? rec.profile : {};
+  const id = (typeof rec.profileId === 'string' && rec.profileId.trim())
+    || (typeof recProfile.id === 'string' ? recProfile.id.trim() : '');
+  const name = (typeof rec.profileName === 'string' && rec.profileName.trim())
+    || (typeof recProfile.name === 'string' ? recProfile.name.trim() : '');
+  const target = typeof rec.target === 'string' ? rec.target.trim() : '';
+  const permission = (typeof rec.permission === 'string' && rec.permission.trim())
+    || (typeof rec.effectivePermission === 'string' && rec.effectivePermission.trim())
+    || '';
+  return { id, name: name || target, target, permission };
+}
+
+function compactRunningPayload(sessionId, worker = null, job = null, profile = null, nowMs = Date.now()) {
+  const startedAt = Number(worker?.startedAt) || Number(job?.startedAt) || nowMs;
+  const elapsed = Math.max(0, nowMs - startedAt);
+  const durationMs = Math.max(Number(worker?.durationMs) || 0, elapsed);
+  const role = worker?.role || job?.role || 'External Worker';
+  const phase = worker?.phase || job?.phase || 'running';
+  const step = Number(worker?.step ?? job?.step);
+  return {
+    ok: true,
+    status: 'running',
+    sessionId,
+    role,
+    ...(profile ? { profile: profileRef(profile) } : {}),
+    phase,
+    ...(Number.isFinite(step) && step > 0 ? { step } : {}),
+    durationMs,
+    stillRunning: true
+  };
+}
+
+function normalizeSessionResult(sessionId, session = null, worker = null, { profile = null, fallbackProfileName = '' } = {}) {
   const turns = Array.isArray(session?.turns) ? session.turns : [];
   const lastTurn = turns.length > 0 ? turns[turns.length - 1] : null;
-  const sessionStatus = typeof session?.status === 'string' ? session.status : '';
-  const workerStatus = typeof worker?.status === 'string' ? worker.status : '';
-  const status = (sessionStatus && sessionStatus !== 'running')
-    ? sessionStatus
-    : (workerStatus || sessionStatus || 'completed');
+  const status = normalizeOutcomeStatus(session, worker);
   const ok = status === 'completed';
-  const backend = session?.backend
-    || worker?.backend
-    || inferNativeBackend(session?.target || worker?.target || '', sessionId);
   const finalText = (typeof lastTurn?.finalText === 'string' && lastTurn.finalText)
     ? lastTurn.finalText
-    : (typeof worker?.summary === 'string' ? worker.summary : '');
+    : extractResultOutput(worker, { includeError: false, status });
   const errorMsg = (typeof session?.error === 'string' && session.error)
     || (typeof lastTurn?.error === 'string' && lastTurn.error)
     || (typeof worker?.error === 'string' && worker.error)
     || (!ok ? `Worker ended with status: ${status}` : '');
+  const explicitCode = (typeof session?.code === 'string' && session.code)
+    || (typeof worker?.code === 'string' && worker.code)
+    || '';
   const code = !ok
-    ? (status === 'aborted'
+    ? (explicitCode || (status === 'aborted'
       ? 'ABORT_ERR'
       : (status === 'timeout'
         ? 'TIMEOUT'
-        : (status === 'stale' ? 'worker-stale' : 'worker-failed')))
+        : (status === 'stale' ? 'worker-stale' : 'worker-failed'))))
     : undefined;
   const touchedFiles = Array.isArray(session?.touchedFiles)
     ? session.touchedFiles
@@ -437,119 +399,33 @@ function normalizeDiskSessionResult(sessionId, session = null, worker = null) {
   const totalRemoved = Number.isFinite(session?.totalRemoved)
     ? session.totalRemoved
     : (Number.isFinite(worker?.totalRemoved) ? worker.totalRemoved : 0);
-  const usage = session?.usage || worker?.usage || {
-    inputTokens: 0,
-    outputTokens: 0,
-    cachedInputTokens: 0,
-    totalTokens: 0
-  };
-  const contextWindow = session?.contextWindow || worker?.contextWindow || null;
-  const speedTps = session?.speedTps ?? worker?.speedTps ?? null;
-  const steps = Number(session?.step ?? lastTurn?.steps?.length ?? worker?.step ?? 0) || 0;
   const durationMs = Number(lastTurn?.durationMs ?? session?.durationMs ?? worker?.durationMs ?? 0) || 0;
-
-  const parentConversationId = normalizeConversationId(session?.parentConversationId || worker?.parentConversationId || '');
-
-  const diskEffort = session?.reasoningEffort || worker?.reasoningEffort || '';
-  const diskRunId = session?.runId || worker?.runId || '';
+  const steps = Number(session?.step ?? lastTurn?.steps?.length ?? worker?.steps ?? worker?.step ?? 0) || 0;
+  const usage = session?.usage || worker?.usage || null;
+  const cwd = session?.cwd || worker?.cwd || '';
+  const model = session?.model || worker?.model || '';
+  const target = session?.target || worker?.target || '';
+  const runId = session?.runId || worker?.runId || '';
   return {
     ok,
-    backend,
+    status,
     sessionId: session?.sessionId || worker?.sessionId || sessionId,
-    ...(diskRunId ? { runId: diskRunId } : {}),
-    ...(parentConversationId ? { parentConversationId } : {}),
-    ...(backend === 'codex' ? {
-      codexSource: session?.codexSource || worker?.codexSource || '',
-      codexThreadId: session?.codexThreadId || worker?.codexThreadId || '',
-      reasoningEffort: diskEffort,
-      serviceTier: normalizeOptionalServiceTier(session?.serviceTier)
-        || normalizeOptionalServiceTier(worker?.serviceTier) || '',
-      resumeCommand: session?.resumeCommand || worker?.resumeCommand || ''
-    } : backend === 'claude' ? {
-      claudeSessionId: (session?.ephemeral || worker?.ephemeral) ? '' : (session?.claudeSessionId || worker?.claudeSessionId || ''),
-      reasoningEffort: diskEffort,
-      ...(session?.ephemeral || worker?.ephemeral ? { ephemeral: true, resumable: false } : {}),
-      resumeCommand: (session?.ephemeral || worker?.ephemeral) ? '' : (session?.resumeCommand || worker?.resumeCommand || '')
-    } : backend === 'companion' ? {
-      adapterId: session?.adapterId || worker?.adapterId || '',
-      adapterModId: session?.adapterModId || worker?.adapterModId || '',
-      adapterSessionId: (session?.ephemeral || worker?.ephemeral) ? '' : (session?.adapterSessionId || worker?.adapterSessionId || ''),
-      reasoningEffort: diskEffort,
-      ...(session?.ephemeral || worker?.ephemeral ? { ephemeral: true, resumable: false } : {}),
-      resumeCommand: (session?.ephemeral || worker?.ephemeral) ? '' : (session?.resumeCommand || worker?.resumeCommand || '')
-    } : (diskEffort ? { reasoningEffort: diskEffort } : {})),
-    target: session?.target || worker?.target || '',
-    providerName: session?.providerName || worker?.providerName || '',
-    model: session?.model || worker?.model || '',
-    permission: session?.permission || worker?.permission || 'read-only',
+    ...(runId ? { runId } : {}),
     role: session?.role || worker?.role || 'External Worker',
-    cwd: session?.cwd || worker?.cwd || '',
+    profile: profile ? profileRef(profile) : profileRef(null, fallbackProfileName),
     text: finalText,
     finalText,
     touchedFiles,
     totalAdded,
     totalRemoved,
-    usage,
-    ...(contextWindow ? { contextWindow } : {}),
-    speedTps,
-    steps,
     durationMs,
-    status,
+    ...(steps > 0 ? { steps } : {}),
+    ...(cwd ? { cwd } : {}),
+    ...(model ? { model } : {}),
+    ...(target ? { target } : {}),
+    ...(usage ? { usage } : {}),
     ...(!ok ? { code, error: errorMsg } : {})
   };
-}
-
-async function raceJobWithWait(job, { waitMs, signal, onProgress }) {
-  if (job.done) {
-    return { settled: true, result: job.result };
-  }
-
-  if (typeof onProgress === 'function') {
-    job.progressListeners.add(onProgress);
-  }
-
-  let timer = null;
-  let onAbort = null;
-  try {
-    return await new Promise(resolvePromise => {
-      let finished = false;
-      const done = val => {
-        if (finished) return;
-        finished = true;
-        resolvePromise(val);
-      };
-
-      if (signal?.aborted) {
-        done({ settled: false, reason: 'cancelled' });
-        return;
-      }
-
-      job.promise.then(
-        res => done({ settled: true, result: res }),
-        err => done({
-          settled: true,
-          result: {
-            ok: false,
-            sessionId: job.sessionId,
-            status: 'failed',
-            code: err?.code || 'worker-exception',
-            error: err?.message || String(err)
-          }
-        })
-      );
-
-      onAbort = () => done({ settled: false, reason: 'cancelled' });
-      if (signal) signal.addEventListener('abort', onAbort, { once: true });
-
-      timer = setTimeout(() => done({ settled: false, reason: 'wait-elapsed' }), waitMs);
-    });
-  } finally {
-    if (timer) clearTimeout(timer);
-    if (signal && onAbort) signal.removeEventListener('abort', onAbort);
-    if (typeof onProgress === 'function') {
-      job.progressListeners.delete(onProgress);
-    }
-  }
 }
 
 export function createExternalAgentMcpServer({
@@ -589,21 +465,6 @@ export function createExternalAgentMcpServer({
     writeMessage({ jsonrpc: '2.0', id, error: err });
   }
 
-  function sendProgressNotification(progressToken, progress, total, message) {
-    if (progressToken === undefined || progressToken === null) return;
-    const params = {
-      progressToken,
-      progress,
-      ...(Number.isFinite(total) && total > 0 ? { total } : {}),
-      ...(message ? { message: String(message).slice(0, 240) } : {})
-    };
-    writeMessage({
-      jsonrpc: '2.0',
-      method: 'notifications/progress',
-      params
-    });
-  }
-
   function pruneBackgroundJobs() {
     const cap = Math.max(1, Number(maxFinishedJobs) || MAX_FINISHED_BACKGROUND_JOBS);
     let finishedCount = 0;
@@ -640,12 +501,6 @@ export function createExternalAgentMcpServer({
     }
   }
 
-  function attachRunId(res, fallbackRunId) {
-    if (!res || typeof res !== 'object' || Array.isArray(res)) return res;
-    if (res.runId || !fallbackRunId || !res.sessionId) return res;
-    return { ...res, runId: fallbackRunId };
-  }
-
   function collectMemberStatusForWake(member) {
     const sid = normalizeSafeSessionId(member?.sessionId);
     if (!sid) return null;
@@ -653,29 +508,31 @@ export function createExternalAgentMcpServer({
     if (job) {
       if (job.done) {
         const res = job.result || {};
-        const status = typeof res.status === 'string' && res.status
-          ? res.status
-          : (res.ok === true ? 'completed' : 'failed');
+        const status = normalizeOutcomeStatus(null, res);
+        const durationMs = Number.isFinite(Number(res.durationMs))
+          ? Math.max(0, Number(res.durationMs))
+          : Math.max(0, (job.finishedAt ?? now()) - job.startedAt);
         return {
           sessionId: sid,
           status,
           runId: job.runId || res.runId || member.runId || '',
           altRunId: job.serviceRunId || res.runId || '',
-          role: res.role || job.role || member.role || 'External Worker'
+          role: res.role || job.role || member.role || 'External Worker',
+          durationMs,
+          output: extractResultOutput(res)
         };
       }
       const live = readLiveWorker(sid);
       return {
         sessionId: sid,
         status: 'running',
-        runId: live?.runId || job.runId || member.runId || '',
+        runId: job.runId || member.runId || '',
         altRunId: job.serviceRunId || '',
         role: live?.role || job.role || member.role || 'External Worker'
       };
     }
-
     const live = readLiveWorker(sid);
-    if (live && live.status === 'running') {
+    if (isRunningWorker(live)) {
       return {
         sessionId: sid,
         status: 'running',
@@ -685,12 +542,24 @@ export function createExternalAgentMcpServer({
     }
     const disk = readDiskDetail(sid, live);
     if (live || disk) {
-      const status = live?.status || disk?.status || 'completed';
+      const status = normalizeOutcomeStatus(disk, live);
+      const turns = Array.isArray(disk?.turns) ? disk.turns : [];
+      const lastTurn = turns.length ? turns[turns.length - 1] : null;
+      const errorMsg = (typeof lastTurn?.error === 'string' && lastTurn.error)
+        || (typeof disk?.error === 'string' && disk.error)
+        || (typeof live?.error === 'string' && live.error)
+        || '';
+      const output = (typeof lastTurn?.finalText === 'string' && lastTurn.finalText)
+        || (typeof disk?.summary === 'string' && disk.summary)
+        || (isFailureStatus(status) ? errorMsg : '');
+      const durationMs = Number(lastTurn?.durationMs ?? disk?.durationMs ?? live?.durationMs);
       return {
         sessionId: sid,
         status,
         runId: disk?.runId || live?.runId || member.runId || '',
-        role: disk?.role || live?.role || member.role || 'External Worker'
+        role: disk?.role || live?.role || member.role || 'External Worker',
+        ...(Number.isFinite(durationMs) && durationMs >= 0 ? { durationMs } : {}),
+        ...(output ? { output } : {})
       };
     }
     return {
@@ -703,9 +572,8 @@ export function createExternalAgentMcpServer({
 
   function scheduleWakeEvaluation(job) {
     if (shuttingDown) return;
-    if (!job.yielded && !job.batchId && ownedBatchIds.size === 0) return;
+    if (!job.batchId) return;
     const task = (async () => {
-      // Allow any active in-process waiter on job.promise to mark the batch acked first.
       await Promise.resolve();
       await Promise.resolve();
       if (shuttingDown) return;
@@ -746,830 +614,116 @@ export function createExternalAgentMcpServer({
     task.finally(() => inFlightWakes.delete(task));
   }
 
-  async function resolveWakePlan({
-    batchId = '',
-    members = [],
-    until = 'all',
-    ownerConversationId = '',
-    ownerVerified = false,
-    notifyOnComplete = true,
-    autoSingleWorker = false
-  }) {
-    const cleanBatchId = normalizeBatchId(batchId);
-    const settingEnabled = readExternalNativeWakeupSetting(dataDir);
-    let wakeFallbackReason = '';
-    let canPush = false;
-
-    if (notifyOnComplete === false) {
-      wakeFallbackReason = 'notify_disabled';
-    } else if (!settingEnabled) {
-      wakeFallbackReason = 'setting_disabled';
-    } else if (!ownerVerified || !ownerConversationId) {
-      wakeFallbackReason = 'owner_unverified';
-    } else {
-      const cap = await probeWakeupCapability({ dataDir, runtimeDir, env, fetchFn, pluginRoot });
-      if (cap.nativePushAvailable) {
-        canPush = true;
-      } else {
-        wakeFallbackReason = cap.sidecarAvailable ? 'agentapi_unavailable' : 'sidecar_unavailable';
+  async function armJobWake(job) {
+    try {
+      if (shuttingDown) {
+        return { batchId: '', wakeArmed: false, wakeMode: 'schedule_fallback', wakeFallbackReason: 'shutdown' };
       }
-    }
-
-    if (canPush) {
+      const settingEnabled = readExternalNativeWakeupSetting(dataDir);
+      let wakeFallbackReason = '';
+      let canPush = false;
+      if (!settingEnabled) {
+        wakeFallbackReason = 'setting_disabled';
+      } else if (!job.ownerVerified || !job.verifiedOwnerId) {
+        wakeFallbackReason = 'owner_unverified';
+      } else {
+        const cap = await probeWakeupCapability({ dataDir, runtimeDir, env, fetchFn, pluginRoot });
+        if (cap.nativePushAvailable) {
+          canPush = true;
+        } else {
+          wakeFallbackReason = cap.sidecarAvailable ? 'agentapi_unavailable' : 'sidecar_unavailable';
+        }
+      }
+      if (!canPush) {
+        return { batchId: '', wakeArmed: false, wakeMode: 'schedule_fallback', wakeFallbackReason };
+      }
       const batch = createOrUpdateBatch({
         dataDir,
-        batchId: cleanBatchId,
-        members,
-        until,
-        ownerConversationId,
+        members: [{ sessionId: job.sessionId, runId: job.runId, role: job.role }],
+        until: 'all',
+        ownerConversationId: job.verifiedOwnerId,
         ownerVerified: true,
         notifyOnComplete: true,
-        autoSingleWorker,
+        autoSingleWorker: true,
         now
       });
+      if (!batch?.batchId) {
+        return { batchId: '', wakeArmed: false, wakeMode: 'schedule_fallback', wakeFallbackReason: 'batch-create-failed' };
+      }
+      job.batchId = batch.batchId;
       ownedBatchIds.add(batch.batchId);
-      if (!autoSingleWorker) {
-        supersedeAutoSingleBatches({
-          dataDir,
-          excludeBatchId: batch.batchId,
-          sessionIds: members.map(m => m.sessionId),
-          now
-        });
-      }
+      return { batchId: batch.batchId, wakeArmed: true, wakeMode: 'push', wakeFallbackReason: '' };
+    } catch {
       return {
-        batchId: batch.batchId,
-        wakeArmed: true,
-        wakeMode: 'push',
-        wakeFallbackReason: ''
-      };
-    }
-
-    let fallbackBatchId = cleanBatchId;
-    if (!autoSingleWorker || cleanBatchId) {
-      const batch = createOrUpdateBatch({
-        dataDir,
-        batchId: cleanBatchId,
-        members,
-        until,
-        ownerConversationId,
-        ownerVerified: Boolean(ownerVerified && ownerConversationId),
-        notifyOnComplete: false,
-        autoSingleWorker,
-        now
-      });
-      fallbackBatchId = batch.batchId;
-      ownedBatchIds.add(batch.batchId);
-    }
-
-    return {
-      batchId: fallbackBatchId,
-      wakeArmed: false,
-      wakeMode: 'schedule_fallback',
-      wakeFallbackReason
-    };
-  }
-
-  async function waitOnBackgroundJob(job, { waitMs, signal, onProgress, waitOnly = false, notifyOnComplete, batchId = '' }) {
-    job.activeWaiters += 1;
-    let settledResult = null;
-    let didSettle = false;
-    try {
-      if (waitMs === 0) {
-        // Let an already-settled worker record its result without waiting on a timer.
-        await Promise.resolve();
-      } else {
-        const outcome = await raceJobWithWait(job, { waitMs, signal, onProgress });
-        if (outcome.settled) {
-          didSettle = true;
-          settledResult = outcome.result;
-        }
-      }
-      if (!didSettle && job.done) {
-        didSettle = true;
-        settledResult = job.result;
-      }
-    } finally {
-      job.activeWaiters = Math.max(0, job.activeWaiters - 1);
-    }
-
-    if (didSettle) {
-      if (waitOnly || job.yielded || job.batchId || ownedBatchIds.size > 0) {
-        try {
-          markBatchAcked({
-            dataDir,
-            batchId: normalizeBatchId(batchId) || '',
-            sessionId: job.sessionId,
-            runId: job.runId,
-            now
-          });
-        } catch {}
-      }
-      pruneBackgroundJobs();
-      return attachRunId(settledResult, job.runId);
-    }
-
-    job.yielded = true;
-    const liveWorker = readLiveWorker(job.sessionId);
-    if (liveWorker?.runId) {
-      job.serviceRunId = liveWorker.runId;
-      job.runId = liveWorker.runId;
-    }
-
-    const effectiveNotify = notifyOnComplete !== undefined
-      ? (notifyOnComplete !== false)
-      : (job.notifyOnComplete !== false);
-    const requestedBatchId = normalizeBatchId(batchId);
-
-    let wakeInfo = null;
-    if (waitOnly && !requestedBatchId && effectiveNotify) {
-      const existingArmed = listArmedBatchesForSession({
-        dataDir,
-        sessionId: job.sessionId,
-        runId: job.runId
-      });
-      if (existingArmed.length > 0) {
-        wakeInfo = {
-          batchId: existingArmed[0].batchId,
-          wakeArmed: true,
-          wakeMode: 'push',
-          wakeFallbackReason: ''
-        };
-      }
-    }
-
-    if (!wakeInfo) {
-      const targetBatchId = requestedBatchId || job.batchId || '';
-      const isExplicitBatch = Boolean(requestedBatchId || (job.batchId && !job.autoSingleBatch));
-      wakeInfo = await resolveWakePlan({
-        batchId: targetBatchId,
-        members: [{
-          sessionId: job.sessionId,
-          runId: job.runId,
-          role: liveWorker?.role || job.role
-        }],
-        until: 'all',
-        ownerConversationId: job.verifiedOwnerId || '',
-        ownerVerified: job.ownerVerified === true,
-        notifyOnComplete: effectiveNotify,
-        autoSingleWorker: !isExplicitBatch
-      });
-      if (wakeInfo.batchId && !job.batchId) {
-        job.batchId = wakeInfo.batchId;
-        job.autoSingleBatch = !isExplicitBatch;
-      }
-    }
-
-    return buildStillRunningPayload(job.sessionId, liveWorker, job, wakeInfo);
-  }
-
-  async function waitOnExternalDiskWorker(sessionId, initialWorker, { waitMs, signal, onProgress, wakeOwner = null, notifyOnComplete = true, batchId = '' }) {
-    const deadline = Date.now() + waitMs;
-    const pollIntervalMs = Math.min(250, Math.max(20, Math.floor(waitMs / 4)));
-    let latestWorker = initialWorker;
-    let lastEmitKey = `${latestWorker?.updatedAt || 0}:${latestWorker?.phase || ''}:${latestWorker?.step || 0}`;
-
-    while (Date.now() < deadline && !signal?.aborted) {
-      const remaining = deadline - Date.now();
-      if (remaining <= 0) break;
-      const reason = await sleepWithAbort(Math.min(pollIntervalMs, remaining), signal);
-      if (reason === 'cancelled') break;
-
-      const statusRes = typeof service.getWorkerStatus === 'function'
-        ? service.getWorkerStatus({ sessionId })
-        : null;
-      if (!statusRes?.found) {
-        const diskDetail = readDiskDetail(sessionId);
-        if (diskDetail && diskDetail.status !== 'running') {
-          try { markBatchAcked({ dataDir, sessionId, runId: diskDetail.runId || '', now }); } catch {}
-          return normalizeDiskSessionResult(sessionId, diskDetail, null);
-        }
-        break;
-      }
-
-      latestWorker = statusRes.worker;
-      if (latestWorker?.status !== 'running') {
-        const diskDetail = readDiskDetail(sessionId, latestWorker);
-        try { markBatchAcked({ dataDir, sessionId, runId: diskDetail?.runId || latestWorker?.runId || '', now }); } catch {}
-        return normalizeDiskSessionResult(sessionId, diskDetail, latestWorker);
-      }
-
-      const emitKey = `${latestWorker.updatedAt || 0}:${latestWorker.phase || ''}:${latestWorker.step || 0}`;
-      if (emitKey !== lastEmitKey) {
-        lastEmitKey = emitKey;
-        if (typeof onProgress === 'function') {
-          onProgress({
-            phase: latestWorker.phase || 'running',
-            step: latestWorker.step,
-            maxSteps: latestWorker.maxSteps,
-            detail: latestWorker.phase || 'running'
-          });
-        }
-      }
-    }
-
-    const finalStatus = typeof service.getWorkerStatus === 'function'
-      ? service.getWorkerStatus({ sessionId })
-      : null;
-    if (finalStatus?.found && finalStatus.worker?.status !== 'running') {
-      const diskDetail = readDiskDetail(sessionId, finalStatus.worker);
-      try { markBatchAcked({ dataDir, sessionId, runId: diskDetail?.runId || finalStatus.worker?.runId || '', now }); } catch {}
-      return normalizeDiskSessionResult(sessionId, diskDetail, finalStatus.worker);
-    }
-
-    const finalWorker = finalStatus?.found ? finalStatus.worker : latestWorker;
-    const existingArmed = listArmedBatchesForSession({
-      dataDir,
-      sessionId,
-      runId: finalWorker?.runId || ''
-    });
-    const wakeInfo = existingArmed.length > 0
-      ? {
-          batchId: existingArmed[0].batchId,
-          wakeArmed: true,
-          wakeMode: 'push',
-          wakeFallbackReason: ''
-        }
-      : {
-          batchId: normalizeBatchId(batchId),
-          wakeArmed: false,
-          wakeMode: 'schedule_fallback',
-          wakeFallbackReason: 'cross_process_worker'
-        };
-    return buildStillRunningPayload(sessionId, finalWorker, null, wakeInfo);
-  }
-
-  function snapshotBatchMembers(members, until = 'all') {
-    const results = [];
-    const pending = [];
-    const missing = [];
-
-    for (const member of members) {
-      const sid = member.sessionId;
-      const job = backgroundJobs.get(sid);
-      if (job) {
-        if (job.done) {
-          results.push(attachRunId(job.result, job.runId));
-        } else {
-          const live = readLiveWorker(sid);
-          if (live?.runId) {
-            job.serviceRunId = live.runId;
-            job.runId = live.runId;
-          }
-          pending.push(buildStillRunningPayload(sid, live, job, null));
-        }
-        continue;
-      }
-
-      const live = readLiveWorker(sid);
-      const disk = live?.status === 'running' ? null : readDiskDetail(sid, live);
-      if (!live && !disk) {
-        missing.push({
-          sessionId: sid,
-          ...(member.runId ? { runId: member.runId } : {}),
-          status: 'missing',
-          error: `Worker session not found: ${sid}`
-        });
-        continue;
-      }
-
-      const currentStatus = live?.status || disk?.status || 'completed';
-      if (currentStatus === 'running') {
-        pending.push(buildStillRunningPayload(sid, live || disk, null, null));
-      } else {
-        results.push(normalizeDiskSessionResult(sid, disk, live));
-      }
-    }
-
-    const completedCount = results.length;
-    const pendingCount = pending.length;
-    const terminalCount = results.length + missing.length;
-    const conditionMet = until === 'any'
-      ? terminalCount >= 1
-      : pendingCount === 0;
-
-    return {
-      results,
-      pending,
-      missing,
-      completedCount,
-      pendingCount,
-      conditionMet
-    };
-  }
-
-  async function waitForBatchCondition(members, { until, waitMs, signal }) {
-    const deadline = now() + waitMs;
-    const trackedJobs = [];
-    let hasDiskPending = false;
-    for (const m of members) {
-      const job = backgroundJobs.get(m.sessionId);
-      if (job && !job.done) {
-        trackedJobs.push(job);
-      } else if (!job) {
-        const live = readLiveWorker(m.sessionId);
-        const disk = live?.status === 'running' ? null : readDiskDetail(m.sessionId, live);
-        if ((live?.status || disk?.status) === 'running') {
-          hasDiskPending = true;
-        }
-      }
-    }
-
-    for (const job of trackedJobs) job.activeWaiters += 1;
-    let timer = null;
-    let onAbort = null;
-    try {
-      while (!signal?.aborted) {
-        const snap = snapshotBatchMembers(members, until);
-        if (snap.conditionMet) return snap;
-        const remaining = deadline - now();
-        if (remaining <= 0) return snap;
-
-        const activeInMem = members
-          .map(m => backgroundJobs.get(m.sessionId))
-          .filter(j => j && !j.done);
-
-        const waitSlice = (!hasDiskPending && activeInMem.length > 0)
-          ? remaining
-          : Math.min(remaining, Math.min(200, Math.max(20, Math.floor(waitMs / 4))));
-
-        await new Promise(resolvePromise => {
-          let finished = false;
-          const finish = () => {
-            if (finished) return;
-            finished = true;
-            if (timer) { clearTimeout(timer); timer = null; }
-            if (signal && onAbort) { signal.removeEventListener('abort', onAbort); onAbort = null; }
-            resolvePromise();
-          };
-          onAbort = finish;
-          if (signal) signal.addEventListener('abort', onAbort, { once: true });
-          timer = setTimeout(finish, waitSlice);
-          if (until === 'any' || hasDiskPending) {
-            for (const j of activeInMem) j.promise.then(finish, finish);
-          } else if (activeInMem.length > 0) {
-            Promise.allSettled(activeInMem.map(j => j.promise)).then(finish);
-          }
-        });
-      }
-      return snapshotBatchMembers(members, until);
-    } finally {
-      if (timer) clearTimeout(timer);
-      if (signal && onAbort) signal.removeEventListener('abort', onAbort);
-      for (const job of trackedJobs) {
-        job.activeWaiters = Math.max(0, job.activeWaiters - 1);
-      }
-    }
-  }
-
-  async function handleExternalWaitWorkers(args, { signal }) {
-    const cleanBatchId = normalizeBatchId(args.batchId || '');
-    if (args.batchId !== undefined && args.batchId !== null && String(args.batchId).trim() && !cleanBatchId) {
-      return {
-        ok: false,
-        code: 'invalid-batch-id',
-        error: 'Invalid batchId format'
-      };
-    }
-
-    const existingBatch = cleanBatchId ? readBatch({ dataDir, batchId: cleanBatchId }) : null;
-    const rawMembers = Array.isArray(args.members) ? args.members : [];
-    const bySession = new Map();
-
-    for (const m of Array.isArray(existingBatch?.members) ? existingBatch.members : []) {
-      const sid = normalizeSafeSessionId(m?.sessionId);
-      if (!sid) continue;
-      bySession.set(sid, {
-        sessionId: sid,
-        runId: normalizeSafeSessionId(m?.runId || ''),
-        role: m?.role || 'External Worker'
-      });
-    }
-    for (const m of rawMembers) {
-      const sid = normalizeSafeSessionId(m?.sessionId);
-      if (!sid) continue;
-      const prev = bySession.get(sid);
-      const job = backgroundJobs.get(sid);
-      const live = !job ? readLiveWorker(sid) : null;
-      bySession.set(sid, {
-        sessionId: sid,
-        runId: normalizeSafeSessionId(m?.runId || '') || prev?.runId || job?.runId || live?.runId || '',
-        role: job?.role || live?.role || prev?.role || 'External Worker'
-      });
-    }
-
-    // Refresh runId/role from live in-memory jobs when missing
-    for (const [sid, m] of bySession.entries()) {
-      const job = backgroundJobs.get(sid);
-      if (job) {
-        if (!m.runId && job.runId) m.runId = job.runId;
-        if (job.role) m.role = job.role;
-      }
-    }
-
-    const effectiveMembers = [...bySession.values()];
-    if (!effectiveMembers.length) {
-      if (cleanBatchId && !existingBatch) {
-        return {
-          ok: false,
-          code: 'batch-not-found',
-          error: `Batch not found: ${cleanBatchId}`
-        };
-      }
-      return {
-        ok: false,
-        code: 'members-required',
-        error: 'Provide batchId or a non-empty members array'
-      };
-    }
-
-    const until = args.until === 'any'
-      ? 'any'
-      : (args.until === 'all' ? 'all' : (existingBatch?.until === 'any' ? 'any' : 'all'));
-    const notifyOnComplete = args.notifyOnComplete !== false;
-    const waitMs = (args.waitMs === undefined || args.waitMs === null)
-      ? 0
-      : normalizeWaitMs(args.waitMs, false);
-
-    // Resolve verified wake owner from hook/env, existing verified batch, or unanimously verified member jobs
-    const directOwner = resolveVerifiedWakeOwner({
-      dataDir,
-      toolName: 'external_wait_workers',
-      batchId: cleanBatchId,
-      sessionId: effectiveMembers.length === 1 ? effectiveMembers[0].sessionId : '',
-      memberSessionIds: effectiveMembers.map(m => m.sessionId),
-      env,
-      now
-    });
-
-    let effectiveOwnerVerified = false;
-    let effectiveOwnerId = '';
-    if (directOwner.verified) {
-      effectiveOwnerVerified = true;
-      effectiveOwnerId = directOwner.conversationId;
-    } else if (existingBatch?.ownerVerified === true && existingBatch.ownerConversationId) {
-      effectiveOwnerVerified = true;
-      effectiveOwnerId = existingBatch.ownerConversationId;
-    } else {
-      const memberOwners = new Set();
-      let allMembersVerified = effectiveMembers.length > 0;
-      for (const m of effectiveMembers) {
-        const job = backgroundJobs.get(m.sessionId);
-        if (!job || job.ownerVerified !== true || !job.verifiedOwnerId) {
-          allMembersVerified = false;
-          break;
-        }
-        memberOwners.add(job.verifiedOwnerId);
-      }
-      if (allMembersVerified && memberOwners.size === 1) {
-        effectiveOwnerVerified = true;
-        effectiveOwnerId = [...memberOwners][0];
-      }
-    }
-
-    let snap = snapshotBatchMembers(effectiveMembers, until);
-    if (!snap.conditionMet && waitMs > 0) {
-      snap = await waitForBatchCondition(effectiveMembers, { until, waitMs, signal });
-    }
-
-    const finalBatchId = cleanBatchId || allocateBatchId();
-    ownedBatchIds.add(finalBatchId);
-
-    if (snap.conditionMet) {
-      if (!existingBatch) {
-        createOrUpdateBatch({
-          dataDir,
-          batchId: finalBatchId,
-          members: effectiveMembers,
-          until,
-          ownerConversationId: effectiveOwnerId,
-          ownerVerified: effectiveOwnerVerified,
-          notifyOnComplete: false,
-          autoSingleWorker: false,
-          now
-        });
-      }
-      markBatchAcked({ dataDir, batchId: finalBatchId, now });
-      for (const res of snap.results) {
-        if (res?.sessionId) {
-          try { markBatchAcked({ dataDir, sessionId: res.sessionId, runId: res.runId || '', now }); } catch {}
-        }
-      }
-      if (until === 'all') {
-        supersedeAutoSingleBatches({
-          dataDir,
-          excludeBatchId: finalBatchId,
-          sessionIds: effectiveMembers.map(m => m.sessionId),
-          now
-        });
-      }
-
-      const doneMsg = snap.pendingCount === 0
-        ? `All ${snap.completedCount} worker(s) in batch ${finalBatchId} have finished.`
-        : `${snap.completedCount} worker(s) finished and ${snap.pendingCount} remain pending in batch ${finalBatchId}. Call external_wait_workers({ batchId: "${finalBatchId}", until: "all", waitMs: 0 }) to await the rest.`;
-
-      return {
-        ok: true,
-        batchId: finalBatchId,
-        until,
-        ready: true,
-        pendingCount: snap.pendingCount,
-        completedCount: snap.completedCount,
-        results: snap.results,
-        pending: snap.pending,
-        missing: snap.missing,
+        batchId: '',
         wakeArmed: false,
-        wakeMode: 'completed',
-        wakeFallbackReason: '',
-        message: doneMsg
+        wakeMode: 'schedule_fallback',
+        wakeFallbackReason: 'wake-arm-failed',
+        note: PUSH_UNAVAILABLE_NOTE
       };
     }
-
-    // Still pending: arm coalesced batch wakeup (superseding individual auto single-worker batches) or return schedule fallback
-    const wakeInfo = await resolveWakePlan({
-      batchId: finalBatchId,
-      members: effectiveMembers,
-      until,
-      ownerConversationId: effectiveOwnerId,
-      ownerVerified: effectiveOwnerVerified,
-      notifyOnComplete,
-      autoSingleWorker: false
-    });
-
-    const pendingMessage = wakeInfo.wakeArmed
-      ? `Batch ${wakeInfo.batchId} (${snap.pendingCount} pending, ${snap.completedCount} completed, until: "${until}") has native wakeup armed. Stop polling and end your turn now; Antigravity will automatically send one coalesced <SYSTEM_MESSAGE> when ready, then call external_wait_workers({ batchId: "${wakeInfo.batchId}" }).`
-      : `Batch ${wakeInfo.batchId} (${snap.pendingCount} pending, ${snap.completedCount} completed, until: "${until}") is running; native push wakeup is unavailable (${wakeInfo.wakeFallbackReason}). Use Antigravity native schedule (a single timer) or bounded wait, then call external_wait_workers({ batchId: "${wakeInfo.batchId}" }).`;
-
-    return {
-      ok: true,
-      batchId: wakeInfo.batchId || finalBatchId,
-      until,
-      ready: false,
-      pendingCount: snap.pendingCount,
-      completedCount: snap.completedCount,
-      results: snap.results,
-      pending: snap.pending,
-      missing: snap.missing,
-      wakeArmed: wakeInfo.wakeArmed,
-      wakeMode: wakeInfo.wakeMode,
-      wakeFallbackReason: wakeInfo.wakeFallbackReason,
-      message: pendingMessage
-    };
   }
 
-  async function handleExternalWorkerRun(args, { signal, onProgress, meta = null }) {
-    const waitOnly = args.waitOnly === true;
-    const waitMs = normalizeWaitMs(args.waitMs, args.async === true);
-    const cleanSessionId = typeof args.sessionId === 'string' ? args.sessionId.trim() : '';
-    const requestedBatchId = normalizeBatchId(args.batchId || '');
-    const hasNotifyArg = args.notifyOnComplete !== undefined;
-    const notifyOnComplete = args.notifyOnComplete !== false;
-
-    if (waitOnly) {
-      if (!cleanSessionId) {
-        return {
-          ok: false,
-          code: 'session-id-required',
-          error: 'sessionId is required when waitOnly is true'
-        };
-      }
-
-      const waitOwner = resolveVerifiedWakeOwner({
-        dataDir,
-        toolName: 'external_worker_run',
-        sessionId: cleanSessionId,
-        batchId: requestedBatchId,
-        explicitId: args.parentConversationId || args.conversationId || '',
-        meta,
-        env,
-        now
-      });
-
-      const existingJob = backgroundJobs.get(cleanSessionId);
-      if (existingJob) {
-        if (waitOwner.verified && !existingJob.ownerVerified) {
-          existingJob.ownerVerified = true;
-          existingJob.verifiedOwnerId = waitOwner.conversationId;
-          existingJob.ownerSource = waitOwner.source;
-        }
-        return await waitOnBackgroundJob(existingJob, {
-          waitMs,
-          signal,
-          onProgress,
-          waitOnly: true,
-          notifyOnComplete: hasNotifyArg ? notifyOnComplete : undefined,
-          batchId: requestedBatchId
-        });
-      }
-
-      const statusRes = typeof service.getWorkerStatus === 'function'
-        ? service.getWorkerStatus({ sessionId: cleanSessionId })
-        : null;
-      const worker = statusRes?.found ? statusRes.worker : null;
-      const diskDetail = worker?.status === 'running' ? null : readDiskDetail(cleanSessionId, worker);
-
-      if (!statusRes?.found && !diskDetail) {
-        return {
-          ok: false,
-          code: 'session-not-found',
-          error: statusRes?.error || `Worker session not found: ${cleanSessionId}`
-        };
-      }
-
-      const currentStatus = worker?.status || diskDetail?.status || 'completed';
-      if (currentStatus !== 'running') {
-        try {
-          markBatchAcked({
-            dataDir,
-            batchId: requestedBatchId,
-            sessionId: cleanSessionId,
-            runId: diskDetail?.runId || worker?.runId || '',
-            now
-          });
-        } catch {}
-        return normalizeDiskSessionResult(cleanSessionId, diskDetail, worker);
-      }
-      if (waitMs === 0) {
-        const existingArmed = listArmedBatchesForSession({
-          dataDir,
-          sessionId: cleanSessionId,
-          runId: (worker || diskDetail)?.runId || ''
-        });
-        const wakeInfo = existingArmed.length > 0
-          ? {
-              batchId: existingArmed[0].batchId,
-              wakeArmed: true,
-              wakeMode: 'push',
-              wakeFallbackReason: ''
-            }
-          : {
-              batchId: requestedBatchId,
-              wakeArmed: false,
-              wakeMode: 'schedule_fallback',
-              wakeFallbackReason: 'cross_process_worker'
-            };
-        return buildStillRunningPayload(cleanSessionId, worker || diskDetail, null, wakeInfo);
-      }
-
-      return await waitOnExternalDiskWorker(cleanSessionId, worker || diskDetail, {
-        waitMs,
-        signal,
-        onProgress,
-        wakeOwner: waitOwner,
-        notifyOnComplete,
-        batchId: requestedBatchId
-      });
-    }
-
-    if (typeof args.prompt !== 'string' || !args.prompt.trim()) {
-      return {
-        ok: false,
-        code: 'prompt-required',
-        error: 'Prompt must be a non-empty string unless waitOnly is true with sessionId'
-      };
-    }
-
-    // If this sessionId is already actively running in this MCP server, never spawn a duplicate child.
-    if (cleanSessionId) {
-      const activeJob = backgroundJobs.get(cleanSessionId);
-      if (activeJob && !activeJob.done) {
-        return await waitOnBackgroundJob(activeJob, {
-          waitMs,
-          signal,
-          onProgress,
-          waitOnly: false,
-          notifyOnComplete: hasNotifyArg ? notifyOnComplete : undefined,
-          batchId: requestedBatchId
-        });
-      }
-    }
-
-    const isResume = Boolean(cleanSessionId);
-    const cwd = typeof args.cwd === 'string' ? args.cwd.trim() : '';
-    const jobSessionId = isResume
-      ? cleanSessionId
-      : (typeof service.allocateSessionId === 'function'
-        ? service.allocateSessionId(args.target)
-        : fallbackAllocateSessionId(args.target));
-    const workerTimeoutMs = normalizeWorkerTimeoutMs(args.timeoutMs);
-    const jobRole = typeof args.role === 'string' && args.role.trim()
-      ? args.role.trim().slice(0, 80)
-      : 'External Worker';
-    const jobTarget = typeof args.target === 'string' ? args.target.trim() : '';
-    const wakeOwner = resolveVerifiedWakeOwner({
-      dataDir,
-      toolName: 'external_worker_run',
-      prompt: args.prompt,
-      cwd,
-      role: jobRole,
-      sessionId: isResume ? cleanSessionId : '',
-      batchId: requestedBatchId,
-      explicitId: args.parentConversationId || args.conversationId || '',
-      meta,
-      env,
-      now
-    });
-    const existingResumeParent = isResume
-      ? normalizeConversationId(readLiveWorker(cleanSessionId)?.parentConversationId || readDiskDetail(cleanSessionId)?.parentConversationId || '')
-      : '';
-    const resolvedParentConversationId = (wakeOwner.verified && wakeOwner.source === 'pre-tool-hook' ? wakeOwner.conversationId : '')
-      || existingResumeParent
-      || resolveParentConversationId({
-        explicitId: args.parentConversationId || args.conversationId || '',
-        meta,
-        toolName: 'external_worker_run',
-        prompt: args.prompt,
-        role: jobRole,
-        cwd,
-        allowActiveIdFallback: Boolean(cwd),
-        sessionId: isResume ? cleanSessionId : '',
-        dataDir,
-        env
-      });
-    const effectiveOwnerVerified = wakeOwner.verified === true && (
-      wakeOwner.source === 'pre-tool-hook' ||
-      resolvedParentConversationId === wakeOwner.conversationId
-    );
-    const effectiveVerifiedOwnerId = effectiveOwnerVerified ? wakeOwner.conversationId : '';
-
+  function createJob({
+    sessionId,
+    role,
+    target,
+    profile,
+    parentConversationId,
+    ownerVerified,
+    verifiedOwnerId,
+    ownerSource
+  }) {
     const job = {
-      sessionId: jobSessionId,
+      sessionId,
       runId: allocateRunId(),
       serviceRunId: '',
-      parentConversationId: resolvedParentConversationId,
-      ownerVerified: effectiveOwnerVerified,
-      verifiedOwnerId: effectiveVerifiedOwnerId,
-      ownerSource: effectiveOwnerVerified ? (wakeOwner.source || '') : '',
-      batchId: requestedBatchId,
-      autoSingleBatch: !requestedBatchId,
-      notifyOnComplete,
+      parentConversationId,
+      ownerVerified,
+      verifiedOwnerId,
+      ownerSource,
+      batchId: '',
+      autoSingleBatch: true,
       activeWaiters: 0,
       startedAt: now(),
       finishedAt: null,
-      role: jobRole,
-      target: jobTarget,
+      role,
+      target,
+      profile,
+      phase: 'running',
+      step: 0,
       done: false,
-      yielded: false,
+      yielded: true,
       result: null,
       error: null,
       progressListeners: new Set(),
       promise: null
     };
+    backgroundJobs.delete(sessionId);
+    backgroundJobs.set(sessionId, job);
+    return job;
+  }
 
-    // Refresh Map insertion order so pruning removes oldest finished entries first.
-    backgroundJobs.delete(jobSessionId);
-    backgroundJobs.set(jobSessionId, job);
+  function forwardJobProgress(job, evt) {
+    if (evt?.runId && !job.serviceRunId) job.serviceRunId = evt.runId;
+    if (evt?.phase) job.phase = evt.phase;
+    if (Number.isFinite(Number(evt?.step))) job.step = Number(evt.step);
+  }
 
-    const forwardProgress = evt => {
-      if (evt?.runId && !job.serviceRunId) {
-        job.serviceRunId = evt.runId;
-        job.runId = evt.runId;
-      }
-      for (const listener of [...job.progressListeners]) {
-        try { listener(evt); } catch {}
-      }
-    };
-
-    const runOpts = {
-      target: args.target,
-      prompt: args.prompt,
-      sessionId: isResume ? cleanSessionId : '',
-      ...(isResume ? {} : { initialSessionId: jobSessionId }),
-      ...(resolvedParentConversationId ? { parentConversationId: resolvedParentConversationId } : {}),
-      ...(meta ? { meta } : {}),
-      role: args.role,
-      cwd,
-      permission: args.permission,
-      reasoningEffort: args.reasoningEffort,
-      contextWindow: args.contextWindow,
-      serviceTier: args.serviceTier,
-      images: args.images,
-      ephemeral: args.ephemeral,
-      maxSteps: args.maxSteps,
-      timeoutMs: workerTimeoutMs,
-      ...(args.idleTimeoutMs === undefined ? {} : { idleTimeoutMs: args.idleTimeoutMs }),
-      onProgress: forwardProgress
-    };
-
+  function startJobPromise(job, runOpts) {
     let rawPromise;
     try {
       rawPromise = Promise.resolve(service.runWorker(runOpts));
     } catch (err) {
       rawPromise = Promise.reject(err);
     }
-
     job.promise = rawPromise.then(
       res => {
-        if (res?.runId) {
-          job.serviceRunId = res.runId;
-          if (!job.yielded) job.runId = res.runId;
-        }
+        if (res?.runId) job.serviceRunId = res.runId;
         const finalRes = attachRunId(res, job.runId);
         job.done = true;
         job.finishedAt = now();
         job.result = finalRes;
-        if (finalRes?.ok === false && !finalRes.sessionId && !job.yielded && backgroundJobs.get(jobSessionId) === job) {
-          backgroundJobs.delete(jobSessionId);
-        }
         pruneBackgroundJobs();
         scheduleWakeEvaluation(job);
         return finalRes;
@@ -1577,7 +731,7 @@ export function createExternalAgentMcpServer({
       err => {
         const errPayload = {
           ok: false,
-          sessionId: jobSessionId,
+          sessionId: job.sessionId,
           runId: job.runId,
           status: 'failed',
           code: err?.code || 'worker-exception',
@@ -1592,74 +746,385 @@ export function createExternalAgentMcpServer({
         return errPayload;
       }
     );
+  }
 
-    return await waitOnBackgroundJob(job, {
-      waitMs,
-      signal,
-      onProgress,
-      waitOnly: false,
-      notifyOnComplete,
-      batchId: requestedBatchId
+  async function finishLaunch({ job, profile, fallbackProfileName = '' }) {
+    const wakeInfo = job.done
+      ? { wakeArmed: false, note: '' }
+      : await armJobWake(job);
+    if (job.done) {
+      if (wakeInfo.wakeArmed && wakeInfo.batchId) {
+        try {
+          suppressBatchesForShutdown({ dataDir, batchIds: [wakeInfo.batchId], now });
+        } catch {}
+        ownedBatchIds.delete(wakeInfo.batchId);
+      }
+      const result = job.result && typeof job.result === 'object'
+        ? job.result
+        : { ok: false, status: 'failed', error: 'Worker finished without a result' };
+      return normalizeSessionResult(job.sessionId, null, result, {
+        profile,
+        fallbackProfileName
+      });
+    }
+    return {
+      ok: true,
+      status: 'running',
+      sessionId: job.sessionId,
+      profile: profileRef(profile, fallbackProfileName),
+      ...(wakeInfo.wakeArmed ? {} : { note: wakeInfo.note || PUSH_UNAVAILABLE_NOTE })
+    };
+  }
+
+  async function collectSessions(settings) {
+    const profiles = normalizeProfiles(settings);
+    const profileNameFor = (record, fallbackProfile = null) => {
+      if (typeof record?.profileName === 'string' && record.profileName.trim()) return record.profileName.trim();
+      if (record?.profile && typeof record.profile.name === 'string' && record.profile.name.trim()) {
+        return record.profile.name.trim();
+      }
+      const pid = record?.profileId || record?.profile?.id || '';
+      if (pid) {
+        const match = profiles.find(p => p.id === pid);
+        if (match) return match.name;
+      }
+      if (fallbackProfile?.name) return fallbackProfile.name;
+      const target = typeof record?.target === 'string' ? record.target.trim() : '';
+      if (target) {
+        const match = profiles.find(p => p.target === target);
+        if (match) return match.name;
+      }
+      return resolveSessionProfile(settings, record)?.name || '';
+    };
+    const entries = [];
+    const seen = new Set();
+    const add = (record, statusOverride = '') => {
+      const sid = normalizeSafeSessionId(record?.sessionId);
+      if (!sid || seen.has(sid)) return;
+      seen.add(sid);
+      const rawStatus = statusOverride || (typeof record?.status === 'string' ? record.status : '');
+      const status = normalizeOutcomeStatus({ status: rawStatus, ok: record?.ok }, null, 'completed');
+      entries.push({
+        sessionId: sid,
+        role: typeof record?.role === 'string' && record.role.trim()
+          ? record.role.trim().slice(0, 80)
+          : 'External Worker',
+        status,
+        profileName: profileNameFor(record)
+      });
+    };
+    for (const [sid, job] of backgroundJobs.entries()) {
+      if (!job.done) {
+        add({
+          sessionId: sid,
+          role: job.role,
+          status: 'running',
+          target: job.target,
+          profileName: job.profile?.name,
+          profile: job.profile
+        });
+      }
+    }
+    let serviceActive = [];
+    let serviceRecent = [];
+    if (typeof service?.getWorkerStatus === 'function') {
+      try {
+        const snap = service.getWorkerStatus({});
+        serviceActive = Array.isArray(snap?.active) ? snap.active : [];
+        serviceRecent = Array.isArray(snap?.recent) ? snap.recent : [];
+      } catch {}
+    } else if (typeof service?.listWorkers === 'function') {
+      try {
+        const res = await service.listWorkers({});
+        serviceActive = Array.isArray(res?.activeWorkers) ? res.activeWorkers : [];
+        serviceRecent = Array.isArray(res?.recentWorkers) ? res.recentWorkers : [];
+      } catch {}
+    }
+    for (const worker of serviceActive) {
+      add(worker, normalizeOutcomeStatus(worker, null, 'running'));
+    }
+    for (const worker of serviceRecent) add(worker);
+    for (const [sid, job] of backgroundJobs.entries()) {
+      if (!job.done) continue;
+      const res = job.result || {};
+      add({
+        sessionId: sid,
+        role: job.role,
+        status: normalizeOutcomeStatus(null, res),
+        target: job.target,
+        profileName: job.profile?.name,
+        profile: job.profile
+      });
+    }
+    return entries.slice(0, 20);
+  }
+
+  async function handleAgentList() {
+    const settings = readSettings(dataDir);
+    const enabled = isSubagentsEnabled(settings);
+    const allowSwitch = settings.externalAllowProfileSwitch === true;
+    const allProfiles = normalizeProfiles(settings);
+    const defaultProfile = resolveDefaultProfile(settings);
+    let profiles;
+    if (allowSwitch) {
+      const defaultId = defaultProfile?.id || '';
+      profiles = allProfiles.map(p => publicProfile(p, p.id === defaultId));
+    } else {
+      profiles = defaultProfile ? [publicProfile(defaultProfile, true)] : [];
+    }
+    const sessions = await collectSessions(settings);
+    return { enabled, allowSwitch, profiles, sessions };
+  }
+
+  async function handleAgentQuery(sessionId, args) {
+    const settings = readSettings(dataDir);
+    const job = backgroundJobs.get(sessionId);
+    if (job) {
+      if (!job.done) {
+        return compactRunningPayload(sessionId, readLiveWorker(sessionId), job, job.profile, now());
+      }
+      try {
+        markBatchAcked({ dataDir, sessionId, runId: job.runId, now });
+      } catch {}
+      const profile = job.profile || resolveSessionProfile(settings, job.result || {});
+      return normalizeSessionResult(sessionId, null, job.result, {
+        profile,
+        fallbackProfileName: typeof job.result?.profileName === 'string' ? job.result.profileName : ''
+      });
+    }
+    const statusRes = typeof service.getWorkerStatus === 'function'
+      ? service.getWorkerStatus({ sessionId })
+      : null;
+    const worker = statusRes?.found ? statusRes.worker : null;
+    const diskDetail = isRunningWorker(worker) ? null : readDiskDetail(sessionId, worker);
+    if (!statusRes?.found && !diskDetail) {
+      return {
+        ok: false,
+        code: 'session-not-found',
+        error: statusRes?.error || `Worker session not found: ${sessionId}`
+      };
+    }
+    const currentStatus = normalizeOutcomeStatus(diskDetail, worker);
+    const matched = resolveSessionProfile(settings, diskDetail || worker);
+    if (currentStatus === 'running') {
+      return compactRunningPayload(sessionId, worker || diskDetail, null, matched, now());
+    }
+    try {
+      markBatchAcked({
+        dataDir,
+        sessionId,
+        runId: diskDetail?.runId || worker?.runId || '',
+        now
+      });
+    } catch {}
+    return normalizeSessionResult(sessionId, diskDetail, worker, {
+      profile: matched,
+      fallbackProfileName: typeof (diskDetail || worker)?.profileName === 'string'
+        ? (diskDetail || worker).profileName
+        : ''
     });
   }
 
-  async function handleExternalListWorkers(args) {
-    const filterConvId = normalizeConversationId(args.conversationId || '');
-    const rawList = await service.listWorkers({
-      forceCodexCatalog: Boolean(args.forceCodexCatalog),
-      ...(args.forceCatalog ? { forceCatalog: true } : {}),
-      ...(args.includeClaudeCatalog ? { includeClaudeCatalog: true } : {}),
-      ...(args.forceClaudeCatalog ? { forceClaudeCatalog: true } : {}),
-      ...(args.includeCompanionCatalog ? { includeCompanionCatalog: true } : {}),
-      ...(args.forceCompanionCatalog ? { forceCompanionCatalog: true } : {}),
-      ...(filterConvId ? { conversationId: filterConvId } : {})
-    });
-    const activeWorkers = Array.isArray(rawList?.activeWorkers)
-      ? rawList.activeWorkers.map(worker => {
-          const job = worker?.sessionId ? backgroundJobs.get(worker.sessionId) : null;
-          const runId = worker?.runId || job?.runId || '';
-          return {
-            ...worker,
-            ...(runId ? { runId } : {}),
-            stillRunning: worker?.status !== 'stale'
-          };
-        })
-      : [];
-
-    const seenActiveIds = new Set(activeWorkers.map(w => w?.sessionId).filter(Boolean));
-    for (const [sid, job] of backgroundJobs.entries()) {
-      if (job.done || seenActiveIds.has(sid)) continue;
-      if (filterConvId && normalizeConversationId(job.parentConversationId || '') !== filterConvId) continue;
-      activeWorkers.unshift({
-        sessionId: sid,
-        ...(job.runId ? { runId: job.runId } : {}),
-        ...(job.parentConversationId ? { parentConversationId: job.parentConversationId } : {}),
-        role: job.role,
-        target: job.target,
-        backend: inferNativeBackend(job.target, sid),
-        status: 'running',
-        phase: 'running',
-        startedAt: job.startedAt,
-        durationMs: Math.max(0, now() - job.startedAt),
-        stillRunning: true
-      });
+  async function handleAgentLaunch({ settings, prompt, cwd, args, meta }) {
+    const resolved = resolveEffectiveProfile(typeof args?.profile === 'string' ? args.profile : '', settings);
+    if (!resolved?.ok) {
+      return {
+        ok: false,
+        code: resolved?.code || 'profile-error',
+        error: resolved?.error || 'Unable to resolve subagent profile',
+        ...(Array.isArray(resolved?.availableProfiles) ? { availableProfiles: resolved.availableProfiles } : {})
+      };
     }
-
-    const nativeWakeupEnabled = readExternalNativeWakeupSetting(dataDir);
-    const wakeProbe = await probeWakeupCapability({ dataDir, runtimeDir, env, fetchFn, pluginRoot });
-
-    return {
-      ...rawList,
-      activeWorkers,
-      wakeupCapability: {
-        enabled: nativeWakeupEnabled,
-        nativePushAvailable: Boolean(nativeWakeupEnabled && wakeProbe.nativePushAvailable),
-        via: wakeProbe.via,
-        sidecarAvailable: wakeProbe.sidecarAvailable,
-        preToolHookConfigured: wakeProbe.preToolHookConfigured
-      },
-      backgroundWaitHint: LIST_WORKERS_WAIT_HINT
+    const profile = toProfileData(resolved.profile);
+    const jobRole = typeof args?.role === 'string' && args.role.trim()
+      ? args.role.trim().slice(0, 80)
+      : 'External Worker';
+    const jobSessionId = typeof service.allocateSessionId === 'function'
+      ? service.allocateSessionId(profile.target)
+      : fallbackAllocateSessionId(profile.target);
+    const wakeOwner = resolveVerifiedWakeOwner({
+      dataDir,
+      toolName: 'agent_run',
+      prompt,
+      cwd,
+      role: jobRole,
+      meta,
+      env,
+      now
+    });
+    const resolvedParentConversationId = (wakeOwner.verified && wakeOwner.source === 'pre-tool-hook' ? wakeOwner.conversationId : '')
+      || resolveParentConversationId({
+        meta,
+        toolName: 'agent_run',
+        prompt,
+        role: jobRole,
+        cwd,
+        allowActiveIdFallback: true,
+        dataDir,
+        env
+      });
+    const effectiveOwnerVerified = wakeOwner.verified === true && (
+      wakeOwner.source === 'pre-tool-hook' ||
+      resolvedParentConversationId === wakeOwner.conversationId
+    );
+    const effectiveVerifiedOwnerId = effectiveOwnerVerified ? wakeOwner.conversationId : '';
+    const job = createJob({
+      sessionId: jobSessionId,
+      role: jobRole,
+      target: profile.target,
+      profile,
+      parentConversationId: resolvedParentConversationId,
+      ownerVerified: effectiveOwnerVerified,
+      verifiedOwnerId: effectiveVerifiedOwnerId,
+      ownerSource: effectiveOwnerVerified ? (wakeOwner.source || '') : ''
+    });
+    const runOpts = {
+      target: profile.target,
+      profile: profile.id,
+      prompt,
+      initialSessionId: jobSessionId,
+      ...(resolvedParentConversationId ? { parentConversationId: resolvedParentConversationId } : {}),
+      ...(meta ? { meta } : {}),
+      role: jobRole,
+      cwd,
+      permission: profile.permission,
+      reasoningEffort: profile.effort,
+      serviceTier: profile.serviceTier,
+      timeoutMs: DEFAULT_WORKER_TIMEOUT_MS,
+      onProgress: evt => forwardJobProgress(job, evt)
     };
+    startJobPromise(job, runOpts);
+    return await finishLaunch({ job, profile });
+  }
+
+  async function handleAgentResume({ settings, sessionId, prompt, args, meta }) {
+    const existingJob = backgroundJobs.get(sessionId);
+    if (existingJob && !existingJob.done) {
+      return { ok: false, code: 'session-busy', error: `Session ${sessionId} is currently running` };
+    }
+    const statusRes = typeof service.getWorkerStatus === 'function'
+      ? service.getWorkerStatus({ sessionId })
+      : null;
+    const worker = statusRes?.found ? statusRes.worker : null;
+    if (isRunningWorker(worker)) {
+      return { ok: false, code: 'session-busy', error: `Session ${sessionId} is currently running` };
+    }
+    const diskDetail = isRunningWorker(worker) ? null : readDiskDetail(sessionId, worker);
+    const hasLookup = typeof service.getWorkerStatus === 'function' || typeof service.getSessionDetail === 'function';
+    if (hasLookup && !worker && !diskDetail) {
+      return {
+        ok: false,
+        code: 'session-not-found',
+        error: statusRes?.error || `Worker session not found: ${sessionId}`
+      };
+    }
+    const priorResult = existingJob?.done && existingJob.result && typeof existingJob.result === 'object'
+      ? existingJob.result
+      : null;
+    const record = diskDetail || worker || priorResult || {};
+    const matchedProfile = existingJob?.profile || resolveSessionProfile(settings, record);
+    const profileData = matchedProfile ? toProfileData(matchedProfile) : null;
+    const recordProfile = profileFromSessionRecord(record);
+    const reportedProfile = profileData
+      || (recordProfile.id || recordProfile.name || recordProfile.target ? recordProfile : null);
+    if (!reportedProfile) {
+      return {
+        ok: false,
+        code: 'profile-not-found',
+        error: `Unable to resolve the original profile for session ${sessionId}`
+      };
+    }
+    const resumePermission = recordProfile.permission || profileData?.permission || '';
+    const rawCwd = typeof args?.cwd === 'string' ? args.cwd.trim() : '';
+    const effectiveCwd = rawCwd || (typeof record.cwd === 'string' ? record.cwd.trim() : '');
+    const claimRole = typeof args?.role === 'string' ? args.role.trim().slice(0, 80) : '';
+    const jobRole = claimRole
+      || (typeof record.role === 'string' && record.role.trim() ? record.role.trim().slice(0, 80) : 'External Worker');
+    const jobTarget = profileData?.target || recordProfile.target;
+    const wakeOwner = resolveVerifiedWakeOwner({
+      dataDir,
+      toolName: 'agent_run',
+      prompt,
+      cwd: rawCwd,
+      role: claimRole,
+      sessionId,
+      meta,
+      env,
+      now
+    });
+    const existingResumeParent = normalizeConversationId(record.parentConversationId || '');
+    const resolvedParentConversationId = (wakeOwner.verified && wakeOwner.source === 'pre-tool-hook' ? wakeOwner.conversationId : '')
+      || existingResumeParent
+      || resolveParentConversationId({
+        meta,
+        toolName: 'agent_run',
+        prompt,
+        role: jobRole,
+        cwd: rawCwd,
+        allowActiveIdFallback: Boolean(rawCwd),
+        sessionId,
+        dataDir,
+        env
+      });
+    const effectiveOwnerVerified = wakeOwner.verified === true && (
+      wakeOwner.source === 'pre-tool-hook' ||
+      resolvedParentConversationId === wakeOwner.conversationId
+    );
+    const effectiveVerifiedOwnerId = effectiveOwnerVerified ? wakeOwner.conversationId : '';
+    try {
+      markBatchAcked({ dataDir, sessionId, now });
+    } catch {}
+    const job = createJob({
+      sessionId,
+      role: jobRole,
+      target: jobTarget,
+      profile: profileData || reportedProfile,
+      parentConversationId: resolvedParentConversationId,
+      ownerVerified: effectiveOwnerVerified,
+      verifiedOwnerId: effectiveVerifiedOwnerId,
+      ownerSource: effectiveOwnerVerified ? (wakeOwner.source || '') : ''
+    });
+    const runOpts = {
+      prompt,
+      sessionId,
+      ...(resolvedParentConversationId ? { parentConversationId: resolvedParentConversationId } : {}),
+      ...(meta ? { meta } : {}),
+      role: jobRole,
+      ...(effectiveCwd ? { cwd: effectiveCwd } : {}),
+      ...(resumePermission ? { permission: resumePermission } : {}),
+      timeoutMs: DEFAULT_WORKER_TIMEOUT_MS,
+      onProgress: evt => forwardJobProgress(job, evt)
+    };
+    startJobPromise(job, runOpts);
+    return await finishLaunch({
+      job,
+      profile: reportedProfile,
+      fallbackProfileName: recordProfile.name || recordProfile.target || ''
+    });
+  }
+
+  async function handleAgentRun(args, { meta = null } = {}) {
+    const sessionId = typeof args?.sessionId === 'string' ? args.sessionId.trim() : '';
+    const prompt = typeof args?.prompt === 'string' ? args.prompt : '';
+    const hasPrompt = prompt.trim().length > 0;
+    if (sessionId && !hasPrompt) {
+      return await handleAgentQuery(sessionId, args);
+    }
+    if (!hasPrompt) {
+      return { ok: false, code: 'prompt-required', error: 'prompt is required to start or resume a task' };
+    }
+    const settings = readSettings(dataDir);
+    if (!isSubagentsEnabled(settings)) {
+      return { ok: false, code: 'disabled', error: DISABLED_ERROR_MESSAGE };
+    }
+    if (sessionId) {
+      return await handleAgentResume({ settings, sessionId, prompt, args, meta });
+    }
+    const cwd = typeof args?.cwd === 'string' ? args.cwd.trim() : '';
+    if (!cwd) {
+      return { ok: false, code: 'cwd-required', error: 'cwd is required to start a task' };
+    }
+    return await handleAgentLaunch({ settings, prompt, cwd, args, meta });
   }
 
   async function handleToolCall(params, signal) {
@@ -1667,53 +1132,14 @@ export function createExternalAgentMcpServer({
     const args = (params?.arguments && typeof params.arguments === 'object' && !Array.isArray(params.arguments))
       ? params.arguments
       : {};
-    const progressToken = params?._meta?.progressToken;
-
-    let progressStep = 0;
-    const onProgress = evt => {
-      progressStep += 1;
-      const phase = evt?.phase ? `[${evt.phase}] ` : '';
-      const detail = evt?.detail || '';
-      const total = Number.isFinite(evt?.maxSteps) && evt.maxSteps > 0 ? evt.maxSteps : undefined;
-      const current = Number.isFinite(evt?.step) && evt.step > 0 ? evt.step : progressStep;
-      sendProgressNotification(progressToken, current, total, `${phase}${detail}`.trim());
-    };
+    const meta = (params?._meta && typeof params._meta === 'object') ? params._meta : null;
 
     try {
       let payload;
-      if ((name === 'external_ask' || name === 'external_worker_run')
-          && normalizeOptionalServiceTier(args.serviceTier) === null) {
-        payload = { ok: false, code: 'invalid-service-tier', error: 'Invalid Codex service tier' };
-      } else if ((name === 'external_ask' || name === 'external_worker_run')
-          && normalizeOptionalEphemeral(args.ephemeral) === null) {
-        payload = { ok: false, code: 'invalid-ephemeral', error: 'ephemeral must be a boolean' };
-      } else if ((name === 'external_ask' || name === 'external_worker_run')
-          && args.images !== undefined && args.images !== null
-          && !normalizeOptionalCodexImages(args.images, { checkExists: false }).ok) {
-        const imgCheck = normalizeOptionalCodexImages(args.images, { checkExists: false });
-        payload = { ok: false, code: imgCheck.code || 'invalid-image', error: imgCheck.error || 'Invalid image path' };
-      } else if (name === 'external_list_workers') {
-        payload = await handleExternalListWorkers(args);
-      } else if (name === 'external_ask') {
-        payload = await service.ask({
-          target: args.target,
-          prompt: args.prompt,
-          systemPrompt: args.systemPrompt,
-          reasoningEffort: args.reasoningEffort,
-          serviceTier: args.serviceTier,
-          images: args.images,
-          ephemeral: args.ephemeral,
-          timeoutMs: args.timeoutMs,
-          signal
-        });
-      } else if (name === 'external_worker_run') {
-        payload = await handleExternalWorkerRun(args, {
-          signal,
-          meta: (params?._meta && typeof params._meta === 'object') ? params._meta : null,
-          onProgress: (progressToken !== undefined && progressToken !== null) ? onProgress : null
-        });
-      } else if (name === 'external_wait_workers') {
-        payload = await handleExternalWaitWorkers(args, { signal });
+      if (name === 'agent_list') {
+        payload = await handleAgentList();
+      } else if (name === 'agent_run') {
+        payload = await handleAgentRun(args, { meta });
       } else {
         return {
           isError: true,
