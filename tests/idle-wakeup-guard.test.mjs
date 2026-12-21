@@ -237,7 +237,7 @@ test('validates pending undelivered idle messages strictly and fails open', t =>
   const flatLogs = path.join(fixture.root, 'logs');
   fs.mkdirSync(flatLogs, { recursive: true });
   const flatPath = path.join(flatLogs, 'transcript.jsonl');
-  assert.equal(check([...history, idle], 3, conversationId, flatPath), true);
+  assert.equal(check([...history, idle], 3, conversationId, flatPath), false);
 });
 
 test('rejects unreadable or malformed transcript tails and preserves unknown state', t => {

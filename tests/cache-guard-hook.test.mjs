@@ -149,6 +149,16 @@ test('PreInvocation skips subagent, non-entry, mixed traffic, new user input and
     basePayload(fixture, { invocationNum: undefined }),
     basePayload(fixture, { isSubagent: true }),
     basePayload(fixture, { parentConversationId: 'parent-conversation' }),
+    basePayload(fixture, { parentCascadeId: 'parent-cascade' }),
+    basePayload(fixture, { rootCascadeId: 'root-cascade' }),
+    basePayload(fixture, { common: { parentCascadeId: 'parent-cascade' } }),
+    basePayload(fixture, { common: { rootCascadeId: 'root-cascade' } }),
+    basePayload(fixture, { nestingDepth: 1 }),
+    basePayload(fixture, { baseTrajectoryIdentifier: 'base-trajectory' }),
+    basePayload(fixture, { trajectoryType: 22 }),
+    basePayload(fixture, { initialNumSteps: undefined }),
+    basePayload(fixture, { initialNumSteps: -1 }),
+    basePayload(fixture, { initialNumSteps: 'abc' }),
     basePayload(fixture, { lastUserInput: 'new command' }),
     basePayload(fixture, { lastUserInput: 123 }),
     basePayload(fixture, { transcriptPath: path.join(fixture.root, 'missing.jsonl') }),
@@ -210,6 +220,67 @@ test('PreInvocation re-reads the transcript across a flush gap with injectable d
   assert.deepEqual(output, { terminationBehavior: 'terminate' });
   assert.deepEqual(waits, [40]);
   assert.deepEqual(spy.calls[0].info, { savedTokens: 8000, ts: 9 });
+});
+
+test('PreInvocation respects env guard mode when settings omit it', async t => {
+  const fixture = makeFixture(t);
+  const dataDir = path.join(fixture.root, 'data');
+  fs.mkdirSync(dataDir, { recursive: true });
+  fs.writeFileSync(path.join(dataDir, 'settings.json'), JSON.stringify({}), 'utf8');
+
+  const offSpy = recordSpy();
+  const off = await handlePreInvocation(basePayload(fixture), {
+    env: { AGY_POWERTOOLS_PLUGIN_DATA_DIR: dataDir, AGY_POWERTOOLS_IDLE_WAKEUP_GUARD: 'off' },
+    cacheSessionState: offSpy.module
+  });
+  assert.deepEqual(off, {});
+  assert.equal(offSpy.calls.length, 0);
+
+  const record = recordSpy();
+  const recorded = await handlePreInvocation(basePayload(fixture), {
+    env: { AGY_POWERTOOLS_PLUGIN_DATA_DIR: dataDir, AGY_POWERTOOLS_IDLE_WAKEUP_GUARD: 'record' },
+    cacheSessionState: record.module,
+    ts: 77
+  });
+  assert.deepEqual(recorded, {});
+  assert.equal(record.calls.length, 1);
+  assert.deepEqual(record.calls[0].info, { savedTokens: 8000, ts: 77 });
+});
+
+test('PreInvocation validates raw settings file values and falls back to defaults', async t => {
+  const fixture = makeFixture(t);
+  const dataDir = path.join(fixture.root, 'data');
+  fs.mkdirSync(dataDir, { recursive: true });
+  const settingsPath = path.join(dataDir, 'settings.json');
+  fs.writeFileSync(settingsPath, JSON.stringify({ idleWakeupGuard: 'bogus' }), 'utf8');
+  const spy = recordSpy();
+  const output = await handlePreInvocation(basePayload(fixture), {
+    env: { AGY_POWERTOOLS_PLUGIN_DATA_DIR: dataDir, AGY_POWERTOOLS_IDLE_WAKEUP_GUARD: 'off' },
+    cacheSessionState: spy.module
+  });
+  assert.deepEqual(output, { terminationBehavior: 'terminate' });
+  assert.equal(spy.calls.length, 1);
+
+  fs.writeFileSync(settingsPath, JSON.stringify({ daemonAutoPromoteMinTimeoutSec: 999999 }), 'utf8');
+  const promoted = handlePreToolUse({
+    toolCall: { name: 'run_command', args: { NotificationTimeoutSeconds: 1800 } }
+  }, { env: { AGY_POWERTOOLS_PLUGIN_DATA_DIR: dataDir } });
+  assert.deepEqual(promoted, { decision: 'allow', overwrite: { IsDaemon: true } });
+});
+
+test('PreInvocation persists idle block stats with the real cache-session-state module', async t => {
+  const fixture = makeFixture(t);
+  const statePath = path.join(fixture.root, 'cache-session-state.json');
+  const output = await handlePreInvocation(basePayload(fixture), {
+    settings: { idleWakeupGuard: 'block' },
+    sessionStatePath: statePath,
+    ts: 100
+  });
+  assert.deepEqual(output, { terminationBehavior: 'terminate' });
+  const store = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+  const state = store.sessions[fixture.conversationId];
+  assert.equal(state.idleBlockedCount, 1);
+  assert.equal(state.idleSavedTokens, 8000);
 });
 
 test('PreInvocation degrades safely on exceptions and record failures', async t => {
@@ -354,7 +425,12 @@ test('cache-guard-hook CLI reads stdin and argv event type end to end', t => {
   const run = (event, input) => spawnSync(process.execPath, [script, event], {
     input: typeof input === 'string' ? input : JSON.stringify(input),
     encoding: 'utf8',
-    env: { ...process.env, AGY_POWERTOOLS_PLUGIN_DATA_DIR: dataDir },
+    env: {
+      ...process.env,
+      AGY_POWERTOOLS_PLUGIN_DATA_DIR: dataDir,
+      HOME: fixture.root,
+      USERPROFILE: fixture.root
+    },
     windowsHide: true,
     timeout: 10000
   });

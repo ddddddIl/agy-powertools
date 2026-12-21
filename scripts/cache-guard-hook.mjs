@@ -3,7 +3,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import * as settingsModule from '../lib/settings.mjs';
+import { normalizeSettings } from '../lib/settings.mjs';
 import {
   DEFAULT_FLUSH_GAP_DELAYS,
   matchesIdleWakeupAtEntry,
@@ -108,6 +108,31 @@ function normalizeGuardSettings(raw = {}, env = process.env) {
   return { idleWakeupGuard, idleWakeupNotify, daemonAutoPromote, daemonAutoPromoteMinTimeoutSec };
 }
 
+function isPresentSetting(source, key) {
+  if (!Object.hasOwn(source, key)) return false;
+  const value = source[key];
+  return value !== undefined && value !== null && value !== '';
+}
+
+function validateFileSettings(raw) {
+  const source = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  const candidate = {};
+  if (isPresentSetting(source, 'idleWakeupGuard')) candidate.idleWakeupGuard = source.idleWakeupGuard;
+  if (isPresentSetting(source, 'idleWakeupNotify')) candidate.idleWakeupNotify = source.idleWakeupNotify;
+  else if (isPresentSetting(source, 'idleWakeupDesktopNotify')) candidate.idleWakeupNotify = source.idleWakeupDesktopNotify;
+  if (isPresentSetting(source, 'daemonAutoPromote')) candidate.daemonAutoPromote = source.daemonAutoPromote;
+  if (isPresentSetting(source, 'daemonAutoPromoteMinTimeoutSec')) {
+    candidate.daemonAutoPromoteMinTimeoutSec = source.daemonAutoPromoteMinTimeoutSec;
+  } else if (isPresentSetting(source, 'daemonAutoPromoteMinTimeoutSeconds')) {
+    candidate.daemonAutoPromoteMinTimeoutSec = source.daemonAutoPromoteMinTimeoutSeconds;
+  }
+  if (!Object.keys(candidate).length) return {};
+  const normalized = normalizeSettings(candidate);
+  const out = {};
+  for (const key of Object.keys(candidate)) out[key] = normalized[key];
+  return out;
+}
+
 function readSettingsSync(options = {}) {
   const directKeys = [
     'idleWakeupGuard',
@@ -121,44 +146,7 @@ function readSettingsSync(options = {}) {
   if (directSource && typeof directSource === 'object' && !Array.isArray(directSource)) {
     return normalizeGuardSettings(directSource, options.env);
   }
-  for (const reader of [options.readSettings, options.loadSettings]) {
-    if (typeof reader !== 'function') continue;
-    try {
-      const value = reader();
-      if (value && typeof value === 'object' && typeof value.then !== 'function') {
-        return normalizeGuardSettings(value, options.env);
-      }
-    } catch {}
-  }
-  const env = options.env || process.env;
-  const merged = {};
-  const explicitSettingsPath = Boolean(
-    options.settingsPath || env.AGY_POWERTOOLS_SETTINGS_PATH || env.AGY_POWERTOOLS_SETTINGS_FILE ||
-    env.AGY_POWERTOOLS_CONFIG_PATH
-  );
-  const explicitDataOverride = Boolean(
-    options.pluginDataDir || options.dataDir ||
-    env.AGY_POWERTOOLS_PLUGIN_DATA_DIR || env.AGY_POWERTOOLS_DATA_DIR || env.AGY_POWERTOOLS_DATA ||
-    env.PLUGIN_DATA || env.PLUGIN_DATA_DIR || env.ANTIGRAVITY_PLUGIN_DATA_DIR
-  );
-  if (!explicitSettingsPath && !explicitDataOverride) {
-    try {
-      let value;
-      if (typeof settingsModule.loadSettings === 'function') value = settingsModule.loadSettings();
-      else if (typeof settingsModule.readSettings === 'function') value = settingsModule.readSettings();
-      if (value && typeof value === 'object' && typeof value.then !== 'function') Object.assign(merged, value);
-    } catch {}
-  }
-  if (!explicitSettingsPath && Object.keys(merged).length === 0) {
-    try {
-      if (typeof settingsModule.createSettingsStore === 'function') {
-        const value = settingsModule.createSettingsStore(resolvePluginDataDir(options)).get();
-        if (value && typeof value === 'object') Object.assign(merged, value);
-      }
-    } catch {}
-  }
-  Object.assign(merged, readRawSettingsFile(options));
-  return normalizeGuardSettings(merged, env);
+  return normalizeGuardSettings(validateFileSettings(readRawSettingsFile(options)), options.env);
 }
 
 function resolveConversationIds(payload, env = process.env) {
@@ -167,14 +155,19 @@ function resolveConversationIds(payload, env = process.env) {
     payload.conversationId, payload.conversation_id,
     payload.cascadeId, payload.cascade_id,
     common.conversationId, common.conversation_id,
+    common.cascadeId, common.cascade_id,
     payload.sessionId, payload.session_id,
     env.ANTIGRAVITY_CONVERSATION_ID
   );
   const root = pickString(
     payload.rootConversationId, payload.root_conversation_id,
+    payload.rootCascadeId, payload.root_cascade_id,
     common.rootConversationId, common.root_conversation_id,
+    common.rootCascadeId, common.root_cascade_id,
     payload.parentConversationId, payload.parent_conversation_id,
+    payload.parentCascadeId, payload.parent_cascade_id,
     common.parentConversationId, common.parent_conversation_id,
+    common.parentCascadeId, common.parent_cascade_id,
     env.ANTIGRAVITY_ROOT_CONVERSATION_ID, env.ANTIGRAVITY_PARENT_CONVERSATION_ID,
     direct
   );
@@ -191,6 +184,26 @@ function isSubagentPayload(payload, direct, root) {
     common.is_subagent
   ];
   if (flags.some(value => value === true || value === 'true')) return true;
+  const nestingDepth = toNonNegNumber(
+    payload.nestingDepth ?? payload.nesting_depth ?? common.nestingDepth ?? common.nesting_depth
+  );
+  if (nestingDepth !== null && nestingDepth > 0) return true;
+  const baseTrajectory = pickString(
+    payload.baseTrajectoryIdentifier, payload.base_trajectory_identifier,
+    common.baseTrajectoryIdentifier, common.base_trajectory_identifier
+  );
+  if (baseTrajectory) return true;
+  const trajectoryType = payload.trajectoryType ?? payload.trajectory_type ??
+    common.trajectoryType ?? common.trajectory_type;
+  if (trajectoryType === 22 || trajectoryType === '22') return true;
+  const cascadeIds = [
+    payload.parentCascadeId, payload.parent_cascade_id,
+    payload.rootCascadeId, payload.root_cascade_id,
+    common.parentCascadeId, common.parent_cascade_id,
+    common.rootCascadeId, common.root_cascade_id
+  ].map(value => typeof value === 'string' ? value.trim() : '')
+    .filter(value => value && value !== 'default');
+  if (cascadeIds.some(value => value !== direct)) return true;
   const workspaceBucket = /^workspace:/i.test(String(direct || ''));
   return Boolean(
     !workspaceBucket &&
@@ -243,7 +256,7 @@ function normalizeDelayList(raw) {
   return raw.map(Number).filter(value => Number.isFinite(value) && value >= 0).slice(0, 4);
 }
 
-function resolveFlushDelays(options, settings, env) {
+function resolveFlushDelays(options = {}) {
   const fromOptions = normalizeDelayList(options.delays) ??
     normalizeDelayList(options.gapDelays) ??
     normalizeDelayList(options.flushDelays) ??
@@ -251,15 +264,6 @@ function resolveFlushDelays(options, settings, env) {
     normalizeDelayList(options.flushGapDelaysMs) ??
     normalizeDelayList(options.recheckDelaysMs);
   if (fromOptions !== null) return fromOptions;
-  const fromSettings = normalizeDelayList(settings.idleWakeupFlushDelaysMs) ??
-    normalizeDelayList(settings.idleWakeupFlushGapDelaysMs) ??
-    normalizeDelayList(settings.idleWakeupRecheckDelaysMs);
-  if (fromSettings !== null) return fromSettings;
-  const envRaw = env.AGY_POWERTOOLS_IDLE_WAKEUP_FLUSH_DELAYS;
-  if (typeof envRaw === 'string' && envRaw.trim()) {
-    const parsed = normalizeDelayList(envRaw.split(',').map(part => part.trim()).filter(Boolean));
-    if (parsed !== null) return parsed;
-  }
   return [...DEFAULT_FLUSH_GAP_DELAYS];
 }
 
@@ -356,9 +360,8 @@ async function recordIdleWakeupBlockedSafe(conversationId, savedTokens, ts, opti
     const injected = options.cacheSessionState || options.sessionStateModule;
     const mod = injected || await import('../lib/cache-session-state.mjs');
     if (!mod || typeof mod.recordIdleWakeupBlocked !== 'function') return;
-    const statePath = typeof mod.defaultSessionStatePath === 'function'
-      ? mod.defaultSessionStatePath()
-      : options.sessionStatePath;
+    const statePath = options.sessionStatePath ||
+      (typeof mod.defaultSessionStatePath === 'function' ? mod.defaultSessionStatePath() : undefined);
     const result = mod.recordIdleWakeupBlocked(statePath, conversationId, { savedTokens, ts });
     if (result && typeof result.then === 'function') await result;
   } catch {}
@@ -426,7 +429,8 @@ export async function handlePreInvocation(input, options = {}) {
     const transcriptPath = resolveTranscriptPath(payload);
     if (!transcriptPath || !existsSync(transcriptPath)) return {};
     const initialNumSteps = parseInitialNumSteps(payload);
-    const delays = resolveFlushDelays(options, settings, env);
+    if (initialNumSteps === null) return {};
+    const delays = resolveFlushDelays(options);
     const readSteps = () => readTranscriptTail(transcriptPath, 131072, {
       preserveMalformed: true,
       hardCapBytes: 2 * 1024 * 1024
