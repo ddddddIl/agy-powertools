@@ -2280,3 +2280,134 @@ test('runCodexExec speedTps excludes startup latency and unioned parallel local 
     tmp.clean();
   }
 });
+
+test('runCodexExec default permission omits sandbox overrides for new and resumed sessions while keeping Windows unelevated sandbox and omitting empty model/effort/serviceTier', async () => {
+  const tmp = makeTempDir('agy-codex-default-perm-');
+  const makeExecChild = (threadId) => {
+    const child = new EventEmitter();
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    child.stdin = new PassThrough();
+    child.exitCode = null;
+    child.killed = false;
+    child.kill = () => { child.killed = true; };
+    child.stdin.end = (_data, _enc, cb) => {
+      setImmediate(() => {
+        if (typeof cb === 'function') cb(null);
+        const events = [
+          { type: 'thread.started', thread_id: threadId },
+          { type: 'item.completed', item: { type: 'agent_message', text: 'ok' } },
+          { type: 'turn.completed', usage: { input_tokens: 1, output_tokens: 1 } }
+        ];
+        for (const ev of events) child.stdout.write(`${JSON.stringify(ev)}\n`);
+        child.stdout.end();
+        child.exitCode = 0;
+        child.emit('close', 0);
+      });
+    };
+    return child;
+  };
+
+  try {
+    const seen = [];
+    const spawnFn = (cmd, args, opts) => {
+      seen.push({ cmd, args, opts });
+      const sessionIdx = args.indexOf('resume');
+      const threadId = sessionIdx !== -1 ? args[args.length - 2] : 'thr_abc12345';
+      return makeExecChild(threadId);
+    };
+
+    const newWin = await runCodexExec({
+      binPath: 'fake-codex',
+      prompt: 'new default win32',
+      cwd: tmp.dir,
+      permission: 'default',
+      platform: 'win32',
+      model: '',
+      reasoningEffort: '',
+      serviceTier: '',
+      spawnFn
+    });
+    assert.equal(newWin.ok, true);
+    assert.deepEqual(seen.at(-1).args, [
+      'exec', '--json', '--skip-git-repo-check',
+      '-C', tmp.dir,
+      '-c', 'windows.sandbox="unelevated"',
+      '-'
+    ]);
+    assert.equal(seen.at(-1).args.includes('-s'), false);
+    assert.equal(seen.at(-1).args.some(arg => arg.includes('sandbox_mode')), false);
+
+    const newLinux = await runCodexExec({
+      binPath: 'fake-codex',
+      prompt: 'new default linux',
+      cwd: tmp.dir,
+      permission: 'default',
+      platform: 'linux',
+      spawnFn
+    });
+    assert.equal(newLinux.ok, true);
+    assert.deepEqual(seen.at(-1).args, [
+      'exec', '--json', '--skip-git-repo-check',
+      '-C', tmp.dir,
+      '-'
+    ]);
+
+    const resumeWin = await runCodexExec({
+      binPath: 'fake-codex',
+      prompt: 'resume default win32',
+      cwd: tmp.dir,
+      permission: 'default',
+      platform: 'win32',
+      sessionId: 'thr_abc12345',
+      spawnFn
+    });
+    assert.equal(resumeWin.ok, true);
+    assert.deepEqual(seen.at(-1).args, [
+      'exec', 'resume', '--json', '--skip-git-repo-check',
+      '-c', 'windows.sandbox="unelevated"',
+      'thr_abc12345',
+      '-'
+    ]);
+    assert.equal(seen.at(-1).args.some(arg => arg.includes('sandbox_mode')), false);
+
+    const resumeLinux = await runCodexExec({
+      binPath: 'fake-codex',
+      prompt: 'resume default linux',
+      cwd: tmp.dir,
+      permission: 'default',
+      platform: 'linux',
+      sessionId: 'thr_abc12345',
+      spawnFn
+    });
+    assert.equal(resumeLinux.ok, true);
+    assert.deepEqual(seen.at(-1).args, [
+      'exec', 'resume', '--json', '--skip-git-repo-check',
+      'thr_abc12345',
+      '-'
+    ]);
+
+    const withOverrides = await runCodexExec({
+      binPath: 'fake-codex',
+      prompt: 'default permission with explicit params',
+      cwd: tmp.dir,
+      permission: 'default',
+      platform: 'linux',
+      model: 'gpt-5.4',
+      reasoningEffort: 'high',
+      serviceTier: 'priority',
+      spawnFn
+    });
+    assert.equal(withOverrides.ok, true);
+    assert.deepEqual(seen.at(-1).args, [
+      'exec', '--json', '--skip-git-repo-check',
+      '-C', tmp.dir,
+      '-m', 'gpt-5.4',
+      '-c', 'model_reasoning_effort="high"',
+      '-c', 'service_tier="priority"',
+      '-'
+    ]);
+  } finally {
+    tmp.clean();
+  }
+});

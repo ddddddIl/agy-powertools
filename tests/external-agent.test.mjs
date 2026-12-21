@@ -27,6 +27,7 @@ import {
   DEFAULT_WORKER_TIMEOUT_MS,
   estimateModelContextWindow,
   executeWorkspaceTool,
+  EXTERNAL_PERMISSIONS,
   getWorkspaceToolDefinitions,
   globToRegExp,
   MAX_WORKER_TIMEOUT_MS,
@@ -34,6 +35,7 @@ import {
   readActiveConversationContext,
   readExternalSubagentSettings,
   resolveEffectivePermission,
+  resolveEffectiveProfile,
   resolveParentConversationId,
   resolveSafeWorkspacePath,
   runCodexWorker,
@@ -391,7 +393,10 @@ test('Direct-API worker gates disabled setting, executes parallel read-only tool
       externalCodexEffort: '',
       externalClaudeEffort: '',
       externalCodexServiceTier: '',
-      trustedCompanionAdapters: []
+      trustedCompanionAdapters: [],
+      externalProfiles: [],
+      externalDefaultProfileId: '',
+      externalAllowProfileSwitch: false
     });
 
     let clock = 2_000_000;
@@ -5268,4 +5273,593 @@ test('runCompanionWorker resume preserves prior contextWindow across zero-usage 
   assert.equal(okResumeRes.contextWindow.cacheHitPercent, 75);
   assert.equal(okResumeRes.contextWindow.maxTokens, 256000);
   assert.equal(okResumeRes.contextWindow.usedPercent, 25);
+});
+
+test('resolveEffectivePermission treats default as a strict ceiling and never lets ranked permissions bypass it', () => {
+  assert.deepEqual([...EXTERNAL_PERMISSIONS], ['default', 'read-only', 'workspace-write', 'workspace-exec', 'full-access']);
+  assert.equal(resolveEffectivePermission('default', 'default'), 'default');
+  assert.equal(resolveEffectivePermission(undefined, 'default'), 'default');
+  assert.equal(resolveEffectivePermission('', 'default'), 'default');
+  assert.equal(resolveEffectivePermission('read-only', 'default'), 'read-only');
+  assert.equal(resolveEffectivePermission('workspace-write', 'default'), 'read-only');
+  assert.equal(resolveEffectivePermission('workspace-exec', 'default'), 'read-only');
+  assert.equal(resolveEffectivePermission('full-access', 'default'), 'read-only');
+  assert.equal(resolveEffectivePermission('bogus', 'default'), 'read-only');
+  assert.equal(resolveEffectivePermission('default', 'read-only'), 'read-only');
+  assert.equal(resolveEffectivePermission('default', 'workspace-write'), 'read-only');
+  assert.equal(resolveEffectivePermission('default', 'full-access'), 'read-only');
+  assert.equal(resolveEffectivePermission('workspace-write', 'read-only'), 'read-only');
+  assert.equal(resolveEffectivePermission('full-access', 'workspace-exec'), 'workspace-exec');
+  assert.equal(resolveEffectivePermission('', 'full-access'), 'workspace-write');
+});
+
+test('readExternalSubagentSettings migrates legacy settings into one default profile and keeps fresh installs empty', t => {
+  const tmp = makeTempDir('agy-ext-profiles-migrate-');
+  t.after(tmp.clean);
+  const file = join(tmp.dir, 'settings.json');
+
+  const fresh = readExternalSubagentSettings(tmp.dir);
+  assert.deepEqual(fresh.externalProfiles, []);
+  assert.equal(fresh.externalDefaultProfileId, '');
+  assert.equal(fresh.externalAllowProfileSwitch, false);
+
+  writeFileSync(file, JSON.stringify({
+    externalSubagents: true,
+    externalWorkerTarget: 'codex::default',
+    externalPermission: 'workspace-exec',
+    externalWorkerEffort: 'high',
+    externalCodexServiceTier: 'priority',
+    externalAllowProfileSwitch: true
+  }), 'utf8');
+  const migrated = readExternalSubagentSettings(tmp.dir);
+  assert.equal(migrated.externalProfiles.length, 1);
+  assert.deepEqual(migrated.externalProfiles[0], {
+    id: 'profile_default',
+    name: '默认配置',
+    description: '',
+    target: 'codex::default',
+    effort: 'high',
+    permission: 'workspace-exec',
+    serviceTier: 'priority'
+  });
+  assert.equal(migrated.externalDefaultProfileId, 'profile_default');
+  assert.equal(migrated.externalAllowProfileSwitch, false);
+
+  writeFileSync(file, JSON.stringify({ externalSubagents: true }), 'utf8');
+  const noTarget = readExternalSubagentSettings(tmp.dir);
+  assert.deepEqual(noTarget.externalProfiles, []);
+  assert.equal(noTarget.externalDefaultProfileId, '');
+
+  writeFileSync(file, JSON.stringify({
+    externalSubagents: true,
+    externalProfiles: [
+      { id: 'p1', name: '配置一', description: ' 只读审查 ', target: 'claude::sonnet', effort: 'high', permission: 'workspace-exec', serviceTier: 'priority' },
+      { id: 'p2', name: '配置二', target: 'codex::default', effort: 'bad effort!', permission: 'bogus', serviceTier: 'bad tier!' },
+      { id: 'p1', name: '重复', target: 'codex::default', permission: 'default' }
+    ],
+    externalDefaultProfileId: 'missing',
+    externalAllowProfileSwitch: true
+  }), 'utf8');
+  const normalized = readExternalSubagentSettings(tmp.dir);
+  assert.equal(normalized.externalProfiles.length, 3);
+  assert.deepEqual(normalized.externalProfiles[0], {
+    id: 'p1',
+    name: '配置一',
+    description: '只读审查',
+    target: 'claude::sonnet',
+    effort: 'high',
+    permission: 'workspace-exec',
+    serviceTier: 'priority'
+  });
+  assert.deepEqual(normalized.externalProfiles[1], {
+    id: 'p2',
+    name: '配置二',
+    description: '',
+    target: 'codex::default',
+    effort: '',
+    permission: 'read-only',
+    serviceTier: ''
+  });
+  assert.equal(normalized.externalProfiles[2].id, 'p1_2');
+  assert.equal(normalized.externalProfiles[2].permission, 'default');
+  assert.equal(normalized.externalDefaultProfileId, 'p1');
+  assert.equal(normalized.externalAllowProfileSwitch, true);
+  assert.equal(normalized.externalWorkerTarget, 'claude::sonnet');
+  assert.equal(normalized.externalPermission, 'workspace-exec');
+
+  writeFileSync(file, JSON.stringify({
+    externalProfiles: [
+      { id: 'solo', name: '单配置', target: 'claude::default', permission: 'default' }
+    ],
+    externalDefaultProfileId: 'not-this-one',
+    externalAllowProfileSwitch: false
+  }), 'utf8');
+  const single = readExternalSubagentSettings(tmp.dir);
+  assert.equal(single.externalDefaultProfileId, 'solo');
+
+  writeFileSync(file, JSON.stringify({
+    externalProfiles: [
+      { id: 'no_perm', name: '缺少权限', target: 'codex::default' }
+    ]
+  }), 'utf8');
+  assert.equal(readExternalSubagentSettings(tmp.dir).externalProfiles[0].permission, 'read-only');
+
+  writeFileSync(file, JSON.stringify({
+    externalProfiles: [
+      { id: 'p_ro', name: '只读', target: 'claude::default', effort: '', permission: 'read-only', serviceTier: '' },
+      { id: 'p_full', name: '全权限', target: 'codex::default', effort: 'high', permission: 'full-access', serviceTier: 'priority' }
+    ],
+    externalDefaultProfileId: 'p_ro',
+    externalAllowProfileSwitch: true
+  }), 'utf8');
+  const switchable = readExternalSubagentSettings(tmp.dir);
+  assert.equal(switchable.externalAllowProfileSwitch, true);
+  assert.equal(switchable.externalAllowModelOverride, false);
+  assert.equal(switchable.externalPermission, 'read-only');
+  assert.equal(switchable.externalWorkerTarget, 'claude::default');
+});
+
+test('resolveEffectiveProfile handles empty profiles, locked defaults, switching by id or name, and not-found errors', () => {
+  const profiles = [
+    { id: 'p1', name: '配置一', description: '', target: 'claude::default', effort: '', permission: 'default', serviceTier: '' },
+    { id: 'p2', name: 'Fast Codex', description: '', target: 'codex::default', effort: 'high', permission: 'workspace-write', serviceTier: 'priority' }
+  ];
+
+  assert.deepEqual(resolveEffectiveProfile('p1', { externalProfiles: [] }), {
+    ok: false,
+    code: 'no-profile-configured',
+    error: '尚未配置子智能体预设，请前往设置添加配置。'
+  });
+
+  const lockedSettings = {
+    externalProfiles: profiles,
+    externalDefaultProfileId: 'p1',
+    externalAllowProfileSwitch: false
+  };
+  assert.deepEqual(resolveEffectiveProfile('', lockedSettings), {
+    ok: true,
+    profile: profiles[0],
+    profileLocked: false,
+    allowSwitch: false
+  });
+  assert.deepEqual(resolveEffectiveProfile('p1', lockedSettings), {
+    ok: true,
+    profile: profiles[0],
+    profileLocked: false,
+    allowSwitch: false
+  });
+  assert.deepEqual(resolveEffectiveProfile('配置一', lockedSettings), {
+    ok: true,
+    profile: profiles[0],
+    profileLocked: false,
+    allowSwitch: false
+  });
+  assert.deepEqual(resolveEffectiveProfile('p2', lockedSettings), {
+    ok: true,
+    profile: profiles[0],
+    profileLocked: true,
+    allowSwitch: false
+  });
+
+  const switchSettings = {
+    externalProfiles: profiles,
+    externalDefaultProfileId: 'p1',
+    externalAllowProfileSwitch: true
+  };
+  assert.deepEqual(resolveEffectiveProfile(undefined, switchSettings), {
+    ok: true,
+    profile: profiles[0],
+    profileLocked: false,
+    allowSwitch: true
+  });
+  assert.equal(resolveEffectiveProfile('p2', switchSettings).profile.id, 'p2');
+  assert.equal(resolveEffectiveProfile('P2', switchSettings).profile.id, 'p2');
+  assert.equal(resolveEffectiveProfile('  P2  ', switchSettings).profile.id, 'p2');
+  assert.equal(resolveEffectiveProfile('Fast Codex', switchSettings).profile.id, 'p2');
+  assert.equal(resolveEffectiveProfile('  fast codex  ', switchSettings).profile.id, 'p2');
+  assert.equal(resolveEffectiveProfile('p1', switchSettings).profile.id, 'p1');
+  assert.equal(resolveEffectiveProfile('P1', lockedSettings).profileLocked, false);
+  assert.equal(resolveEffectiveProfile('', {
+    externalProfiles: profiles,
+    externalDefaultProfileId: 'p2',
+    externalAllowProfileSwitch: true
+  }).profile.id, 'p2');
+  assert.equal(resolveEffectiveProfile('', {
+    externalProfiles: profiles,
+    externalDefaultProfileId: 'missing',
+    externalAllowProfileSwitch: true
+  }).profile.id, 'p1');
+
+  const notFound = resolveEffectiveProfile('missing-profile', switchSettings);
+  assert.equal(notFound.ok, false);
+  assert.equal(notFound.code, 'profile-not-found');
+  assert.match(notFound.error, /missing-profile/);
+  assert.deepEqual(notFound.availableProfiles, [
+    { id: 'p1', name: '配置一' },
+    { id: 'p2', name: 'Fast Codex' }
+  ]);
+});
+
+test('Direct-API profile runs fall back from default permission to read-only and enforce preset parameters', async t => {
+  const tmp = makeTempDir('agy-ext-profile-direct-');
+  t.after(tmp.clean);
+  const workspace = join(tmp.dir, 'ws');
+  mkdirSync(workspace, { recursive: true });
+  writeFileSync(join(tmp.dir, 'settings.json'), JSON.stringify({
+    externalSubagents: true,
+    externalProfiles: [{
+      id: 'p_api',
+      name: 'API 预设',
+      description: '',
+      target: 'prov_p::gpt-test',
+      effort: 'high',
+      permission: 'default',
+      serviceTier: ''
+    }],
+    externalDefaultProfileId: 'p_api',
+    externalAllowProfileSwitch: false
+  }), 'utf8');
+
+  const providerStore = {
+    list: () => [{ id: 'prov_p', name: 'Provider P', protocol: 'openai', baseUrl: 'https://api.example.com/v1', apiKey: 'sk-p', models: ['gpt-test'] }],
+    get: id => (id === 'prov_p'
+      ? { id: 'prov_p', name: 'Provider P', protocol: 'openai', baseUrl: 'https://api.example.com/v1', apiKey: 'sk-p', models: ['gpt-test'] }
+      : null),
+    resolveModel: ref => {
+      const [providerId, model] = ref.split('::');
+      if (providerId !== 'prov_p') return { ok: false, code: 'provider-not-found', error: 'Not found' };
+      return {
+        ok: true,
+        provider: { id: 'prov_p', name: 'Provider P', protocol: 'openai' },
+        protocol: 'openai',
+        baseUrl: 'https://api.example.com/v1',
+        apiKey: 'sk-p',
+        model
+      };
+    },
+    resolveModelAsync: async ref => providerStore.resolveModel(ref)
+  };
+  const seen = [];
+  const service = createExternalAgentService({
+    dataDir: tmp.dir,
+    providerStore,
+    listCodexModelsFn: async () => ({
+      available: false,
+      path: '',
+      version: '',
+      source: '',
+      fromPath: false,
+      hasCodexHome: false,
+      defaultModel: '',
+      defaultEffort: '',
+      defaultContextWindow: null,
+      models: []
+    }),
+    completeAgentTurnFn: async req => {
+      seen.push(req);
+      return { ok: true, text: `done:${req.reasoningEffort || 'default'}`, thinking: '', toolCalls: [], usage: { inputTokens: 10, outputTokens: 5 } };
+    }
+  });
+
+  const res = await service.runWorker({
+    prompt: 'Inspect workspace',
+    cwd: workspace,
+    profile: 'p_api',
+    target: 'codex::overridden',
+    permission: 'full-access',
+    reasoningEffort: 'low',
+    serviceTier: 'priority'
+  });
+  assert.equal(res.ok, true, res.error);
+  assert.equal(res.permission, 'read-only');
+  assert.equal(res.reasoningEffort, 'high');
+  assert.equal(res.target, 'prov_p::gpt-test');
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].reasoningEffort, 'high');
+  assert.deepEqual(seen[0].tools.map(tool => tool.name), ['list_dir', 'glob_files', 'search_files', 'read_file']);
+
+  const resExec = await service.runWorker({
+    prompt: 'Try workspace-exec under default preset',
+    cwd: workspace,
+    profile: 'p_api',
+    permission: 'workspace-exec',
+    reasoningEffort: 'low'
+  });
+  assert.equal(resExec.ok, true, resExec.error);
+  assert.equal(resExec.permission, 'read-only');
+  assert.equal(resExec.effectivePermission, 'read-only');
+  assert.equal(resExec.reasoningEffort, 'high');
+  assert.deepEqual(seen.at(-1).tools.map(tool => tool.name), ['list_dir', 'glob_files', 'search_files', 'read_file']);
+
+  writeFileSync(join(tmp.dir, 'settings.json'), JSON.stringify({
+    externalSubagents: true,
+    externalProfiles: []
+  }), 'utf8');
+  const noProfile = await service.runWorker({ prompt: 'Inspect', cwd: workspace, profile: 'p_api' });
+  assert.equal(noProfile.ok, false);
+  assert.equal(noProfile.code, 'no-profile-configured');
+  assert.equal(noProfile.error, '尚未配置子智能体预设，请前往设置添加配置。');
+});
+
+test('profile runs forward default permission to Claude and Codex and forbid overriding preset parameters', async t => {
+  const tmp = makeTempDir('agy-ext-profile-native-');
+  t.after(tmp.clean);
+  const workspace = join(tmp.dir, 'ws');
+  mkdirSync(workspace, { recursive: true });
+  writeFileSync(join(tmp.dir, 'settings.json'), JSON.stringify({
+    externalSubagents: true,
+    externalProfiles: [
+      { id: 'p_claude_default', name: 'Claude 默认', target: 'claude::default', effort: '', permission: 'default', serviceTier: '' },
+      { id: 'p_claude_custom', name: 'Claude 自定义', target: 'claude::sonnet', effort: 'high', permission: 'workspace-write', serviceTier: '' },
+      { id: 'p_codex_default', name: 'Codex 默认', target: 'codex::default', effort: '', permission: 'default', serviceTier: '' }
+    ],
+    externalDefaultProfileId: 'p_claude_default',
+    externalAllowProfileSwitch: true
+  }), 'utf8');
+
+  const claudeCalls = [];
+  const codexCalls = [];
+  const service = createExternalAgentService({
+    dataDir: tmp.dir,
+    listClaudeModelsFn: async () => ({
+      available: true,
+      path: '/usr/local/bin/claude',
+      version: '2.1.336',
+      source: 'claude-cli',
+      fromPath: true,
+      defaultModel: '',
+      defaultEffort: '',
+      models: []
+    }),
+    runClaudeExecFn: async opts => {
+      claudeCalls.push(opts);
+      return {
+        ok: true,
+        model: 'claude-sonnet',
+        text: 'claude-ok',
+        claudeSessionId: 'claude_sess_1',
+        steps: 0,
+        usage: { inputTokens: 1, outputTokens: 2 },
+        touchedFiles: [],
+        durationMs: 5
+      };
+    },
+    listCodexModelsFn: async () => ({
+      available: true,
+      path: '/usr/local/bin/codex',
+      version: '1.0.0',
+      source: 'codex-cli',
+      fromPath: true,
+      hasCodexHome: false,
+      defaultModel: '',
+      defaultEffort: '',
+      defaultContextWindow: null,
+      models: []
+    }),
+    runCodexExecFn: async opts => {
+      codexCalls.push(opts);
+      return {
+        ok: true,
+        threadId: 'thr_abcd1234',
+        text: 'codex-ok',
+        steps: [],
+        usage: { inputTokens: 1, outputTokens: 2 },
+        touchedFiles: [],
+        durationMs: 5
+      };
+    }
+  });
+
+  const customRun = await service.runWorker({
+    prompt: 'Custom profile',
+    cwd: workspace,
+    profile: 'p_claude_custom',
+    target: 'codex::overridden',
+    permission: 'full-access',
+    reasoningEffort: 'low',
+    serviceTier: 'priority'
+  });
+  assert.equal(customRun.ok, true, customRun.error);
+  assert.equal(customRun.permission, 'workspace-write');
+  assert.equal(customRun.reasoningEffort, 'high');
+  assert.equal(claudeCalls.at(-1).permission, 'workspace-write');
+  assert.equal(claudeCalls.at(-1).model, 'sonnet');
+  assert.equal(claudeCalls.at(-1).reasoningEffort, 'high');
+
+  const defaultClaudeRun = await service.runWorker({
+    prompt: 'Default Claude profile',
+    cwd: workspace,
+    profile: 'p_claude_default',
+    permission: 'full-access'
+  });
+  assert.equal(defaultClaudeRun.ok, true, defaultClaudeRun.error);
+  assert.equal(defaultClaudeRun.permission, 'default');
+  assert.equal(claudeCalls.at(-1).permission, 'default');
+  assert.equal(claudeCalls.at(-1).model, '');
+  assert.equal(claudeCalls.at(-1).reasoningEffort, '');
+
+  const defaultCodexRun = await service.runWorker({
+    prompt: 'Default Codex profile',
+    cwd: workspace,
+    profile: 'p_codex_default',
+    permission: 'full-access',
+    reasoningEffort: 'high',
+    serviceTier: 'priority'
+  });
+  assert.equal(defaultCodexRun.ok, true, defaultCodexRun.error);
+  assert.equal(defaultCodexRun.permission, 'default');
+  assert.equal(codexCalls.at(-1).permission, 'default');
+  assert.equal(codexCalls.at(-1).model, '');
+  assert.equal(codexCalls.at(-1).reasoningEffort, '');
+  assert.equal(codexCalls.at(-1).serviceTier, '');
+});
+
+test('explicit profiles lock target, effort, permission, and serviceTier even with allowProfileSwitch and across resumes', async t => {
+  const tmp = makeTempDir('agy-ext-profile-lock-');
+  t.after(tmp.clean);
+  const workspace = join(tmp.dir, 'ws');
+  mkdirSync(workspace, { recursive: true });
+  writeFileSync(join(tmp.dir, 'settings.json'), JSON.stringify({
+    externalSubagents: true,
+    externalProfiles: [
+      { id: 'p_empty', name: '空参数 Codex', target: 'codex::default', effort: '', permission: 'workspace-write', serviceTier: '' },
+      { id: 'p_full', name: 'Full Codex', target: 'codex::gpt-5', effort: 'high', permission: 'full-access', serviceTier: 'priority' }
+    ],
+    externalDefaultProfileId: 'p_empty',
+    externalAllowProfileSwitch: true
+  }), 'utf8');
+
+  const codexCalls = [];
+  const service = createExternalAgentService({
+    dataDir: tmp.dir,
+    listCodexModelsFn: async () => ({
+      available: true,
+      path: '/usr/local/bin/codex',
+      version: '1.0.0',
+      source: 'codex-cli',
+      fromPath: true,
+      hasCodexHome: false,
+      defaultModel: '',
+      defaultEffort: '',
+      defaultServiceTier: 'flex',
+      defaultContextWindow: null,
+      models: []
+    }),
+    runCodexExecFn: async opts => {
+      codexCalls.push(opts);
+      return {
+        ok: true,
+        threadId: 'thr_lock_1',
+        text: 'codex-ok',
+        steps: [],
+        usage: { inputTokens: 1, outputTokens: 2 },
+        touchedFiles: [],
+        durationMs: 5
+      };
+    }
+  });
+
+  const askDefault = await service.ask({
+    prompt: 'Ask default preset',
+    target: 'codex::other',
+    reasoningEffort: 'high',
+    serviceTier: 'priority'
+  });
+  assert.equal(askDefault.ok, true, askDefault.error);
+  assert.equal(askDefault.target, 'codex::default');
+  assert.equal(askDefault.reasoningEffort, '');
+  assert.equal(askDefault.serviceTier, '');
+
+  const askFull = await service.ask({
+    prompt: 'Ask full preset',
+    profile: 'P_FULL',
+    target: 'codex::other',
+    reasoningEffort: 'low',
+    serviceTier: 'flex'
+  });
+  assert.equal(askFull.ok, true, askFull.error);
+  assert.equal(askFull.target, 'codex::gpt-5');
+  assert.equal(askFull.reasoningEffort, 'high');
+  assert.equal(askFull.serviceTier, 'priority');
+  assert.equal(codexCalls.at(-1).model, 'gpt-5');
+  assert.equal(codexCalls.at(-1).reasoningEffort, 'high');
+  assert.equal(codexCalls.at(-1).serviceTier, 'priority');
+
+  const defaultRun = await service.runWorker({
+    prompt: 'Default preset',
+    cwd: workspace,
+    target: 'claude::overridden',
+    permission: 'full-access',
+    reasoningEffort: 'low',
+    serviceTier: 'priority'
+  });
+  assert.equal(defaultRun.ok, true, defaultRun.error);
+  assert.equal(defaultRun.target, 'codex::default');
+  assert.equal(defaultRun.permission, 'workspace-write');
+  assert.equal(defaultRun.effectivePermission, 'workspace-write');
+  assert.equal(defaultRun.reasoningEffort, '');
+  assert.equal(defaultRun.serviceTier, '');
+  assert.equal(codexCalls.at(-1).model, '');
+  assert.equal(codexCalls.at(-1).permission, 'workspace-write');
+  assert.equal(codexCalls.at(-1).reasoningEffort, '');
+  assert.equal(codexCalls.at(-1).serviceTier, '');
+
+  const fullRun = await service.runWorker({
+    prompt: 'Full preset',
+    cwd: workspace,
+    profile: 'P_FULL',
+    target: 'codex::other',
+    permission: 'read-only',
+    reasoningEffort: 'low',
+    serviceTier: 'flex'
+  });
+  assert.equal(fullRun.ok, true, fullRun.error);
+  assert.equal(fullRun.target, 'codex::gpt-5');
+  assert.equal(fullRun.permission, 'full-access');
+  assert.equal(fullRun.effectivePermission, 'full-access');
+  assert.equal(fullRun.reasoningEffort, 'high');
+  assert.equal(fullRun.serviceTier, 'priority');
+  assert.equal(codexCalls.at(-1).model, 'gpt-5');
+  assert.equal(codexCalls.at(-1).permission, 'full-access');
+  assert.equal(codexCalls.at(-1).reasoningEffort, 'high');
+  assert.equal(codexCalls.at(-1).serviceTier, 'priority');
+
+  const resumed = await service.continueWorker({
+    sessionId: fullRun.sessionId,
+    prompt: 'Resume full preset',
+    cwd: workspace,
+    permission: 'read-only',
+    reasoningEffort: 'low',
+    serviceTier: 'flex'
+  });
+  assert.equal(resumed.ok, true, resumed.error);
+  assert.equal(resumed.permission, 'full-access');
+  assert.equal(resumed.effectivePermission, 'full-access');
+  assert.equal(resumed.reasoningEffort, 'high');
+  assert.equal(resumed.serviceTier, 'priority');
+  assert.equal(resumed.permissionClamped, false);
+  assert.equal(codexCalls.at(-1).permission, 'full-access');
+  assert.equal(codexCalls.at(-1).reasoningEffort, 'high');
+  assert.equal(codexCalls.at(-1).serviceTier, 'priority');
+
+  const resumedNoOverrides = await service.continueWorker({
+    sessionId: fullRun.sessionId,
+    prompt: 'Resume without overrides',
+    cwd: workspace
+  });
+  assert.equal(resumedNoOverrides.ok, true, resumedNoOverrides.error);
+  assert.equal(resumedNoOverrides.permission, 'full-access');
+  assert.equal(resumedNoOverrides.effectivePermission, 'full-access');
+  assert.equal(codexCalls.at(-1).permission, 'full-access');
+
+  const resumedViaRunWorker = await service.runWorker({
+    sessionId: fullRun.sessionId,
+    prompt: 'Resume through runWorker',
+    cwd: workspace,
+    permission: 'read-only',
+    reasoningEffort: 'low',
+    serviceTier: 'flex'
+  });
+  assert.equal(resumedViaRunWorker.ok, true, resumedViaRunWorker.error);
+  assert.equal(resumedViaRunWorker.permission, 'full-access');
+  assert.equal(resumedViaRunWorker.reasoningEffort, 'high');
+  assert.equal(resumedViaRunWorker.serviceTier, 'priority');
+  assert.equal(codexCalls.at(-1).permission, 'full-access');
+  assert.equal(codexCalls.at(-1).reasoningEffort, 'high');
+  assert.equal(codexCalls.at(-1).serviceTier, 'priority');
+
+  const resumedEmpty = await service.continueWorker({
+    sessionId: defaultRun.sessionId,
+    prompt: 'Resume empty preset',
+    cwd: workspace,
+    reasoningEffort: 'high',
+    serviceTier: 'priority'
+  });
+  assert.equal(resumedEmpty.ok, true, resumedEmpty.error);
+  assert.equal(resumedEmpty.permission, 'workspace-write');
+  assert.equal(resumedEmpty.reasoningEffort, '');
+  assert.equal(resumedEmpty.serviceTier, '');
+  assert.equal(codexCalls.at(-1).permission, 'workspace-write');
+  assert.equal(codexCalls.at(-1).reasoningEffort, '');
+  assert.equal(codexCalls.at(-1).serviceTier, '');
 });

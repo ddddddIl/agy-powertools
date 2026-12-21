@@ -437,6 +437,99 @@ test('runClaudeExec rejects workspace-exec on Claude Code < 2.1.259 without spaw
   assert.ok(roArgs[0].includes('--disallowedTools'));
 });
 
+test('runClaudeExec default permission omits permission flags, skips workspace-exec version checks, and omits empty or default model/effort', async () => {
+  for (const model of ['', 'default']) {
+    let probedVersion = false;
+    let seenArgs = null;
+    const res = await runClaudeExec({
+      binPath: '/usr/local/bin/claude',
+      prompt: 'Use local CLI configuration',
+      permission: 'default',
+      permissionCeiling: 'default',
+      model,
+      reasoningEffort: '',
+      execFileFn: async () => {
+        probedVersion = true;
+        throw new Error('version probe must not run for default permission');
+      },
+      spawnFn: (cmd, args, opts) => {
+        seenArgs = args;
+        assert.equal(opts.shell, false);
+        return makeFakeChild({
+          onStdinEnd: (_stdin, child) => {
+            child.stdout.write(`${JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: 'OK', usage: { input_tokens: 1, output_tokens: 1 } })}\n`);
+            child.stdout.end();
+            child.emit('close', 0);
+          }
+        });
+      }
+    });
+    assert.equal(res.text, 'OK');
+    assert.equal(probedVersion, false);
+    for (const flag of [
+      '--permission-mode',
+      '--disallowedTools',
+      '--dangerously-skip-permissions',
+      '--permission-prompts',
+      '--model',
+      '--effort',
+      '--resume'
+    ]) {
+      assert.equal(seenArgs.includes(flag), false, `unexpected ${flag} for model=${JSON.stringify(model)}`);
+    }
+  }
+});
+
+test('runClaudeExec enforces default ceiling strictly and rejects ranked permissions above default', async () => {
+  let spawnCount = 0;
+  const failIfSpawned = () => {
+    spawnCount += 1;
+    throw new Error('Should not spawn Claude worker when permission exceeds ceiling');
+  };
+  for (const [permission, permissionCeiling] of [
+    ['full-access', 'default'],
+    ['workspace-exec', 'default'],
+    ['workspace-write', 'default'],
+    ['default', 'read-only'],
+    ['default', 'workspace-write'],
+    ['full-access', 'workspace-exec']
+  ]) {
+    await assert.rejects(
+      () => runClaudeExec({
+        binPath: '/usr/local/bin/claude',
+        cliVersion: '2.1.336',
+        prompt: 'Blocked permission',
+        permission,
+        permissionCeiling,
+        spawnFn: failIfSpawned
+      }),
+      err => err.code === 'unsupported-permission'
+    );
+  }
+  assert.equal(spawnCount, 0);
+
+  const seenArgs = [];
+  const res = await runClaudeExec({
+    binPath: '/usr/local/bin/claude',
+    cliVersion: '2.1.336',
+    prompt: 'Read only under default ceiling',
+    permission: 'read-only',
+    permissionCeiling: 'default',
+    spawnFn: (cmd, args) => {
+      seenArgs.push(args);
+      return makeFakeChild({
+        onStdinEnd: (_stdin, child) => {
+          child.stdout.write(`${JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: 'OK', usage: { input_tokens: 1, output_tokens: 1 } })}\n`);
+          child.stdout.end();
+          child.emit('close', 0);
+        }
+      });
+    }
+  });
+  assert.equal(res.text, 'OK');
+  assert.ok(seenArgs[0].includes('--disallowedTools'));
+});
+
 test('runClaudeExec isolates stream-json state by (parent_tool_use_id, message.id) across interleaved parent and nested subagent events', async () => {
   const progressSnapshots = [];
   const lines = [
