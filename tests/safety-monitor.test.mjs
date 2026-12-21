@@ -4,6 +4,8 @@ import { appendFile, mkdir, mkdtemp, open, rename, rm, utimes, writeFile } from 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createSafetyMonitor } from '../lib/safety-monitor.mjs';
+import { startNativeIntegration } from '../lib/native-host.mjs';
+import { runInNewContext } from 'node:vm';
 
 const now = +new Date(2026, 11, 3, 17);
 const call2 = 'LLM Monitor sir_flash_lite: Calling LLM (model: MODEL_TIER_FLASH_LITE)';
@@ -191,4 +193,102 @@ test('synthetic request snapshots are immutable and only assign unambiguous trig
   assert.equal(snapshot.events[1].safetyTool, 'matched');
   assert.ok(Object.isFrozen(snapshot) && Object.isFrozen(snapshot.events));
   assert.ok(snapshot.events.every(Object.isFrozen));
+});
+
+
+test('native host skips safety monitor log scans when safetyMonitorEnabled is false', async t => {
+  const home = await mkdtemp(join(tmpdir(), 'agy-safety-host-toggle-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const app = join(home, 'app');
+  const logs = join(app, 'logs');
+  await mkdir(logs, { recursive: true });
+  const logPath = join(logs, 'language_server.log');
+  const date = new Date(Date.now() - 1000);
+  const two = value => String(value).padStart(2, '0');
+  const stamp = `${two(date.getMonth() + 1)}${two(date.getDate())} ${two(date.getHours())}:${two(date.getMinutes())}:${two(date.getSeconds())}.000000`;
+  const line = message => `I${stamp} llm_monitor.go:89] ${message}\n`;
+  await writeFile(logPath, lines(
+    go(stage1('unsupported_tool: example_tool')),
+    line(call2)
+  ));
+  const probe = await open(logPath);
+  const prototype = Object.getPrototypeOf(probe);
+  await probe.close();
+  const realRead = prototype.read;
+  const reads = t.mock.method(prototype, 'read', function (...args) {
+    return realRead.apply(this, args);
+  });
+
+  const dataDir = join(home, 'data');
+  await mkdir(dataDir, { recursive: true });
+  const portFile = join(dataDir, 'DevToolsActivePort');
+  await writeFile(portFile, '54999');
+  const origin = 'https://127.0.0.1:54999';
+  const target = { id: 'hub', type: 'page', url: origin, title: 'Antigravity', webSocketDebuggerUrl: 'ws://127.0.0.1:54999/devtools/page/hub' };
+  t.mock.method(globalThis, 'fetch', async () => ({ json: async () => [target] }));
+  const replies = new Map();
+  let receive;
+  let seq = 0;
+  const settings = { enabled: true, includeCliUsage: false, includeSafetyMonitor: true, safetyMonitorEnabled: true };
+  const host = startNativeIntegration({
+    dataDir,
+    portFile,
+    wsl: false,
+    env: { ANTIGRAVITY_USER_DATA_DIR: app, HOME: home, USERPROFILE: home },
+    settings: { get: () => ({ ...settings }), peek: () => ({ ...settings }) },
+    parseSessionData: () => ({}),
+    onStatus() {},
+    discover: async () => [],
+    titleRenamer: { sync() {}, stop() {}, async pollOnce() { return { ok: true, renamed: 0 }; } },
+    connect: async () => ({
+      socket: { addEventListener() {}, close() {} },
+      onEvent(fn) { receive = fn; },
+      async send(method, params = {}) {
+        if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'frame' } } };
+        if (method === 'Runtime.enable') {
+          await receive({
+            method: 'Runtime.executionContextCreated',
+            params: { context: { id: 1, origin, auxData: { isDefault: true, frameId: 'frame' } } }
+          });
+          return {};
+        }
+        if (method === 'Page.addScriptToEvaluateOnNewDocument') return { identifier: 'script' };
+        if (method === 'Runtime.evaluate' && params.expression.includes('const isHub=')) {
+          return { result: { value: { isHub: true, sshKind: '' } } };
+        }
+        if (method === 'Runtime.evaluate' && params.expression.startsWith('globalThis.__agyPowertoolsReceive?.(')) {
+          runInNewContext(params.expression, {
+            __agyPowertoolsReceive: (id, value) => replies.set(id, JSON.parse(JSON.stringify(value)))
+          });
+        }
+        return { result: { value: false } };
+      }
+    })
+  });
+  t.after(async () => { await host(); });
+  await host.ready;
+  const rpc = async (method, payload = {}) => {
+    const id = ++seq;
+    await receive({
+      method: 'Runtime.bindingCalled',
+      params: { name: '__agyPowertoolsHost', executionContextId: 1, payload: JSON.stringify({ ...payload, id, method }) }
+    });
+    return replies.get(id);
+  };
+
+  const enabled = await rpc('dashboard');
+  assert.ok(enabled.requests.some(r => r.source === 'safety'));
+  assert.ok(reads.mock.callCount() > 0);
+
+  settings.safetyMonitorEnabled = false;
+  await appendFile(logPath, line(call2));
+  reads.mock.resetCalls();
+  const disabled = await rpc('dashboard');
+  assert.equal(disabled.requests.some(r => r.source === 'safety'), false);
+  assert.equal(reads.mock.callCount(), 0);
+
+  settings.safetyMonitorEnabled = true;
+  const reenabled = await rpc('dashboard');
+  assert.ok(reenabled.requests.some(r => r.source === 'safety'));
+  assert.ok(reads.mock.callCount() > 0);
 });
