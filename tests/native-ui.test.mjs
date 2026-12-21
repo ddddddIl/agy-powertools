@@ -6587,11 +6587,13 @@ test('Issues #115/#116: muted & icon-only composer indicators (main + subagent),
   assert.equal(flexRow.children.includes(rootMounts.get('ring')), true, 'main telemetry indicators stay inline inside .agy-composer-footer flex row');
   assert.equal(subFooter.children.includes(rootMounts.get('subagent-composer')), true, 'subagent telemetry indicators stay inline inside subagent footer');
   assert.match(collectText(findById(mainTree, 'agy-context-ring-trigger')), /88%/);
-  assert.match(collectText(findById(mainTree, 'agy-speed-stats-trigger')), /78\.0 tok\/s/);
+  assert.match(collectText(findById(mainTree, 'agy-speed-stats-trigger')), /--:--/);
+  assert.equal(collectText(findById(mainTree, 'agy-speed-stats-trigger')).includes('tok/s'), false);
+  assert.ok(findById(findById(mainTree, 'agy-speed-stats-trigger'), 'agy-cache-ring'));
   assert.match(collectText(findById(subTree, 'agy-subagent-context-ring-trigger')), /96%/);
   assert.match(collectText(findById(subTree, 'agy-subagent-speed-stats-trigger')), /84\.0 tok\/s/);
   assert.equal(findById(mainTree, 'agy-context-ring-trigger').props.style.color, 'var(--warning)');
-  assert.equal(findById(mainTree, 'agy-speed-stats-trigger').props.style.color, 'var(--success)');
+  assert.equal(findById(mainTree, 'agy-speed-stats-trigger').props.style.color, 'var(--muted-foreground)');
   const quotaTrigger = findById(mainTree, 'agy-composer-quota-trigger');
   assert.ok(quotaTrigger);
   assert.equal(quotaTrigger.props['data-window'], 'weekly');
@@ -6601,9 +6603,9 @@ test('Issues #115/#116: muted & icon-only composer indicators (main + subagent),
   assert.equal(findAll(mainTree, n => String(n.props?.className || '').includes('agy-composer-label')).length, 3);
   // Issue #596: whole-number speeds keep one decimal, and every footer label reserves the width of a common reading.
   const labelOf = (tree, id) => findAll(findById(tree, id), n => String(n.props?.className || '').includes('agy-composer-label'))[0];
-  assert.equal(collectText(labelOf(mainTree, 'agy-speed-stats-trigger')).trim(), '78.0 tok/s');
+  assert.equal(collectText(labelOf(mainTree, 'agy-speed-stats-trigger')).trim(), '--:--');
   assert.equal(collectText(labelOf(subTree, 'agy-subagent-speed-stats-trigger')).trim(), '84.0 tok/s');
-  assert.equal(labelOf(mainTree, 'agy-speed-stats-trigger').props['data-agy-reserve'], '999.9 tok/s');
+  assert.equal(labelOf(mainTree, 'agy-speed-stats-trigger').props['data-agy-reserve'], '00:00');
   assert.equal(labelOf(subTree, 'agy-subagent-speed-stats-trigger').props['data-agy-reserve'], '999.9 tok/s');
   assert.equal(labelOf(mainTree, 'agy-context-ring-trigger').props['data-agy-reserve'], '99.9%');
   assert.equal(labelOf(subTree, 'agy-subagent-context-ring-trigger').props['data-agy-reserve'], '99.9%');
@@ -16178,13 +16180,10 @@ test('Composer telemetry polish: <0.1% label, logarithmic SpeedIcon dial, thinki
   const ctxTrigger = findAll(ringTree, n => n.props?.['data-testid'] === 'agy-context-ring-trigger')[0];
   assert.ok(collectText(ctxTrigger).includes('<0.1%'));
 
-  // 2. SpeedIcon needle differentiates high-TPS models (180 tok/s does not saturate at 105 deg)
+  // 2. Main composer trigger renders the cache countdown ring; subagent SpeedIcon needle still differentiates high-TPS models
   const spdTrigger = findAll(ringTree, n => n.props?.['data-testid'] === 'agy-speed-stats-trigger')[0];
-  const needle = findAll(spdTrigger, n => n.type === 'line')[0];
-  const degMatch = String(needle.props.style.transform || '').match(/rotate\((-?\d+)deg\)/);
-  assert.ok(degMatch, 'Expected needle rotation');
-  const deg180 = Number(degMatch[1]);
-  assert.ok(deg180 > 60 && deg180 < 105, `Expected 180 tok/s needle between 60 and 105 deg, got ${deg180}`);
+  assert.ok(findAll(spdTrigger, n => n.props?.['data-testid'] === 'agy-cache-ring')[0]);
+  assert.ok(collectText(spdTrigger).includes('--:--'));
 
   // 3. Thinking token row is indented, shows share %, and explains inclusion in Output without middle dots
   const thinkingRow = findAll(ringTree, n => n.props?.['data-testid'] === 'agy-stats-thinking-row')[0];
@@ -16211,7 +16210,11 @@ test('Composer telemetry polish: <0.1% label, logarithmic SpeedIcon dial, thinki
   const subSpdTrigger = findAll(subTree, n => n.props?.['data-testid'] === 'agy-subagent-speed-stats-trigger')[0];
   assert.ok(collectText(subCtxTrigger).includes('≈6%'));
   assert.ok(collectText(subSpdTrigger).includes('140.0 tok/s'));
-  assert.ok(collectText(spdTrigger).includes('180.0 tok/s'));
+  const subNeedle = findAll(subSpdTrigger, n => n.type === 'line')[0];
+  const subDegMatch = String(subNeedle.props.style.transform || '').match(/rotate\((-?\d+)deg\)/);
+  assert.ok(subDegMatch, 'Expected subagent SpeedIcon needle rotation');
+  const subDeg = Number(subDegMatch[1]);
+  assert.ok(subDeg > 60 && subDeg < 105, `Expected 140 tok/s needle between 60 and 105 deg, got ${subDeg}`);
 
   p.context.__agyPowertools.dispose();
 });
@@ -21178,6 +21181,343 @@ test('Issue #772/#778: ComposerExternalWorkersPill and ComposerWorkingBeam surfa
   const haloMainDone = renderTree(renderedByKind.get('quota-halo:main').tree);
   const beamMainDone = findNodes(haloMainDone, n => n.props?.['data-testid'] === 'agy-composer-working-beam')[0];
   assert.equal(beamMainDone.props['data-active'], 'false');
+
+  p.context.__agyPowertools.dispose();
+});
+
+test('C3 cache guard UI: countdown ring beside context, attribution causes, source pill override/reset, and folded speed stats', async () => {
+  const p = page(true);
+  p.context.location.pathname = '/c/conv-c3';
+  const intervals = [];
+  p.context.setInterval = (fn, ms) => { const entry = { fn, ms, cleared: false }; intervals.push(entry); return intervals.length; };
+  p.context.clearInterval = id => { if (intervals[id - 1]) intervals[id - 1].cleared = true; };
+  let fakeNow = 1_800_000_000_000;
+  p.context.Date = class extends Date {
+    constructor(...args) { if (args.length) super(...args); else super(fakeNow); }
+    static now() { return fakeNow; }
+  };
+  let lastRingEl = null;
+  const flexParent = { children: [], style: {}, append() {}, insertBefore() {} };
+  const card = { dataset: {}, querySelector: () => null };
+  const model = {
+    isConnected: true,
+    parentElement: flexParent,
+    nextSibling: null,
+    textContent: 'Gemini 4 Carbon',
+    closest: sel => (sel === '.surface-composer-card' ? card : null)
+  };
+  p.document.querySelectorAll = sel => (sel === '[data-testid="model-selector-trigger"]' ? [model] : []);
+  p.context.getComputedStyle = () => ({ display: 'flex' });
+  const stateStores = new Map();
+  let activeSlot = 'root';
+  let hookIdx = 0;
+  p.context.React = {
+    createElement: (type, props, ...children) => ({ type, props: props || {}, children: children.flat() }),
+    Fragment: 'fragment',
+    useEffect() {},
+    useId: () => ':r-c3:',
+    useRef: init => ({ current: init }),
+    useState: init => {
+      if (!stateStores.has(activeSlot)) stateStores.set(activeSlot, []);
+      const arr = stateStores.get(activeSlot);
+      const i = hookIdx++;
+      if (!(i in arr)) arr[i] = typeof init === 'function' ? init() : init;
+      return [arr[i], v => { arr[i] = typeof v === 'function' ? v(arr[i]) : v; }];
+    },
+    useSyncExternalStore: (_, getSnap) => getSnap()
+  };
+  p.context.HC = ({ children }) => ({ type: 'HC', props: {}, children });
+  p.context.IC = ({ children }) => ({ type: 'IC', props: {}, children });
+  p.context.JC = props => ({ type: 'JC', props, children: props.children || [] });
+  p.context.Uy = props => ({ type: 'Uy', props, children: props.children || [] });
+  p.context.k0 = props => ({ type: 'k0', props, children: [props.trigger, ...(props.children || [])] });
+  p.context.ReactDOM = {
+    createRoot(mount) {
+      return {
+        render(tree) { if (mount.dataset?.agyPowertoolsRoot === 'ring') lastRingEl = tree; },
+        unmount() {}
+      };
+    }
+  };
+  p.context.__agyNativeAdapter.wrap = el => el;
+  p.context.__agyNativeAdapter.installPage = () => true;
+  p.context.__agyNativeAdapter.composerCascadeId = () => 'conv-c3';
+  p.context.__agyNativeAdapter.executionState = () => ({ conversationId: 'conv-c3', status: 2 });
+  p.context.__agyNativeAdapter.subagents = () => [];
+
+  const sampleState = {
+    conversationId: 'conv-c3',
+    modelName: 'Gemini 4 Carbon',
+    costUsd: 0.05,
+    contextWindow: { usedPercent: 13, usedTokens: 13000, maxTokens: 100000, categories: [] },
+    telemetry: {
+      turnCount: 1, stepCount: 3, totalTokens: 13000, requestCount: 2, errorCount: 0, toolCount: 0,
+      tps: 78, peakTps: 90, latestTps: 80, cacheHitPercent: 70,
+      inputTokens: 1000, cacheReadTokens: 3000, outputTokens: 500, thinkingTokens: 0,
+      modelTimeMs: 1000, toolTimeMs: 0, avgTtftMs: 100
+    },
+    turns: [{ turnNumber: 1, status: 'complete' }],
+    requests: [
+      { id: 'r1', model: 'Gemini 4 Carbon', timestampMs: fakeNow - 300_000, tps: 80, outputTokens: 300 },
+      { id: 'r2', model: 'Gemini 4 Carbon', timestampMs: fakeNow - 78_000, tps: 78, outputTokens: 500 }
+    ],
+    errors: []
+  };
+  const storedSettings = {
+    enabled: true, contextRing: true, speedStats: true, language: 'zh-CN',
+    cacheTtlMinutes: 5, cacheAutoKeepalive: true, cacheAutoKeepaliveMaxCount: 1
+  };
+  p.context.__agyInitialSettings = { ...storedSettings };
+  p.context.__agyPowertoolsHost = raw => {
+    const req = JSON.parse(raw);
+    queueMicrotask(() => {
+      if (req.method === 'settings.get') p.context.__agyPowertoolsReceive(req.id, { ...storedSettings });
+      else if (req.method === 'state') p.context.__agyPowertoolsReceive(req.id, JSON.parse(JSON.stringify(sampleState)));
+      else if (req.method === 'subagents.stats') p.context.__agyPowertoolsReceive(req.id, { items: {} });
+      else p.context.__agyPowertoolsReceive(req.id, { ok: true });
+    });
+  };
+  const fetchCalls = [];
+  const cacheState = {
+    conversationId: 'conv-c3',
+    ttlSec: 300,
+    lastRequestTs: fakeNow - 78_000,
+    override: false,
+    enabled: true,
+    maxCount: 1,
+    roundUsed: 1,
+    totalUsed: 4,
+    global: { enabled: true, maxCount: 1 },
+    attribution: {
+      ttlSec: 300,
+      counts: { ttl_idle_expiry: 1, compaction_or_truncation: 0, model_switch: 0, system_injection: 0, multimodal_media: 0, prefix_drift: 0 },
+      latest: { cause: 'ttl_idle_expiry', at: '2026-12-21T14:22:00.000Z', gapSec: 372, detail: '上一轮间隔 6 分 12 秒，超过当前 5 分钟有效期' },
+      byCauseHint: { ttl_idle_expiry: '上一轮间隔 6 分 12 秒，超过当前 5 分钟有效期' }
+    }
+  };
+  p.context.fetch = async (url, init = {}) => {
+    const target = String(url);
+    fetchCalls.push({ url: target, method: init.method || 'GET', body: init.body ? JSON.parse(init.body) : null });
+    if (target.startsWith('/api/cache-guard/state')) return { ok: true, json: async () => JSON.parse(JSON.stringify(cacheState)) };
+    if (target === '/api/cache-guard/override') return { ok: true, json: async () => ({ ok: true }) };
+    if (target === '/api/cache-guard/reset') return { ok: true, json: async () => ({ ok: true }) };
+    return { ok: false, json: async () => null };
+  };
+
+  vm.runInContext(source, p.context);
+  await new Promise(r => setTimeout(r, 30));
+  await new Promise(r => setTimeout(r, 0));
+
+  const expand = node => {
+    if (!node || typeof node !== 'object') return node;
+    if (Array.isArray(node)) return node.map(expand);
+    if (typeof node.type === 'function') return expand(node.type({ ...(node.props || {}), children: node.children }));
+    return { ...node, children: (Array.isArray(node.children) ? node.children : [node.children]).map(expand) };
+  };
+  const findAll = (node, pred, acc = []) => {
+    if (!node || typeof node !== 'object') return acc;
+    if (Array.isArray(node)) { for (const c of node) findAll(c, pred, acc); return acc; }
+    if (pred(node)) acc.push(node);
+    findAll(node.children, pred, acc);
+    return acc;
+  };
+  const findById = (node, id) => findAll(node, n => n.props?.['data-testid'] === id)[0];
+  const collectText = node => {
+    if (typeof node === 'string' || typeof node === 'number') return String(node);
+    if (!node || typeof node !== 'object') return '';
+    if (Array.isArray(node)) return node.map(collectText).join(' ');
+    return collectText(node.children);
+  };
+  const renderStats = () => { activeSlot = 'stats'; hookIdx = 0; return expand(statsPopup.children[0]); };
+
+  assert.ok(lastRingEl);
+  lastRingEl.type(lastRingEl.props);
+  await new Promise(r => setTimeout(r, 0));
+  await new Promise(r => setTimeout(r, 0));
+  const ringTree = lastRingEl.type(lastRingEl.props);
+  const contextTrigger = findById(ringTree, 'agy-context-ring-trigger');
+  const speedTrigger = findById(ringTree, 'agy-speed-stats-trigger');
+  assert.ok(contextTrigger && speedTrigger);
+  const indicatorGroups = (ringTree.children || []).filter(Boolean);
+  const contextIdx = indicatorGroups.findIndex(c => findAll(c, n => n.props?.['data-testid'] === 'agy-context-ring-trigger').length > 0);
+  const speedIdx = indicatorGroups.findIndex(c => findAll(c, n => n.props?.['data-testid'] === 'agy-speed-stats-trigger').length > 0);
+  assert.ok(contextIdx >= 0 && speedIdx === contextIdx + 1, 'cache status trigger must sit immediately right of the context percentage indicator');
+  assert.ok(collectText(contextTrigger).includes('13%'));
+  assert.ok(collectText(speedTrigger).includes('3:42'));
+  assert.equal(collectText(speedTrigger).includes('tok/s'), false);
+  assert.equal(speedTrigger.props.style.color, 'var(--success)');
+  assert.equal(speedTrigger.props['data-cache-status'], 'ok');
+  const expandedSpeedTrigger = expand(speedTrigger);
+  const cacheRing = findById(expandedSpeedTrigger, 'agy-cache-ring');
+  assert.ok(cacheRing);
+  assert.equal(findAll(cacheRing, n => n.type === 'circle').length, 2);
+
+  const getCalls = () => fetchCalls.filter(c => c.url.startsWith('/api/cache-guard/state'));
+  assert.equal(getCalls().length, 1, 'state should sync once per request/config/conversation signature');
+  assert.equal(getCalls()[0].url, '/api/cache-guard/state?conversationId=conv-c3');
+  assert.equal(getCalls()[0].method, 'GET');
+
+  const statsPopup = findAll(ringTree, n => n.props?.['data-testid'] === 'agy-stats-popup')[0];
+  let statsTree = renderStats();
+  const statsText = collectText(statsTree);
+  assert.ok(statsText.includes('缓存命中'));
+  assert.ok(statsText.includes('70%'));
+
+  const k0Node = findAll(statsTree, n => n.type === 'k0')[0];
+  assert.ok(k0Node);
+  assert.equal(k0Node.props.defaultExpanded, false);
+  const k0Text = collectText(k0Node);
+  for (const label of ['平均速度', '峰值速度', '最近速度']) {
+    assert.ok(k0Text.includes(label), `${label} should be folded into 更多统计`);
+  }
+  const textWithoutK0 = node => {
+    if (typeof node === 'string' || typeof node === 'number') return String(node);
+    if (!node || typeof node !== 'object') return '';
+    if (Array.isArray(node)) return node.map(textWithoutK0).join(' ');
+    if (node.type === 'k0') return '';
+    return textWithoutK0(node.children);
+  };
+  const mainStatsText = textWithoutK0(statsTree);
+  for (const label of ['平均速度', '峰值速度', '最近速度']) {
+    assert.equal(mainStatsText.includes(label), false, `${label} must not remain in the main stats list`);
+  }
+
+  const attribution = findById(statsTree, 'agy-cache-attribution');
+  assert.ok(attribution);
+  const attrText = collectText(attribution);
+  for (const label of ['超时过期', '压缩', '切模型', '系统消息', '图片媒体', '原因未定']) {
+    assert.ok(attrText.includes(label), `missing attribution ${label}`);
+  }
+  const ttlCause = findById(statsTree, 'agy-cache-cause-ttl_idle_expiry');
+  assert.ok(ttlCause);
+  assert.ok(collectText(ttlCause).includes('超时过期 1'));
+  assert.equal(ttlCause.props.style.color, 'var(--warning)');
+  assert.equal(ttlCause.props.title, '上一轮间隔 6 分 12 秒，超过当前 5 分钟有效期');
+  assert.equal(ttlCause.props['data-pt-tip'], ttlCause.props.title);
+  const driftCause = findById(statsTree, 'agy-cache-cause-prefix_drift');
+  assert.ok(driftCause);
+  assert.equal(driftCause.props.style.color, 'var(--muted-foreground)');
+  assert.equal(driftCause.props.style.opacity, 0.6);
+
+  const orderNodes = [];
+  const walkOrder = node => {
+    if (!node || typeof node !== 'object') return;
+    if (Array.isArray(node)) { node.forEach(walkOrder); return; }
+    orderNodes.push(node);
+    walkOrder(node.children);
+  };
+  walkOrder(statsTree);
+  const attrOrder = orderNodes.indexOf(attribution);
+  let cardNode = findById(statsTree, 'agy-cache-card');
+  const cardOrder = orderNodes.indexOf(cardNode);
+  const k0Order = orderNodes.indexOf(k0Node);
+  assert.ok(attrOrder >= 0 && cardOrder > attrOrder && k0Order > cardOrder, 'C3 cache card must sit between attribution and 更多统计');
+
+  let cardText = collectText(cardNode);
+  assert.ok(cardText.includes('缓存 3:42'));
+  assert.ok(cardText.includes('跟随全局'));
+  assert.equal(cardText.includes('已单独设置'), false);
+  assert.ok(cardText.includes('本轮已续 1/1'));
+  assert.ok(cardText.includes('累计续温 4 次'));
+  assert.equal(cardText.includes('手动续温'), false);
+  assert.equal(cardText.includes('有效期'), false);
+  assert.equal(findAll(cardNode, n => n.type === 'select').length, 0);
+  const progressFill = findById(cardNode, 'agy-cache-progress-fill');
+  assert.equal(progressFill.props.style.width, '74%');
+  assert.equal(progressFill.props.style.background, 'var(--success)');
+  const pill = findById(cardNode, 'agy-cache-source-pill');
+  assert.equal(pill.props['aria-expanded'], 'false');
+  assert.equal(pill.props.style.background, 'var(--card)');
+
+  pill.props.onClick();
+  statsTree = renderStats();
+  cardNode = findById(statsTree, 'agy-cache-card');
+  const pillExpanded = findById(cardNode, 'agy-cache-source-pill');
+  assert.equal(pillExpanded.props['aria-expanded'], 'true');
+  const panel = findById(cardNode, 'agy-cache-panel');
+  assert.ok(panel);
+  const switchBtn = findById(cardNode, 'agy-cache-enabled-switch');
+  assert.equal(switchBtn.props['aria-checked'], 'true');
+  const countInput = findById(cardNode, 'agy-cache-max-count');
+  assert.equal(countInput.props.type, 'number');
+  assert.equal(countInput.props.min, 0);
+  assert.equal(countInput.props.max, 99);
+  assert.equal(countInput.props.value, '1');
+  assert.equal(findById(cardNode, 'agy-cache-reset-btn').props.disabled, true);
+  cardText = collectText(cardNode);
+  assert.equal(cardText.includes('手动续温'), false);
+  assert.equal(cardText.includes('有效期'), false);
+
+  switchBtn.props.onClick();
+  await new Promise(r => setTimeout(r, 0));
+  statsTree = renderStats();
+  cardNode = findById(statsTree, 'agy-cache-card');
+  assert.ok(collectText(cardNode).includes('已单独设置'));
+  assert.equal(findById(cardNode, 'agy-cache-source-pill').props.style.background, 'var(--primary)');
+  assert.equal(findById(cardNode, 'agy-cache-enabled-switch').props['aria-checked'], 'false');
+  assert.ok(collectText(cardNode).includes('本轮已续 1/0'));
+  const resetBtn = findById(cardNode, 'agy-cache-reset-btn');
+  assert.equal(resetBtn.props.disabled, false);
+  assert.equal(resetBtn.props.style.color, 'var(--primary)');
+  let overrideCalls = fetchCalls.filter(c => c.url === '/api/cache-guard/override');
+  assert.equal(overrideCalls.length, 1);
+  assert.equal(overrideCalls[0].method, 'POST');
+  assert.deepEqual(overrideCalls[0].body, { conversationId: 'conv-c3', enabled: false, maxCount: 1 });
+
+  const inputAfterSwitch = findById(cardNode, 'agy-cache-max-count');
+  inputAfterSwitch.props.onChange({ target: { value: '3' } });
+  statsTree = renderStats();
+  cardNode = findById(statsTree, 'agy-cache-card');
+  const inputDraft = findById(cardNode, 'agy-cache-max-count');
+  assert.equal(inputDraft.props.value, '3');
+  inputDraft.props.onKeyDown({ key: 'Enter', preventDefault() {} });
+  await new Promise(r => setTimeout(r, 0));
+  overrideCalls = fetchCalls.filter(c => c.url === '/api/cache-guard/override');
+  assert.equal(overrideCalls.length, 2);
+  assert.deepEqual(overrideCalls[1].body, { conversationId: 'conv-c3', enabled: false, maxCount: 3 });
+  statsTree = renderStats();
+  cardNode = findById(statsTree, 'agy-cache-card');
+  assert.equal(findById(cardNode, 'agy-cache-max-count').props.value, '3');
+
+  const inputForClamp = findById(cardNode, 'agy-cache-max-count');
+  inputForClamp.props.onChange({ target: { value: '150' } });
+  statsTree = renderStats();
+  cardNode = findById(statsTree, 'agy-cache-card');
+  const inputClamp = findById(cardNode, 'agy-cache-max-count');
+  inputClamp.props.onBlur();
+  await new Promise(r => setTimeout(r, 0));
+  overrideCalls = fetchCalls.filter(c => c.url === '/api/cache-guard/override');
+  assert.equal(overrideCalls.length, 3);
+  assert.deepEqual(overrideCalls[2].body, { conversationId: 'conv-c3', enabled: false, maxCount: 99 });
+
+  findById(cardNode, 'agy-cache-reset-btn').props.onClick();
+  await new Promise(r => setTimeout(r, 0));
+  const resetCalls = fetchCalls.filter(c => c.url === '/api/cache-guard/reset');
+  assert.equal(resetCalls.length, 1);
+  assert.equal(resetCalls[0].method, 'POST');
+  assert.deepEqual(resetCalls[0].body, { conversationId: 'conv-c3' });
+  statsTree = renderStats();
+  cardNode = findById(statsTree, 'agy-cache-card');
+  assert.ok(collectText(cardNode).includes('跟随全局'));
+  assert.equal(collectText(cardNode).includes('已单独设置'), false);
+  assert.equal(findById(cardNode, 'agy-cache-source-pill').props.style.background, 'var(--card)');
+  assert.equal(findById(cardNode, 'agy-cache-reset-btn').props.disabled, true);
+
+  const ticker = intervals.find(i => i.ms === 1000 && !i.cleared);
+  assert.ok(ticker, 'expected a local 1-second cache countdown ticker');
+  fakeNow += 184_000;
+  ticker.fn();
+  let liveRing = lastRingEl.type(lastRingEl.props);
+  let liveSpeed = findById(liveRing, 'agy-speed-stats-trigger');
+  assert.ok(collectText(liveSpeed).includes('0:38'));
+  assert.equal(liveSpeed.props.style.color, 'var(--warning)');
+  fakeNow += 40_000;
+  ticker.fn();
+  liveRing = lastRingEl.type(lastRingEl.props);
+  liveSpeed = findById(liveRing, 'agy-speed-stats-trigger');
+  assert.ok(collectText(liveSpeed).includes('已过期'));
+  assert.equal(liveSpeed.props.style.color, 'var(--error)');
+  assert.equal(getCalls().length, 1, 'local countdown ticks must not request backend state');
 
   p.context.__agyPowertools.dispose();
 });
