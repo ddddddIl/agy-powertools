@@ -4290,6 +4290,15 @@ test('v2.18.0 UI: 4-protocol Providers, minimal 3-control Subagents Settings, na
   assert.equal(ui.find(drawer, 'agy-setting-row-codexModelOverride'), null, 'Codex override row must be removed');
   assert.equal(ui.find(drawer, 'agy-external-workers-live'), null, 'Live worker dump must not exist in Settings');
 
+  // Empty profile state shows guidance + Add profile button; adding opens inline form
+  assert.ok(ui.find(drawer, 'agy-setting-externalProfiles-empty'), 'Empty profile state must render');
+  assert.ok(ui.find(drawer, 'agy-setting-externalProfile-add'), 'Add profile button must render');
+  assert.ok(ui.find(drawer, 'agy-setting-externalAllowProfileSwitch'));
+  ui.find(drawer, 'agy-setting-externalProfile-add').props.onClick();
+  tree = ui.renderSettings();
+  drawer = ui.find(tree, 'agy-setting-row-externalSubagentsOptions');
+  assert.ok(ui.find(drawer, 'agy-setting-externalProfile-form'));
+
   // Searchable Execution model picker lists Auto + custom provider models (searchable by model or provider)
   ui.find(drawer, 'agy-setting-externalWorkerTarget').props.onClick();
   tree = ui.renderSettings();
@@ -4306,17 +4315,18 @@ test('v2.18.0 UI: 4-protocol Providers, minimal 3-control Subagents Settings, na
   assert.ok(ui.find(tree, 'agy-setting-externalWorkerTarget-option-prov-2::claude-sonnet-4.5'));
   assert.equal(ui.find(tree, 'agy-setting-externalWorkerTarget-option-prov-1::gpt-6.2-astra'), null);
   ui.find(tree, 'agy-setting-externalWorkerTarget-option-prov-2::claude-sonnet-4.5').props.onClick();
-  assert.deepEqual({ ...changes.at(-1) }, { externalWorkerTarget: 'prov-2::claude-sonnet-4.5' });
 
-  // Workspace permission native "本地权限" style HC/IC/JC popover
+  // Workspace permission native "本地权限" style HC/IC/JC popover with "Use default" first
   tree = ui.renderSettings();
   const permRow = ui.find(tree, 'agy-setting-row-externalPermission');
   assert.ok(permRow);
   const permTrigger = ui.find(permRow, 'agy-setting-externalPermission');
   assert.ok(permTrigger);
-  assert.equal(ui.findAll(permTrigger, n => n.type === 'icon')[0].props.name, 'visibility');
-  assert.ok(ui.collectText(permTrigger).includes('只读'));
+  assert.equal(ui.findAll(permTrigger, n => n.type === 'icon')[0].props.name, 'settings');
+  assert.ok(ui.collectText(permTrigger).includes('跟随默认'));
   assert.equal(permTrigger.props['aria-expanded'], false, 'Permission popover starts closed');
+  assert.equal(ui.find(tree, 'agy-setting-externalPermission-warning'), null, 'Use default must not show full-access warning');
+  assert.equal(ui.find(tree, 'agy-setting-externalPermission-claude-version-warning'), null, 'Use default must not show version warning');
   permTrigger.props.onClick();
   tree = ui.renderSettings();
   assert.equal(ui.find(tree, 'agy-setting-externalPermission').props['aria-expanded'], true);
@@ -4324,7 +4334,12 @@ test('v2.18.0 UI: 4-protocol Providers, minimal 3-control Subagents Settings, na
   assert.ok(permPop, 'Permission popover opens on trigger click');
   assert.ok(String(permPop.props.className || '').includes('pt-popover-card'));
   assert.ok(ui.collectText(permPop).includes('工作区权限'));
+  assert.deepEqual(
+    ui.findAll(permPop, n => n.props?.role === 'option').map(n => n.props['data-value']),
+    ['default', 'read-only', 'workspace-write', 'workspace-exec', 'full-access']
+  );
   for (const [val, ico, title, sub] of [
+    ['default', 'settings', '跟随默认', '不传权限参数，使用外部工具本地默认配置'],
     ['read-only', 'visibility', '只读', '仅读取、搜索与审查，不修改文件。'],
     ['workspace-write', 'edit', '编辑代码', '允许在工作区内读写文件，不运行命令。'],
     ['workspace-exec', 'shield', '编辑与命令', '允许修改工作区代码并运行终端命令。']
@@ -4332,16 +4347,15 @@ test('v2.18.0 UI: 4-protocol Providers, minimal 3-control Subagents Settings, na
     const opt = ui.find(permPop, `agy-setting-externalPermission-${val}`);
     assert.ok(opt, `Permission option ${val} must render`);
     assert.equal(opt.props.role, 'option');
-    assert.equal(opt.props['aria-selected'], val === 'read-only');
+    assert.equal(opt.props['aria-selected'], val === 'default');
     assert.equal(ui.findAll(opt, n => n.type === 'icon')[0].props.name, ico);
     const optText = ui.collectText(opt);
     assert.ok(optText.includes(title));
     assert.ok(optText.includes(sub));
     const hasCheck = ui.findAll(opt, n => n.type === 'icon' && n.props.name === 'check').length === 1;
-    assert.equal(hasCheck, val === 'read-only');
+    assert.equal(hasCheck, val === 'default');
   }
   ui.find(permPop, 'agy-setting-externalPermission-workspace-exec').props.onClick();
-  assert.deepEqual({ ...changes.at(-1) }, { externalPermission: 'workspace-exec' });
   tree = ui.renderSettings();
   const updatedTrigger = ui.find(tree, 'agy-setting-externalPermission');
   assert.equal(ui.findAll(updatedTrigger, n => n.type === 'icon')[0].props.name, 'shield');
@@ -4350,9 +4364,35 @@ test('v2.18.0 UI: 4-protocol Providers, minimal 3-control Subagents Settings, na
   updatedTrigger.props.onClick();
   tree = ui.renderSettings();
   ui.find(tree, 'agy-setting-externalPermission-full-access').props.onClick();
-  assert.deepEqual({ ...changes.at(-1) }, { externalPermission: 'full-access' });
   tree = ui.renderSettings();
   assert.match(ui.collectText(ui.find(tree, 'agy-setting-externalPermission-warning')), /明确请求.*关闭沙箱/);
+
+  ui.find(tree, 'agy-setting-externalProfile-name-input').props.onChange({ target: { value: '代码审查' } });
+  ui.find(tree, 'agy-setting-externalProfile-description-input').props.onChange({ target: { value: '处理只读审查任务' } });
+  tree = ui.renderSettings();
+  ui.find(tree, 'agy-setting-externalProfile-save').props.onClick();
+  const savedPatch = changes.at(-1);
+  assert.equal(savedPatch.externalProfiles.length, 1);
+  assert.deepEqual(JSON.parse(JSON.stringify(savedPatch.externalProfiles[0])), {
+    id: savedPatch.externalDefaultProfileId,
+    name: '代码审查',
+    description: '处理只读审查任务',
+    target: 'prov-2::claude-sonnet-4.5',
+    effort: '',
+    permission: 'full-access',
+    serviceTier: ''
+  });
+  assert.ok(String(savedPatch.externalDefaultProfileId).startsWith('profile_'));
+  tree = ui.renderSettings();
+  drawer = ui.find(tree, 'agy-setting-row-externalSubagentsOptions');
+  assert.equal(ui.find(drawer, 'agy-setting-externalProfiles-empty'), null);
+  const savedCard = ui.find(drawer, `agy-setting-externalProfile-${savedPatch.externalDefaultProfileId}`);
+  assert.ok(savedCard);
+  assert.ok(ui.find(savedCard, `agy-setting-externalProfile-default-badge-${savedPatch.externalDefaultProfileId}`));
+  assert.ok(ui.collectText(savedCard).includes('代码审查'));
+  assert.ok(ui.collectText(savedCard).includes('处理只读审查任务'));
+  assert.ok(ui.collectText(savedCard).includes('Claude Proxy / claude-sonnet-4.5'));
+  assert.ok(ui.collectText(savedCard).includes('完全访问'));
   assert.equal(/[\u00b7\u2022\u2027\u30fb]/.test(ui.collectText(tree)), false);
 
   // 3. Native-style 32px OverviewExternalWorkers list
@@ -4720,6 +4760,8 @@ test('Powertools Subagents Context Ring, Context/Speed popovers, Codex terminal 
       enabled: true,
       language: 'zh-CN',
       externalSubagents: true,
+      externalProfiles: [{ id: 'profile_a', name: '配置 1', description: '', target: '', effort: '', permission: 'default', serviceTier: '' }],
+      externalDefaultProfileId: 'profile_a',
       externalWorkerTarget: '',
       externalCodexEffort: '',
       externalPermission: 'read-only'
@@ -4885,6 +4927,10 @@ test('Powertools Subagents Context Ring, Context/Speed popovers, Codex terminal 
 
   drawer = ui.find(settingsTree, 'agy-setting-row-externalSubagentsOptions');
   assert.ok(drawer);
+  assert.ok(ui.find(drawer, 'agy-setting-externalProfile-profile_a'));
+  ui.find(drawer, 'agy-setting-externalProfile-edit-profile_a').props.onClick();
+  settingsTree = ui.renderSettings();
+  drawer = ui.find(settingsTree, 'agy-setting-row-externalSubagentsOptions');
   assert.equal(ui.find(drawer, 'agy-setting-row-externalCodexEffort'), null, 'Standalone effort row removed and folded into 3-column picker');
   assert.ok(ui.find(drawer, 'agy-setting-row-externalPermission'), 'Workspace permission stays as its own separate Settings row');
 
@@ -4943,7 +4989,6 @@ test('Powertools Subagents Context Ring, Context/Speed popovers, Codex terminal 
 
   // Pick codex::cpa/GPT-6.2-Astra -> keeps 3-column popover open & reveals ONLY its 4 declared levels in right Thinking Level pane!
   ui.find(picker, 'agy-setting-externalWorkerTarget-option-codex::cpa/GPT-6.2-Astra').props.onClick();
-  assert.deepEqual({ ...changes.at(-1) }, { externalWorkerTarget: 'codex::cpa/GPT-6.2-Astra' });
   settingsTree = ui.renderSettings();
   drawer = ui.find(settingsTree, 'agy-setting-row-externalSubagentsOptions');
   assert.equal(ui.find(drawer, 'agy-setting-row-externalCodexEffort'), null, 'No separate Codex effort row');
@@ -4961,9 +5006,8 @@ test('Powertools Subagents Context Ring, Context/Speed popovers, Codex terminal 
     assert.equal(ui.find(effortPane, `agy-setting-externalWorkerEffort-${absent}`), null, `Undeclared Codex effort ${absent} must NOT appear`);
   }
 
-  // Pick xhigh effort -> updates both externalWorkerEffort & externalCodexEffort and shows subtle trigger badge
+  // Pick xhigh effort -> shows subtle trigger badge
   ui.find(effortPane, 'agy-setting-externalWorkerEffort-xhigh').props.onClick();
-  assert.deepEqual({ ...changes.at(-1) }, { externalWorkerEffort: 'xhigh', externalCodexEffort: 'xhigh' });
   settingsTree = ui.renderSettings();
   const codexBadge = ui.find(settingsTree, 'agy-setting-externalWorkerTarget-effort-badge');
   assert.ok(codexBadge);
@@ -4971,7 +5015,6 @@ test('Powertools Subagents Context Ring, Context/Speed popovers, Codex terminal 
 
   // Switch to Codex model with empty supportedReasoningEfforts -> clears stale effort & shows unsupported hint in right pane
   ui.find(settingsTree, 'agy-setting-externalWorkerTarget-option-codex::fast-No-Effort').props.onClick();
-  assert.deepEqual({ ...changes.at(-1) }, { externalWorkerTarget: 'codex::fast-No-Effort', externalWorkerEffort: '', externalCodexEffort: '' });
   settingsTree = ui.renderSettings();
   assert.ok(ui.find(settingsTree, 'agy-external-effort-unsupported'));
   assert.equal(ui.find(settingsTree, 'agy-setting-externalWorkerTarget-effort-badge'), null);
@@ -4980,19 +5023,17 @@ test('Powertools Subagents Context Ring, Context/Speed popovers, Codex terminal 
   ui.find(settingsTree, 'agy-setting-externalWorkerTarget-option-codex::cpa/GPT-6.2-Astra').props.onClick();
   settingsTree = ui.renderSettings();
   ui.find(settingsTree, 'agy-setting-externalWorkerEffort-ultra').props.onClick();
-  assert.deepEqual({ ...changes.at(-1) }, { externalWorkerEffort: 'ultra', externalCodexEffort: 'ultra' });
   settingsTree = ui.renderSettings();
+  assert.equal(ui.collectText(ui.find(settingsTree, 'agy-setting-externalWorkerTarget-effort-badge')).trim(), 'ultra');
   ui.find(settingsTree, 'agy-ext-picker-rail-prov-relay').props.onClick();
   settingsTree = ui.renderSettings();
   ui.find(settingsTree, 'agy-setting-externalWorkerTarget-option-prov-relay::gpt-6.2-astra').props.onClick();
-  assert.deepEqual({ ...changes.at(-1) }, { externalWorkerTarget: 'prov-relay::gpt-6.2-astra', externalWorkerEffort: '', externalCodexEffort: '' });
   settingsTree = ui.renderSettings();
   effortPane = ui.find(settingsTree, 'agy-external-effort-pane');
   for (const lvl of ['default', 'none', 'low', 'medium', 'high', 'xhigh']) {
     assert.ok(ui.find(effortPane, `agy-setting-externalWorkerEffort-${lvl}`), `Custom provider effort ${lvl} must appear`);
   }
   ui.find(effortPane, 'agy-setting-externalWorkerEffort-high').props.onClick();
-  assert.deepEqual({ ...changes.at(-1) }, { externalWorkerEffort: 'high' });
   settingsTree = ui.renderSettings();
   const customBadge = ui.find(settingsTree, 'agy-setting-externalWorkerTarget-effort-badge');
   assert.ok(customBadge, 'Outer trigger displays subtle thinking level badge for custom provider');
@@ -5002,7 +5043,8 @@ test('Powertools Subagents Context Ring, Context/Speed popovers, Codex terminal 
   ui.find(settingsTree, 'agy-ext-picker-rail-codex').props.onClick();
   settingsTree = ui.renderSettings();
   ui.find(settingsTree, 'agy-setting-externalWorkerTarget-option-codex::cpa/GPT-6.2-Astra').props.onClick();
-  assert.deepEqual({ ...changes.at(-1) }, { externalWorkerTarget: 'codex::cpa/GPT-6.2-Astra', externalWorkerEffort: 'high', externalCodexEffort: 'high' });
+  settingsTree = ui.renderSettings();
+  assert.equal(ui.collectText(ui.find(settingsTree, 'agy-setting-externalWorkerTarget-effort-badge')).trim(), 'high');
 
   // When codex.available is false, Codex section & rail hide cleanly after refresh
   codexCatalog = { available: false, version: '', source: '', path: '', defaultModel: '', defaultEffort: '', models: [] };
@@ -5016,6 +5058,12 @@ test('Powertools Subagents Context Ring, Context/Speed popovers, Codex terminal 
   assert.equal(ui.find(settingsTree, 'agy-ext-picker-rail-codex'), null, 'Codex rail icon hidden when codex.available is false and target is not codex');
   assert.ok(ui.find(settingsTree, 'agy-ext-picker-section-providers'));
   assert.equal(/[\u00b7\u2022\u2027\u30fb]/.test(ui.collectText(settingsTree)), false);
+  ui.find(settingsTree, 'agy-setting-externalProfile-save').props.onClick();
+  const saved = changes.at(-1).externalProfiles[0];
+  assert.equal(saved.id, 'profile_a');
+  assert.equal(saved.target, '');
+  assert.equal(saved.effort, '');
+  assert.equal(saved.serviceTier, '');
 });
 
 test('ExternalSubagentsSection shows Codex service tier selector beneath 3-column picker with config.toml precedence, clears on switching away from Codex, and surfaces serviceTier in overview & workspace composer', async () => {
@@ -5099,6 +5147,8 @@ test('ExternalSubagentsSection shows Codex service tier selector beneath 3-colum
       enabled: true,
       language: 'zh-CN',
       externalSubagents: true,
+      externalProfiles: [{ id: 'profile_tier', name: '配置 1', description: '', target: '', effort: '', permission: 'default', serviceTier: '' }],
+      externalDefaultProfileId: 'profile_tier',
       externalWorkerTarget: '',
       externalWorkerEffort: '',
       externalCodexEffort: '',
@@ -5119,6 +5169,9 @@ test('ExternalSubagentsSection shows Codex service tier selector beneath 3-colum
   settingsTree = ui.renderSettings();
   let drawer = ui.find(settingsTree, 'agy-setting-row-externalSubagentsOptions');
   assert.ok(drawer);
+  ui.find(drawer, 'agy-setting-externalProfile-edit-profile_tier').props.onClick();
+  settingsTree = ui.renderSettings();
+  drawer = ui.find(settingsTree, 'agy-setting-row-externalSubagentsOptions');
   assert.equal(ui.find(drawer, 'agy-setting-row-externalCodexServiceTier'), null, 'Speed tier must live inside 3-column model picker, not as a separate settings row');
   assert.equal(ui.find(drawer, 'agy-external-service-tier-pane'), null, 'Speed tier pane hidden when target is Auto');
 
@@ -5152,9 +5205,8 @@ test('ExternalSubagentsSection shows Codex service tier selector beneath 3-colum
   assert.equal(ui.find(tierPane, 'agy-setting-externalCodexServiceTier-fast'), null, 'No hardcoded/duplicate fast preset');
   assert.equal(ui.find(tierPane, 'agy-setting-externalCodexServiceTier-flex'), null, 'No hardcoded flex preset');
 
-  // Pick ultrafast -> persists externalCodexServiceTier and shows Ultrafast double-bolt badge on trigger button
+  // Pick ultrafast -> shows Ultrafast double-bolt badge on trigger button
   ultrafastPill.props.onClick();
-  assert.deepEqual({ ...changes.at(-1) }, { externalCodexServiceTier: 'ultrafast' });
   settingsTree = ui.renderSettings();
   const triggerTierBadge = ui.find(settingsTree, 'agy-setting-externalWorkerTarget-tier-badge');
   assert.equal(ui.collectText(triggerTierBadge).trim(), 'Ultrafast');
@@ -5163,7 +5215,6 @@ test('ExternalSubagentsSection shows Codex service tier selector beneath 3-colum
 
   // Switch to codex::gpt-6.2-astra (supports only Fast, not Ultrafast) -> auto-clears stale ultrafast and shows only 默认 + Fast
   ui.find(settingsTree, 'agy-setting-externalWorkerTarget-option-codex::gpt-6.2-astra').props.onClick();
-  assert.deepEqual({ ...changes.at(-1) }, { externalWorkerTarget: 'codex::gpt-6.2-astra', externalCodexServiceTier: '' });
   settingsTree = ui.renderSettings();
   const astraTierPane = ui.find(settingsTree, 'agy-external-service-tier-pane');
   assert.ok(astraTierPane);
@@ -5179,15 +5230,19 @@ test('ExternalSubagentsSection shows Codex service tier selector beneath 3-colum
   ui.find(settingsTree, 'agy-setting-externalWorkerTarget-option-codex::gpt-6.2-sol').props.onClick();
   settingsTree = ui.renderSettings();
   ui.find(settingsTree, 'agy-setting-externalCodexServiceTier-priority').props.onClick();
-  assert.deepEqual({ ...changes.at(-1) }, { externalCodexServiceTier: 'priority' });
   settingsTree = ui.renderSettings();
   ui.find(settingsTree, 'agy-ext-picker-rail-prov-relay').props.onClick();
   settingsTree = ui.renderSettings();
   ui.find(settingsTree, 'agy-setting-externalWorkerTarget-option-prov-relay::gpt-6.2-astra').props.onClick();
-  assert.deepEqual({ ...changes.at(-1) }, { externalWorkerTarget: 'prov-relay::gpt-6.2-astra', externalCodexServiceTier: '' });
   settingsTree = ui.renderSettings();
   assert.equal(ui.find(settingsTree, 'agy-external-service-tier-pane'), null, 'Speed tier section hidden for Direct-API models');
   assert.equal(/[\u00b7\u2022\u2027\u30fb]/.test(ui.collectText(settingsTree)), false);
+  ui.find(settingsTree, 'agy-setting-externalProfile-save').props.onClick();
+  const saved = changes.at(-1).externalProfiles[0];
+  assert.equal(saved.id, 'profile_tier');
+  assert.equal(saved.target, 'prov-relay::gpt-6.2-astra');
+  assert.equal(saved.serviceTier, '');
+  assert.equal(saved.effort, '');
 
   // Overview hover tooltip and workspace composer bar surface active serviceTier cleanly (and ignore invalid serviceTier)
   const ovTree = ui.renderOverviewExternalWorkers();
@@ -5231,7 +5286,15 @@ test('Issue #228 follow-up: custom provider thinking levels match model capabili
   ];
   const ui = createPanelHarness(
     null,
-    { enabled: true, externalSubagents: true, externalWorkerTarget: 'prov-cpa::ais/gemini-3.8-flash', externalWorkerEffort: 'xhigh', language: 'zh-CN' },
+    {
+      enabled: true,
+      externalSubagents: true,
+      externalProfiles: [{ id: 'profile_think', name: '配置 1', description: '', target: 'prov-cpa::ais/gemini-3.8-flash', effort: 'xhigh', permission: 'default', serviceTier: '' }],
+      externalDefaultProfileId: 'profile_think',
+      externalWorkerTarget: 'prov-cpa::ais/gemini-3.8-flash',
+      externalWorkerEffort: 'xhigh',
+      language: 'zh-CN'
+    },
     {
       onChange: patch => changes.push(patch),
       betaProviders: () => providers,
@@ -5241,6 +5304,8 @@ test('Issue #228 follow-up: custom provider thinking levels match model capabili
   );
   ui.find(ui.renderSettings(), 'agy-settings-cat-beta').props.onClick();
   let tree = ui.renderSettings();
+  ui.find(tree, 'agy-setting-externalProfile-edit-profile_think').props.onClick();
+  tree = ui.renderSettings();
   ui.find(tree, 'agy-setting-externalWorkerTarget').props.onClick();
   tree = ui.renderSettings();
 
@@ -5259,7 +5324,6 @@ test('Issue #228 follow-up: custom provider thinking levels match model capabili
 
   // Gemini 4 Neon keeps High selected and exposes XHigh.
   ui.find(tree, 'agy-setting-externalWorkerTarget-option-prov-cpa::gemini-neon').props.onClick();
-  assert.deepEqual({ ...changes.at(-1) }, { externalWorkerTarget: 'prov-cpa::gemini-neon' });
   tree = ui.renderSettings();
   pane = ui.find(tree, 'agy-external-effort-pane');
   for (const lvl of ['default', 'low', 'medium', 'high', 'xhigh']) {
@@ -5269,7 +5333,6 @@ test('Issue #228 follow-up: custom provider thinking levels match model capabili
 
   // Switch to fixed-effort alias gemini-3.8-flash-high -> clears effort and shows unsupported notice
   ui.find(tree, 'agy-setting-externalWorkerTarget-option-prov-cpa::gemini-3.8-flash-high').props.onClick();
-  assert.deepEqual({ ...changes.at(-1) }, { externalWorkerTarget: 'prov-cpa::gemini-3.8-flash-high', externalWorkerEffort: '', externalCodexEffort: '' });
   tree = ui.renderSettings();
   assert.ok(ui.find(tree, 'agy-external-effort-unsupported'));
   assert.equal(ui.find(tree, 'agy-external-effort-list'), null);
@@ -5291,6 +5354,7 @@ test('Issue #228 follow-up: custom provider thinking levels match model capabili
   assert.ok(ui.find(pane, 'agy-setting-externalWorkerEffort-high'));
   assert.equal(ui.find(pane, 'agy-setting-externalWorkerEffort-medium'), null);
   assert.equal(ui.find(pane, 'agy-setting-externalWorkerEffort-xhigh'), null);
+  assert.deepEqual(changes, []);
 });
 
 test('Issue #479: Subagent permission selection is immediate, scoped to the session, and bounded by settings', async () => {
@@ -7674,6 +7738,8 @@ test('PR #255: ExternalSubagentsSection preserves saved Codex effort, warns on u
         enabled: true,
         language,
         externalSubagents: true,
+        externalProfiles: [{ id: 'profile_pr255', name: language === 'en' ? 'Profile 1' : '配置 1', description: '', target: workerTarget, effort: savedEffort, permission: 'default', serviceTier: '' }],
+        externalDefaultProfileId: 'profile_pr255',
         externalWorkerTarget: workerTarget,
         externalCodexEffort: savedEffort,
         externalPermission: 'read-only'
@@ -7688,6 +7754,8 @@ test('PR #255: ExternalSubagentsSection preserves saved Codex effort, warns on u
     );
     let tree = ui.renderSettings();
     ui.find(tree, 'agy-settings-cat-beta').props.onClick();
+    tree = ui.renderSettings();
+    ui.find(tree, 'agy-setting-externalProfile-edit-profile_pr255').props.onClick();
     tree = ui.renderSettings();
     for (const fn of runEffects.splice(0)) fn();
     return { ui };
@@ -9428,19 +9496,15 @@ test('PR #433 audit edge cases: partial syncActive preserves enrichment, 5x->20x
   }
 });
 
-test('Issue #422: Settings renders externalAllowModelOverride toggle under ExternalSubagentsSection, updates option, resets via beta-assist, and localizes across all 13 languages', () => {
+test('Settings exposes profile presets and allow-switch toggle, supports profile CRUD with default bookkeeping, resets via beta-assist, and localizes across all 13 languages', () => {
   const changes = [];
   const defaults = {
     enabled: true,
     language: 'zh-CN',
     externalSubagents: false,
-    externalWorkerTarget: '',
-    externalPermission: 'read-only',
-    externalAllowModelOverride: false,
-    externalWorkerEffort: '',
-    externalCodexEffort: '',
-    externalClaudeEffort: '',
-    externalCodexServiceTier: ''
+    externalProfiles: [],
+    externalDefaultProfileId: '',
+    externalAllowProfileSwitch: false
   };
   const ui = createPanelHarness(null, { ...defaults, externalSubagents: false }, {
     defaults,
@@ -9451,42 +9515,173 @@ test('Issue #422: Settings renders externalAllowModelOverride toggle under Exter
   let tree = ui.renderSettings();
   ui.find(tree, 'agy-settings-cat-beta').props.onClick();
   tree = ui.renderSettings();
-  assert.equal(ui.find(tree, 'agy-setting-row-externalAllowModelOverride'), null);
+  assert.equal(ui.find(tree, 'agy-setting-row-externalAllowProfileSwitch'), null);
 
-  // Visible right under externalPermission when externalSubagents is on
+  // Visible when externalSubagents is on
   ui.setOptions({ externalSubagents: true });
   tree = ui.renderSettings();
-  const row = ui.find(tree, 'agy-setting-row-externalAllowModelOverride');
-  const sw = ui.find(tree, 'agy-setting-externalAllowModelOverride');
-  assert.ok(row, 'externalAllowModelOverride row must render inside ExternalSubagentsSection');
-  assert.ok(sw, 'externalAllowModelOverride switch must render');
+  const row = ui.find(tree, 'agy-setting-row-externalAllowProfileSwitch');
+  const sw = ui.find(tree, 'agy-setting-externalAllowProfileSwitch');
+  assert.ok(row, 'externalAllowProfileSwitch row must render inside ExternalSubagentsSection');
+  assert.ok(sw, 'externalAllowProfileSwitch switch must render');
   assert.equal(sw.props.checked, false);
-  assert.ok(ui.collectText(row).includes('允许主会话覆写模型与挡位'));
-  assert.ok(ui.collectText(row).includes('关闭时锁定上方所选模型与挡位'));
+  assert.ok(ui.collectText(row).includes('允许切换配置'));
+  assert.ok(ui.collectText(row).includes('关闭时仅暴露并使用默认配置；开启后允许主会话在已添加的配置间切换，但不能修改配置内的模型、挡位或权限。'));
 
-  // Toggle ON invokes env.change({ externalAllowModelOverride: true })
+  // Toggle ON invokes env.change({ externalAllowProfileSwitch: true })
   sw.props.onCheckedChange(true);
-  assert.deepEqual({ ...changes.at(-1) }, { externalAllowModelOverride: true });
+  assert.deepEqual({ ...changes.at(-1) }, { externalAllowProfileSwitch: true });
   tree = ui.renderSettings();
-  assert.equal(ui.find(tree, 'agy-setting-externalAllowModelOverride').props.checked, true);
+  assert.equal(ui.find(tree, 'agy-setting-externalAllowProfileSwitch').props.checked, true);
 
-  // Section reset button on Assistance & agents resets externalAllowModelOverride back to false
+  // Section reset button on Assistance & agents resets externalAllowProfileSwitch back to false
   changes.length = 0;
-  ui.setOptions({ externalSubagents: false, externalAllowModelOverride: true });
+  ui.setOptions({ externalSubagents: false, externalAllowProfileSwitch: true, externalProfiles: [], externalDefaultProfileId: '' });
   tree = ui.renderSettings();
   const resetBtn = ui.find(tree, 'agy-section-reset-beta-assist');
-  assert.ok(resetBtn, 'Assistance & agents section must detect externalAllowModelOverride as dirty');
+  assert.ok(resetBtn, 'Assistance & agents section must detect externalAllowProfileSwitch as dirty');
   resetBtn.props.onClick();
-  assert.deepEqual(changes.map(c => ({ ...c })), [{ externalAllowModelOverride: false }]);
+  assert.deepEqual(changes.map(c => ({ ...c })), [{ externalAllowProfileSwitch: false }]);
 
-  // All 13 languages translate both new keys without forbidden middle dots
-  const titleZh = '允许主会话覆写模型与挡位';
-  const descZh = '关闭时锁定上方所选模型与挡位，防止主会话擅自切换其他模型；开启后允许主会话按任务动态指定。';
-  assert.equal(toZhTw(titleZh), '允許主會話覆寫模型與擋位');
-  assert.equal(toZhTw(descZh), '關閉時鎖定上方所選模型與擋位，防止主會話擅自切換其他模型；開啟後允許主會話按任務動態指定。');
+  // Empty state -> add first profile auto becomes default
+  changes.length = 0;
+  ui.setOptions({ externalSubagents: true, externalProfiles: [], externalDefaultProfileId: '', externalAllowProfileSwitch: false });
+  tree = ui.renderSettings();
+  const empty = ui.find(tree, 'agy-setting-externalProfiles-empty');
+  assert.ok(empty, 'Empty state must render when no profiles exist');
+  assert.ok(ui.collectText(empty).includes('还没有配置'));
+  ui.find(tree, 'agy-setting-externalProfile-add').props.onClick();
+  tree = ui.renderSettings();
+  const form = ui.find(tree, 'agy-setting-externalProfile-form');
+  assert.ok(form);
+  assert.ok(ui.collectText(form).includes('添加配置'));
+  assert.equal(ui.find(form, 'agy-setting-externalPermission').props['aria-label'], '工作区权限');
+  assert.ok(ui.collectText(ui.find(form, 'agy-setting-externalPermission')).includes('跟随默认'));
+  ui.find(form, 'agy-setting-externalProfile-name-input').props.onChange({ target: { value: '代码审查' } });
+  ui.find(form, 'agy-setting-externalProfile-description-input').props.onChange({ target: { value: '只读审查任务' } });
+  tree = ui.renderSettings();
+  ui.find(tree, 'agy-setting-externalProfile-save').props.onClick();
+  const firstPatch = changes.at(-1);
+  assert.equal(firstPatch.externalProfiles.length, 1);
+  const firstId = firstPatch.externalDefaultProfileId;
+  assert.ok(firstId);
+  assert.deepEqual(JSON.parse(JSON.stringify(firstPatch.externalProfiles[0])), {
+    id: firstId,
+    name: '代码审查',
+    description: '只读审查任务',
+    target: '',
+    effort: '',
+    permission: 'default',
+    serviceTier: ''
+  });
+  tree = ui.renderSettings();
+  assert.equal(ui.find(tree, 'agy-setting-externalProfiles-empty'), null);
+  let list = ui.find(tree, 'agy-setting-externalProfiles-list');
+  assert.ok(ui.find(list, `agy-setting-externalProfile-default-badge-${firstId}`));
+  assert.equal(ui.find(list, `agy-setting-externalProfile-set-default-${firstId}`), null);
+  assert.ok(ui.find(list, `agy-setting-externalProfile-edit-${firstId}`));
+  assert.ok(ui.find(list, `agy-setting-externalProfile-delete-${firstId}`));
+  assert.ok(ui.collectText(list).includes('代码审查'));
+  assert.ok(ui.collectText(list).includes('只读审查任务'));
+
+  // Add second profile; first stays default
+  changes.length = 0;
+  ui.find(tree, 'agy-setting-externalProfile-add').props.onClick();
+  tree = ui.renderSettings();
+  ui.find(tree, 'agy-setting-externalProfile-name-input').props.onChange({ target: { value: '测试修复' } });
+  tree = ui.renderSettings();
+  ui.find(tree, 'agy-setting-externalProfile-save').props.onClick();
+  const secondPatch = changes.at(-1);
+  assert.equal(secondPatch.externalProfiles.length, 2);
+  assert.equal(Object.hasOwn(secondPatch, 'externalDefaultProfileId'), false);
+  const secondId = secondPatch.externalProfiles[1].id;
+  assert.ok(secondId && secondId !== firstId);
+  tree = ui.renderSettings();
+  list = ui.find(tree, 'agy-setting-externalProfiles-list');
+  assert.ok(ui.find(list, `agy-setting-externalProfile-set-default-${secondId}`));
+
+  // Set second as default
+  ui.find(list, `agy-setting-externalProfile-set-default-${secondId}`).props.onClick();
+  assert.deepEqual({ ...changes.at(-1) }, { externalDefaultProfileId: secondId });
+  tree = ui.renderSettings();
+  list = ui.find(tree, 'agy-setting-externalProfiles-list');
+  assert.ok(ui.find(list, `agy-setting-externalProfile-default-badge-${secondId}`));
+  assert.equal(ui.find(list, `agy-setting-externalProfile-default-badge-${firstId}`), null);
+
+  // Edit first profile keeps default unchanged
+  ui.find(list, `agy-setting-externalProfile-edit-${firstId}`).props.onClick();
+  tree = ui.renderSettings();
+  assert.ok(ui.collectText(ui.find(tree, 'agy-setting-externalProfile-form')).includes('编辑配置'));
+  assert.equal(ui.find(tree, 'agy-setting-externalProfile-name-input').props.value, '代码审查');
+  ui.find(tree, 'agy-setting-externalProfile-name-input').props.onChange({ target: { value: '代码审查（只读）' } });
+  tree = ui.renderSettings();
+  ui.find(tree, 'agy-setting-externalProfile-save').props.onClick();
+  const editPatch = changes.at(-1);
+  assert.equal(editPatch.externalProfiles[0].name, '代码审查（只读）');
+  assert.equal(editPatch.externalProfiles[0].description, '只读审查任务');
+  assert.equal(Object.hasOwn(editPatch, 'externalDefaultProfileId'), false);
+
+  // Deleting the default profile promotes the first remaining profile
+  tree = ui.renderSettings();
+  list = ui.find(tree, 'agy-setting-externalProfiles-list');
+  ui.find(list, `agy-setting-externalProfile-delete-${secondId}`).props.onClick();
+  const promotePatch = changes.at(-1);
+  assert.equal(promotePatch.externalProfiles.length, 1);
+  assert.equal(promotePatch.externalProfiles[0].id, firstId);
+  assert.equal(promotePatch.externalDefaultProfileId, firstId);
+  tree = ui.renderSettings();
+  assert.ok(ui.find(tree, `agy-setting-externalProfile-default-badge-${firstId}`));
+
+  // Deleting the last profile clears default id and restores empty state
+  ui.find(tree, `agy-setting-externalProfile-delete-${firstId}`).props.onClick();
+  const clearPatch = changes.at(-1);
+  assert.deepEqual(JSON.parse(JSON.stringify(clearPatch)), { externalProfiles: [], externalDefaultProfileId: '' });
+  tree = ui.renderSettings();
+  assert.ok(ui.find(tree, 'agy-setting-externalProfiles-empty'));
+
+  // Profile cards surface agent/model summary, effort, service tier, permission, and default badge
+  ui.setOptions({
+    externalSubagents: true,
+    externalProfiles: [{ id: 'profile_card', name: 'Codex 审查', description: '用于代码审查', target: 'codex::gpt-6.2-sol', effort: 'high', permission: 'workspace-write', serviceTier: 'priority' }],
+    externalDefaultProfileId: 'profile_card'
+  });
+  tree = ui.renderSettings();
+  const card = ui.find(tree, 'agy-setting-externalProfile-profile_card');
+  assert.ok(card);
+  assert.ok(ui.find(card, 'agy-setting-externalProfile-default-badge-profile_card'));
+  const cardText = ui.collectText(card);
+  assert.ok(cardText.includes('Codex 审查'));
+  assert.ok(cardText.includes('用于代码审查'));
+  assert.ok(cardText.includes('Codex / gpt-6.2-sol'));
+  assert.ok(cardText.includes('挡位 high'));
+  assert.ok(cardText.includes('速度档位 Fast'));
+  assert.ok(cardText.includes('权限 编辑代码'));
+  assert.ok(cardText.includes('默认'));
+  assert.equal(ui.find(card, 'agy-setting-externalProfile-set-default-profile_card'), null);
+  assert.ok(ui.find(card, 'agy-setting-externalProfile-edit-profile_card'));
+  assert.ok(ui.find(card, 'agy-setting-externalProfile-delete-profile_card'));
+
+  // All 13 languages translate every profile UI string without forbidden middle dots
+  const titleZh = '允许切换配置';
+  const descZh = '关闭时仅暴露并使用默认配置；开启后允许主会话在已添加的配置间切换，但不能修改配置内的模型、挡位或权限。';
+  assert.equal(toZhTw(titleZh), '允許切換配置');
+  assert.equal(toZhTw(descZh), '關閉時僅暴露並使用預設配置；開啟後允許主會話在已新增的配置間切換，但不能修改配置內的模型、擋位或權限。');
   const keys = [
-    'Allow main chat to override model & effort',
-    'When off, locks the selected model and effort above so the main chat cannot switch models on its own; turn on to let it choose dynamically.'
+    'Custom profiles',
+    'Add profile',
+    'Edit profile',
+    'Set as default',
+    'Effort',
+    'Permission',
+    'Use default',
+    'Do not pass permission flags; follow local tool defaults',
+    'Allow profile switching',
+    'When off, only the default profile is exposed and used; when on, the main chat can switch between added profiles but cannot change the model, effort, or permission inside a profile.',
+    'Purpose (optional)',
+    'e.g., Code review',
+    'e.g., For read-only code review',
+    'Profile',
+    'No profiles yet. Add one so the main chat can run subagents.'
   ];
   for (const lang of SUPPORTED_LANGUAGES) {
     if (lang === 'en' || lang === 'zh-CN' || lang === 'zh-TW') continue;

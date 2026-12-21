@@ -1232,7 +1232,10 @@ test('UnifiedModelPicker integrates Claude Code ONLY for External Subagents, pro
     }
 
     // 3. External Subagents UnifiedModelPicker exposes Claude Code rail alongside Codex & Custom Providers
-    const drawer = ui.find(tree, 'agy-setting-row-externalSubagentsOptions');
+    let drawer = ui.find(tree, 'agy-setting-row-externalSubagentsOptions');
+    ui.find(drawer, 'agy-setting-externalProfile-add').props.onClick();
+    tree = ui.renderSettings();
+    drawer = ui.find(tree, 'agy-setting-row-externalSubagentsOptions');
     ui.find(drawer, 'agy-setting-externalWorkerTarget').props.onClick();
     tree = ui.renderSettings();
     let picker = ui.find(tree, 'agy-external-target-picker');
@@ -1269,21 +1272,27 @@ test('UnifiedModelPicker integrates Claude Code ONLY for External Subagents, pro
 
     // 5. Selecting claude::sonnet updates target, reveals Claude efforts, honest permission note, and < 2.1.259 workspace-exec warning!
     ui.find(picker, 'agy-setting-externalWorkerTarget-option-claude::sonnet').props.onClick();
-    assert.equal(changes.at(-1).externalWorkerTarget, 'claude::sonnet');
     tree = ui.renderSettings();
     await ui.flushEffects();
+    tree = ui.renderSettings();
+    assert.ok(ui.collectText(ui.find(tree, 'agy-setting-externalWorkerTarget')).includes('sonnet'));
+    assert.equal(ui.find(tree, 'agy-setting-externalPermission-claude-version-warning'), null, 'Use default permission must not show version warning');
+    const permNote = ui.find(tree, 'agy-setting-externalPermission-claude-note');
+    assert.ok(permNote, 'Honest local MCP/hooks permission hint must render for claude::* targets');
+    ui.find(tree, 'agy-setting-externalPermission').props.onClick();
+    tree = ui.renderSettings();
+    ui.find(tree, 'agy-setting-externalPermission-workspace-exec').props.onClick();
     tree = ui.renderSettings();
     const versionWarn = ui.find(tree, 'agy-setting-externalPermission-claude-version-warning');
     assert.ok(versionWarn, '< 2.1.259 warning must appear when permission is workspace-exec');
     assert.match(ui.collectText(versionWarn), /2\.1\.259/);
-    const permNote = ui.find(tree, 'agy-setting-externalPermission-claude-note');
-    assert.ok(permNote, 'Honest local MCP/hooks permission hint must render for claude::* targets');
     picker = ui.find(tree, 'agy-external-target-picker');
     for (const lvl of CLAUDE_EFFORTS) {
       assert.ok(ui.find(picker, `agy-setting-externalWorkerEffort-${lvl}`), `Claude effort ${lvl} must render`);
     }
     ui.find(picker, 'agy-setting-externalWorkerEffort-high').props.onClick();
-    assert.deepEqual({ ...changes.at(-1) }, { externalWorkerEffort: 'high', externalClaudeEffort: 'high' });
+    tree = ui.renderSettings();
+    assert.equal(ui.collectText(ui.find(tree, 'agy-setting-externalWorkerTarget-effort-badge')).trim(), 'high');
 
     // 6. All 13 languages render Claude picker + version warning + MCP notice with ZERO forbidden middle dots!
     for (const lang of SUPPORTED_LANGUAGES) {
