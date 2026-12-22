@@ -3899,7 +3899,8 @@ test('composer popover buttons retain accessible names without hover tips', () =
     const index = source.indexOf(`'data-testid': '${id}'`);
     assert.notEqual(index, -1);
     const props = source.slice(source.lastIndexOf('h(Uy, {', index), source.indexOf('}, h(', index));
-    assert.match(props, /'aria-label': t\('[^']+'\)/);
+    if (id === 'agy-speed-stats-trigger') assert.match(props, /'aria-label': cacheGuardAriaLabel\(cacheView\)/);
+    else assert.match(props, /'aria-label': t\('[^']+'\)/);
     assert.doesNotMatch(props, /data-pt-tip/);
   }
 });
@@ -22067,14 +22068,33 @@ test('C3 cache guard: failed or invalid override and reset replies roll back and
   assert.ok(ui.collectText(card).includes('跟随全局'));
   assert.equal(ui.findById(card, 'agy-cache-enabled-switch').props['aria-checked'], 'true');
   assert.equal(toasts.filter(t => t.tag === 'agy-cache-override-error').length, 2);
+
+  overrideReply = () => ({ ok: true, state: {} });
+  ui.findById(ui.findById(ui.renderStats(), 'agy-cache-card'), 'agy-cache-enabled-switch').props.onClick();
+  await ui.flush();
+  tree = ui.renderStats();
+  card = ui.findById(tree, 'agy-cache-card');
+  assert.ok(ui.collectText(card).includes('跟随全局'));
+  assert.equal(ui.findById(card, 'agy-cache-enabled-switch').props['aria-checked'], 'true');
+  assert.equal(toasts.filter(t => t.tag === 'agy-cache-override-error').length, 3);
+
+  overrideReply = () => ({ ok: true, state: { conversationId: 'conv-c3' } });
+  ui.findById(ui.findById(ui.renderStats(), 'agy-cache-card'), 'agy-cache-enabled-switch').props.onClick();
+  await ui.flush();
+  tree = ui.renderStats();
+  card = ui.findById(tree, 'agy-cache-card');
+  assert.ok(ui.collectText(card).includes('跟随全局'));
+  assert.equal(ui.findById(card, 'agy-cache-enabled-switch').props['aria-checked'], 'true');
+  assert.equal(toasts.filter(t => t.tag === 'agy-cache-override-error').length, 4);
   ui.p.context.__agyPowertools.dispose();
 
   const resetToasts = [];
+  let resetReply = () => ({ ok: false, error: '重置失败' });
   const resetUi = await mountCacheGuardUi({
     cacheStateOverrides: { override: true, enabled: false, maxCount: 2, global: { enabled: true, maxCount: 1 } },
     um: () => payload => resetToasts.push(payload),
     cacheGuardHost: ({ method, receive }) => {
-      if (method === 'cacheGuard.reset') { receive({ ok: false, error: '重置失败' }); return true; }
+      if (method === 'cacheGuard.reset') { receive(resetReply()); return true; }
       return false;
     }
   });
@@ -22095,6 +22115,15 @@ test('C3 cache guard: failed or invalid override and reset replies roll back and
   assert.ok(resetToast);
   assert.equal(resetToast.title, '未能恢复全局设置');
   assert.ok(resetToast.message.includes('没有改动'));
+
+  resetReply = () => ({ ok: true, state: {} });
+  resetUi.findById(resetCard, 'agy-cache-reset-btn').props.onClick();
+  await resetUi.flush();
+  resetTree = resetUi.renderStats();
+  resetCard = resetUi.findById(resetTree, 'agy-cache-card');
+  assert.ok(resetUi.collectText(resetCard).includes('已单独设置'));
+  assert.equal(resetUi.findById(resetCard, 'agy-cache-reset-btn').props.disabled, false);
+  assert.equal(resetToasts.filter(t => t.tag === 'agy-cache-reset-error').length, 2);
   resetUi.p.context.__agyPowertools.dispose();
 
   const enToasts = [];
@@ -22309,4 +22338,195 @@ test('C3 cache guard: countdown ticker stays stopped without active countdowns a
   assert.equal(ticker.cleared, true, 'ticker should stop after the countdown expires');
   assert.equal(noData.intervals.filter(i => i.ms === 1000 && !i.cleared).length, 0);
   noData.p.context.__agyPowertools.dispose();
+});
+
+test('C3 cache guard: composer cache ring exposes localized remaining time and status in its accessible name', async () => {
+  const ui = await mountCacheGuardUi();
+  ui.openCard();
+  const zhRing = ui.renderRing();
+  const zhTrigger = ui.findById(zhRing, 'agy-speed-stats-trigger');
+  assert.equal(zhTrigger.props['aria-label'], '缓存剩余 3 分 42 秒，状态正常');
+  assert.ok(ui.collectText(zhTrigger).includes('3:42'));
+  ui.p.context.__agyPowertools.dispose();
+
+  const enUi = await mountCacheGuardUi({ language: 'en' });
+  enUi.openCard();
+  const enTrigger = enUi.findById(enUi.renderRing(), 'agy-speed-stats-trigger');
+  assert.equal(enTrigger.props['aria-label'], 'Cache remaining 3 min 42 sec, status normal');
+  assert.equal(enTrigger.props['aria-label'].toLowerCase().includes('keepalive'), false);
+  enUi.p.context.__agyPowertools.dispose();
+
+  const warnUi = await mountCacheGuardUi({
+    cacheStateOverrides: { lastRequestTs: 1_800_000_000_000 - 250_000 }
+  });
+  warnUi.openCard();
+  const warnTrigger = warnUi.findById(warnUi.renderRing(), 'agy-speed-stats-trigger');
+  assert.equal(warnTrigger.props['aria-label'], '缓存剩余 50 秒，即将过期');
+  assert.equal(warnTrigger.props['data-cache-status'], 'warn');
+  warnUi.p.context.__agyPowertools.dispose();
+
+  const expiredUi = await mountCacheGuardUi({
+    cacheStateOverrides: { lastRequestTs: 1_800_000_000_000 - 400_000 }
+  });
+  expiredUi.openCard();
+  const expiredTrigger = expiredUi.findById(expiredUi.renderRing(), 'agy-speed-stats-trigger');
+  assert.equal(expiredTrigger.props['aria-label'], '缓存已过期');
+  assert.equal(expiredTrigger.props['data-cache-status'], 'expired');
+  expiredUi.p.context.__agyPowertools.dispose();
+
+  const idleUi = await mountCacheGuardUi({
+    cacheStateOverrides: { lastRequestTs: 0 }
+  });
+  idleUi.openCard();
+  const idleTrigger = idleUi.findById(idleUi.renderRing(), 'agy-speed-stats-trigger');
+  assert.equal(idleTrigger.props['aria-label'], '缓存剩余时间未知');
+  assert.equal(idleTrigger.props['data-cache-status'], 'idle');
+  idleUi.p.context.__agyPowertools.dispose();
+});
+
+test('C3 cache guard: oversized attribution, cold-cache pause, and record-only idle detections are surfaced and localized', async () => {
+  const oversized = await mountCacheGuardUi({
+    cacheStateOverrides: {
+      attribution: {
+        status: 'transcript_too_large',
+        ttlSec: 300,
+        counts: { ttl_idle_expiry: 0, compaction_or_truncation: 0, model_switch: 0, system_injection: 0, multimodal_media: 0, prefix_drift: 0 },
+        totalBusts: 0,
+        latest: null
+      }
+    }
+  });
+  const oversizedTree = oversized.openCard();
+  const attribution = oversized.findById(oversizedTree, 'agy-cache-attribution');
+  assert.ok(attribution);
+  const oversizedMessage = oversized.findById(attribution, 'agy-cache-attribution-oversized');
+  assert.ok(oversizedMessage);
+  assert.equal(oversized.collectText(oversizedMessage), '日志过大，暂时无法归因');
+  assert.equal(oversized.findById(attribution, 'agy-cache-cause-ttl_idle_expiry'), undefined);
+  oversized.p.context.__agyPowertools.dispose();
+
+  const enOversized = await mountCacheGuardUi({
+    language: 'en',
+    cacheStateOverrides: { attribution: { status: 'transcript_too_large', counts: {}, latest: null } }
+  });
+  const enOversizedTree = enOversized.openCard();
+  const enOversizedMessage = enOversized.findById(enOversizedTree, 'agy-cache-attribution-oversized');
+  assert.ok(enOversizedMessage);
+  assert.equal(enOversized.collectText(enOversizedMessage), 'The log is too large to attribute cache invalidations for now');
+  enOversized.p.context.__agyPowertools.dispose();
+
+  const cold = await mountCacheGuardUi({
+    cacheStateOverrides: { allowCold: false, consecutiveShortColdMisses: 2, coldMissTripped: true }
+  });
+  const coldTree = cold.openCard();
+  const coldCard = cold.findById(coldTree, 'agy-cache-card');
+  const paused = cold.findById(coldCard, 'agy-cache-cold-paused');
+  assert.ok(paused);
+  assert.equal(cold.collectText(paused), '缓存连续未命中，自动续温已暂停');
+  cold.p.context.__agyPowertools.dispose();
+
+  const enCold = await mountCacheGuardUi({
+    language: 'en',
+    cacheStateOverrides: { allowCold: false, consecutiveShortColdMisses: 2, coldMissTripped: true }
+  });
+  const enColdTree = enCold.openCard();
+  const enPaused = enCold.findById(enColdTree, 'agy-cache-cold-paused');
+  assert.ok(enPaused);
+  assert.equal(enCold.collectText(enPaused), 'Auto refresh paused after repeated cache misses');
+  enCold.p.context.__agyPowertools.dispose();
+
+  const coldAllowed = await mountCacheGuardUi({
+    cacheStateOverrides: { allowCold: true, consecutiveShortColdMisses: 2, coldMissTripped: true }
+  });
+  const coldAllowedTree = coldAllowed.openCard();
+  assert.equal(coldAllowed.findById(coldAllowedTree, 'agy-cache-cold-paused'), undefined);
+  coldAllowed.p.context.__agyPowertools.dispose();
+
+  const record = await mountCacheGuardUi({
+    cacheStateOverrides: { idleDetectedCount: 3, idleBlockedCount: 0, idleSavedTokens: 0 }
+  });
+  const recordTree = record.openCard();
+  const recordCard = record.findById(recordTree, 'agy-cache-card');
+  assert.equal(record.findById(recordCard, 'agy-cache-idle-blocked'), undefined);
+  const detected = record.findById(recordCard, 'agy-cache-idle-detected');
+  assert.ok(detected);
+  assert.equal(record.collectText(detected), '检测到空闲唤醒 3 次（仅记录，未拦截）');
+  record.p.context.__agyPowertools.dispose();
+
+  const enRecord = await mountCacheGuardUi({
+    language: 'en',
+    cacheStateOverrides: { idleDetectedCount: 2, idleBlockedCount: 0 }
+  });
+  const enRecordTree = enRecord.openCard();
+  const enDetected = enRecord.findById(enRecordTree, 'agy-cache-idle-detected');
+  assert.ok(enDetected);
+  assert.equal(enRecord.collectText(enDetected), 'Idle wake-ups detected: 2 times (recorded only, not blocked)');
+  enRecord.p.context.__agyPowertools.dispose();
+
+  const mixed = await mountCacheGuardUi({
+    cacheStateOverrides: { idleDetectedCount: 4, idleBlockedCount: 2, idleSavedTokens: 12500 }
+  });
+  const mixedTree = mixed.openCard();
+  const mixedCard = mixed.findById(mixedTree, 'agy-cache-card');
+  assert.ok(mixed.findById(mixedCard, 'agy-cache-idle-blocked'));
+  const mixedDetected = mixed.findById(mixedCard, 'agy-cache-idle-detected');
+  assert.ok(mixedDetected);
+  assert.equal(mixed.collectText(mixedDetected), '检测到空闲唤醒 4 次');
+  mixed.p.context.__agyPowertools.dispose();
+});
+
+test('C3 cache guard: invalid non-empty state query replies are ignored and preserve state and generations', async () => {
+  let replyMode = 'valid';
+  const ui = await mountCacheGuardUi({
+    runEffects: true,
+    cacheGuardHost: ({ method, receive, replyState }) => {
+      if (method !== 'cacheGuard.state') return false;
+      if (replyMode === 'empty') { receive({ ok: true, state: {} }); return true; }
+      if (replyMode === 'conversation') { receive({ ok: true, state: { conversationId: 'conv-c3' } }); return true; }
+      if (replyMode === 'data') { receive({ ok: true, data: { conversationId: 'conv-c3' } }); return true; }
+      if (replyMode === 'updated') { receive({ ok: true, state: { ...replyState(), totalUsed: 7 } }); return true; }
+      return false;
+    }
+  });
+  ui.openCard();
+  const overlay = () => ui.intervals.find(i => i.ms === 4000 && !i.cleared);
+  assert.ok(overlay());
+  let card = ui.findById(ui.renderStats(), 'agy-cache-card');
+  assert.ok(ui.collectText(card).includes('累计续温 4 次'));
+
+  for (const mode of ['empty', 'conversation', 'data']) {
+    replyMode = mode;
+    overlay().fn();
+    await ui.flush();
+    await ui.flush();
+    card = ui.findById(ui.renderStats(), 'agy-cache-card');
+    assert.ok(ui.collectText(card).includes('累计续温 4 次'), `${mode} invalid reply must not overwrite existing state`);
+  }
+
+  replyMode = 'updated';
+  overlay().fn();
+  await ui.flush();
+  await ui.flush();
+  card = ui.findById(ui.renderStats(), 'agy-cache-card');
+  assert.ok(ui.collectText(card).includes('累计续温 7 次'));
+  ui.p.context.__agyPowertools.dispose();
+});
+
+test('C3 cache guard: cache settings signature includes lead time, minimum tokens, and cold-cache switch', async () => {
+  const ui = await mountCacheGuardUi();
+  ui.openCard();
+  const calls = () => ui.cacheGuardCalls.filter(c => c.method === 'cacheGuard.state').length;
+  for (const patch of [
+    { cacheAutoKeepaliveLeadSec: 90 },
+    { cacheAutoKeepaliveMinTokens: 12345 },
+    { cacheAutoKeepaliveAllowCold: true }
+  ]) {
+    const before = calls();
+    await ui.p.context.__agyPowertools.syncSettings(patch);
+    ui.openCard();
+    await ui.flush();
+    await ui.flush();
+    assert.ok(calls() > before, `${Object.keys(patch)[0]} change should refresh cache state`);
+  }
+  ui.p.context.__agyPowertools.dispose();
 });

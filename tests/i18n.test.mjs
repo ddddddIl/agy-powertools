@@ -747,6 +747,7 @@ test('attribute localization preserves dynamic React title/placeholder updates w
 });
 
 import { getLocalePack, SUPPORTED_LANGUAGES } from '../lib/locales/index.mjs';
+import { safetyMonitorPatterns } from '../lib/locales/safety-monitor.mjs';
 import { nativeSource, swarmI18nSource } from '../lib/native-host.mjs';
 
 const packLanguages = SUPPORTED_LANGUAGES.filter(language => getLocalePack(language));
@@ -3591,6 +3592,24 @@ test('safety event and inline model picker strings are localized across the dash
 });
 
 
+test('safety monitor locale patterns stay localized without forbidden separators', () => {
+  const languages = ['fr', 'ja', 'ko', 'de', 'es', 'ru', 'vi', 'pt-BR', 'tr', 'th'];
+  const base = safetyMonitorPatterns('fr');
+  assert.ok(base.length > 20);
+  for (const language of languages) {
+    const patterns = safetyMonitorPatterns(language);
+    assert.deepEqual(patterns.map(([pattern]) => pattern), base.map(([pattern]) => pattern), language);
+    for (const [pattern, template] of patterns) {
+      assert.ok(typeof template === 'string' && template.trim(), `${language}: empty template for ${pattern}`);
+      assert.doesNotMatch(template, /[\u00b7\u2022\u2027\u30fb]/u, `${language}: forbidden separator in ${pattern}`);
+      assert.doesNotThrow(() => new RegExp(pattern), `${language}: invalid pattern ${pattern}`);
+      if (language !== 'ja') {
+        assert.doesNotMatch(template, /[\u4e00-\u9fff\u3040-\u30ff]/u, `${language}: CJK or kana leaked in ${pattern}`);
+      }
+    }
+  }
+});
+
 test('native labels added for versions 2.37 and 2.38 have entries in all thirteen languages', () => {
   const source = readFileSync('lib/native-i18n.js', 'utf8').replace(
     '  pairs.push(...linkMenuPairs, ...recentNativePairs, ...v238Pairs);',
@@ -4796,7 +4815,13 @@ test('cache guard locale covers attribution, cold-cache switch, safety metrics, 
     'False alarm rate unavailable',
     'Average characters unavailable',
     'Hidden background request share',
-    'Waiting time and estimated usage'
+    'Waiting time and estimated usage',
+    'Cache expired',
+    'Cache time remaining unknown',
+    'The log is too large to attribute cache invalidations for now',
+    'Auto refresh paused after repeated cache misses',
+    'Idle wake-ups detected:',
+    '(recorded only, not blocked)'
   ];
   const source = readFileSync('lib/locales/cache-guard.mjs', 'utf8');
   for (const key of keys) {
@@ -4811,6 +4836,42 @@ test('cache guard locale covers attribution, cold-cache switch, safety metrics, 
       assert.notEqual(translated, key, `${language}: untranslated ${key}`);
       assert.doesNotMatch(translated, /[\u00b7\u2022\u2027\u30fb]/u, `${language}: forbidden dot in ${key}`);
       if (language !== 'ja') assert.doesNotMatch(translated, /[\u4e00-\u9fff]/u, `${language}: CJK in ${key}`);
+    }
+  }
+});
+
+test('cache guard ring accessible names and dynamic status phrases localize across ten languages', () => {
+  const document = { nodeType: 9, createTreeWalker: () => ({ nextNode: () => null }), querySelectorAll: () => [] };
+  const context = vm.createContext({
+    document,
+    NodeFilter: { SHOW_TEXT: 4 },
+    __agyToZhTw: toZhTw,
+    MutationObserver: class { observe() {} disconnect() {} }
+  });
+  vm.runInContext(readFileSync('lib/native-i18n.js', 'utf8'), context);
+  const samples = [
+    'Cache remaining 3 min 42 sec, status normal',
+    'Cache remaining 3 min 42 sec, expiring soon',
+    'Cache remaining 50 sec, status normal',
+    'Cache remaining 50 sec, expiring soon'
+  ];
+  for (const language of packLanguages) {
+    const pack = context.__agyLocalePack = getLocalePack(language);
+    const patterns = pack.patterns.map(([pattern, template]) => [new RegExp(pattern), template]);
+    for (const sourceText of samples) {
+      const rendered = context.__agyI18n.uiText('', sourceText, language);
+      assert.ok(rendered?.trim(), `${language}: missing ring label for ${sourceText}`);
+      assert.notEqual(rendered, sourceText, `${language}: untranslated ring label for ${sourceText}`);
+      const matched = patterns.find(([regex]) => regex.test(sourceText));
+      assert.ok(matched, `${language}: missing ring label pattern for ${sourceText}`);
+      const expected = sourceText.replace(matched[0], (...groups) => matched[1].replace(/\$(\d+)/g, (_, i) => groups[Number(i)] || ''));
+      assert.equal(rendered, expected, `${language}: ring label mismatch for ${sourceText}`);
+      assert.doesNotMatch(rendered, /[\u00b7\u2022\u2027\u30fb]/u, `${language}: forbidden dot in ${rendered}`);
+      if (language !== 'ja') assert.equal(/[\u4e00-\u9fff]/.test(rendered), false, `${language}: CJK leaked in ${rendered}`);
+    }
+    for (const key of ['Cache expired', 'Cache time remaining unknown']) {
+      const rendered = context.__agyI18n.uiText('', key, language);
+      assert.equal(rendered, pack.uiEntries[key], `${language}: ring static label mismatch for ${key}`);
     }
   }
 });
