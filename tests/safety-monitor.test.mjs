@@ -103,7 +103,7 @@ test('joins only compatible trajectories and attributes each 429 once', async t 
 test('reads bounded byte chunks, commits complete UTF-8 lines and reuses the unchanged index', async t => {
   const { desktop, write, summary } = await fixture(t);
   const event = go(stage1('unsupported_tool: 工具'));
-  const first = 'x'.repeat(65534 - event.indexOf('工')) + '\n' + event + '\r\n' + go(call2);
+  const first = 'x'.repeat(64 * 1024 + 256) + '\n' + event + '\r\n' + go(call2);
   await write(first);
   const probe = await open(desktop);
   const fileHandle = Object.getPrototypeOf(probe);
@@ -230,9 +230,9 @@ test('reports ok with scanned sources, redacted recent events and last event tim
   const at = (seconds, ms = 0) => +new Date(2026, 11, 3, 16, 25, seconds, ms);
   assert.equal(result.lastEventAt, at(13));
   assert.deepEqual(result.recentEvents, [
-    { at: at(13), monitor: 'severe_internal_risks_agy', stage: 'stage3', kind: 'call', rateLimited: true },
+    { at: at(13), monitor: 'severe_internal_risks_agy', stage: 'stage3', kind: 'call', rateLimited: true, reason: 'unknown_command' },
     { at: at(12), monitor: 'severe_internal_risks_agy', stage: 'stage3', kind: 'skipped' },
-    { at: at(11, 500), monitor: 'sir_flash_lite', stage: 'stage2', kind: 'call', rateLimited: false },
+    { at: at(11, 500), monitor: 'sir_flash_lite', stage: 'stage2', kind: 'call', rateLimited: false, reason: 'unknown_command' },
     { at: at(11), monitor: 'agy_tool_safety', stage: 'stage1', kind: 'trigger', reason: 'unknown_command' }
   ]);
   assert.equal(result.stage2.calls, 1);
@@ -304,7 +304,7 @@ test('synthetic request snapshots are immutable and only assign unambiguous trig
 });
 
 
-test('native host skips safety monitor log scans when safetyMonitorEnabled is false', async t => {
+test('native host decouples safety monitor toggle from dashboard usage inclusion', async t => {
   const home = await mkdtemp(join(tmpdir(), 'agy-safety-host-toggle-'));
   t.after(() => rm(home, { recursive: true, force: true }));
   const app = join(home, 'app');
@@ -391,11 +391,23 @@ test('native host skips safety monitor log scans when safetyMonitorEnabled is fa
   settings.safetyMonitorEnabled = false;
   await appendFile(logPath, line(call2));
   reads.mock.resetCalls();
-  const disabled = await rpc('dashboard');
-  assert.equal(disabled.requests.some(r => r.source === 'safety'), false);
+  const statusWhileDisabled = await rpc('safetyMonitor.status');
+  assert.equal(statusWhileDisabled.enabled, false);
+  assert.equal(statusWhileDisabled.parseStatus, 'disabled');
   assert.equal(reads.mock.callCount(), 0);
+  const dashboardWhileDisabled = await rpc('dashboard');
+  assert.ok(dashboardWhileDisabled.requests.some(r => r.source === 'safety'));
+  assert.ok(reads.mock.callCount() > 0);
 
   settings.safetyMonitorEnabled = true;
+  settings.includeSafetyMonitor = false;
+  await appendFile(logPath, line(call2));
+  reads.mock.resetCalls();
+  const excluded = await rpc('dashboard');
+  assert.equal(excluded.requests.some(r => r.source === 'safety'), false);
+  assert.equal(reads.mock.callCount(), 0);
+
+  settings.includeSafetyMonitor = true;
   const reenabled = await rpc('dashboard');
   assert.ok(reenabled.requests.some(r => r.source === 'safety'));
   assert.ok(reads.mock.callCount() > 0);

@@ -358,6 +358,12 @@ test('safetyMonitor.status RPC is independent of includeSafetyMonitor and skips 
     line('Monitor agy_tool_safety FINISHED: triggered=true, reason="unsupported_tool: demo", duration=1ms'),
     line('LLM Monitor sir_flash_lite: Calling LLM (model: MODEL_TIER_FLASH_LITE)')
   ].join('\n') + '\n');
+  const cliDir = join(home, '.gemini', 'antigravity-cli', 'log');
+  mkdirSync(cliDir, { recursive: true });
+  writeFileSync(join(cliDir, 'cli-current.log'), [
+    line('LLM Monitor sir_flash_lite: Calling LLM (model: MODEL_TIER_FLASH_LITE)'),
+    line('LLM Monitor sir_flash_lite: failed: RESOURCE_EXHAUSTED')
+  ].join('\n') + '\n');
   const probe = await open(logPath);
   const prototype = Object.getPrototypeOf(probe);
   await probe.close();
@@ -384,13 +390,24 @@ test('safetyMonitor.status RPC is independent of includeSafetyMonitor and skips 
   assert.equal(status.enabled, true);
   assert.equal(status.parseStatus, 'ok');
   assert.deepEqual(Object.keys(status.sources).sort(), [
-    'filesScanned', 'incomplete', 'logFound', 'mainLogFound', 'recognizedLines', 'unmatchedLines'
+    'filesScanned', 'incomplete', 'logFound', 'mainLogFound', 'recognizedLines', 'restoredFromPersistence', 'unmatchedLines'
   ]);
+  assert.equal(status.sources.restoredFromPersistence, false);
+  assert.equal(status.incomplete, false);
+  assert.equal(typeof status.risk.level, 'string');
+  assert.equal(typeof status.risk.code, 'string');
+  assert.equal(typeof status.risk.summary, 'string');
+  assert.ok(Array.isArray(status.risk.actions));
+  assert.ok(Array.isArray(status.stage1.reasons));
+  assert.equal(status.stage2.calls, 2);
+  assert.equal(status.stage2.rateLimited, 1);
+  assert.equal(status.stage3.calls, 0);
+  assert.equal(status.attributable429, 1);
   assert.ok(Array.isArray(status.recentEvents));
   assert.ok(status.lastEventAt > 0);
-  assert.ok(status.sources.filesScanned >= 1);
+  assert.equal(status.sources.filesScanned, 2);
   assert.equal(status.sources.logFound, true);
-  assert.equal(status.rolling5h.stage2.calls, 1);
+  assert.equal(status.rolling5h.stage2.calls, 2);
   assert.equal(status.weekly.stage3.skipped, 0);
   assert.ok(reads.mock.callCount() > 0);
 
@@ -399,14 +416,42 @@ test('safetyMonitor.status RPC is independent of includeSafetyMonitor and skips 
   assert.equal(http.json.enabled, true);
   assert.equal(http.json.parseStatus, 'ok');
 
+  reads.mock.resetCalls();
+  const unavailable = await host.safetyMonitor.status({ remote: true });
+  assert.equal(reads.mock.callCount(), 0);
+  assert.equal(unavailable.ok, true);
+  assert.equal(unavailable.enabled, true);
+  assert.equal(unavailable.parseStatus, 'unavailable');
+  assert.equal(unavailable.reason, 'remote');
+  assert.deepEqual(unavailable.risk, { level: 'none', code: 'none', summary: '', actions: [] });
+  assert.deepEqual(Object.keys(unavailable.sources).sort(), [
+    'filesScanned', 'incomplete', 'logFound', 'mainLogFound', 'recognizedLines', 'restoredFromPersistence', 'unmatchedLines'
+  ]);
+  assert.equal(unavailable.incomplete, false);
+  assert.deepEqual(unavailable.recentEvents, []);
+  assert.equal(unavailable.lastEventAt, 0);
+  assert.equal(unavailable.stage1, null);
+  assert.equal(unavailable.stage2, null);
+  assert.equal(unavailable.stage3, null);
+  assert.equal(unavailable.attributable429, 0);
+  assert.equal(unavailable.rolling5h, null);
+  assert.equal(unavailable.weekly, null);
+
   settingsState.safetyMonitorEnabled = false;
   reads.mock.resetCalls();
   const disabled = await rpc('safetyMonitor.status');
   assert.equal(disabled.ok, true);
   assert.equal(disabled.enabled, false);
   assert.equal(disabled.parseStatus, 'disabled');
+  assert.deepEqual(disabled.risk, { level: 'none', code: 'none', summary: '', actions: [] });
   assert.deepEqual(disabled.recentEvents, []);
   assert.equal(disabled.lastEventAt, 0);
+  assert.equal(disabled.incomplete, false);
+  assert.equal(disabled.sources.restoredFromPersistence, false);
+  assert.equal(disabled.stage1, null);
+  assert.equal(disabled.stage2, null);
+  assert.equal(disabled.stage3, null);
+  assert.equal(disabled.attributable429, 0);
   assert.equal(disabled.rolling5h, null);
   assert.equal(disabled.weekly, null);
   assert.equal(reads.mock.callCount(), 0);

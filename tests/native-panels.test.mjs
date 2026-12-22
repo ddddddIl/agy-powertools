@@ -222,7 +222,7 @@ test('features cache guard group renders all five global settings after telemetr
   assert.equal(ui.find(tree, 'agy-setting-idleWakeupGuard-block').props.selected, true);
   const threshold = ui.find(tree, 'agy-setting-daemonAutoPromoteMinTimeoutSec');
   assert.equal(threshold.props.value, 1800);
-  assert.equal(threshold.props.min, 0);
+  assert.equal(threshold.props.min, 1);
   assert.equal(threshold.props.max, 86400);
   assert.equal(ui.find(tree, 'agy-setting-daemonAutoPromote').props.checked, true);
   assert.equal(ui.find(tree, 'agy-setting-safetyMonitorEnabled').props.checked, true);
@@ -274,8 +274,12 @@ test('cache guard sub-items expand, accept valid values, and reset to defaults',
   assert.deepEqual(ui.changes.at(-1), { idleWakeupGuard: 'record' });
   ui.find(tree, 'agy-setting-daemonAutoPromote').props.onCheckedChange(false);
   assert.deepEqual(ui.changes.at(-1), { daemonAutoPromote: false });
-  ui.find(tree, 'agy-setting-daemonAutoPromoteMinTimeoutSec').props.onChange({ target: { value: '0' } });
-  assert.deepEqual(ui.changes.at(-1), { daemonAutoPromoteMinTimeoutSec: 0 });
+  const thresholdInput = ui.find(tree, 'agy-setting-daemonAutoPromoteMinTimeoutSec');
+  const beforeInvalidThreshold = ui.changes.length;
+  thresholdInput.props.onChange({ target: { value: '0' } });
+  assert.equal(ui.changes.length, beforeInvalidThreshold);
+  thresholdInput.props.onChange({ target: { value: '1200' } });
+  assert.deepEqual(ui.changes.at(-1), { daemonAutoPromoteMinTimeoutSec: 1200 });
   ui.find(tree, 'agy-setting-safetyMonitorEnabled').props.onCheckedChange(false);
   assert.deepEqual(ui.changes.at(-1), { safetyMonitorEnabled: false });
 
@@ -321,7 +325,7 @@ test('safety monitor panel shows disabled copy, status labels, stats, and sorted
   let disabledTree = disabledUi.renderSettings();
   disabledUi.find(disabledTree, 'agy-settings-cat-features').props.onClick();
   disabledTree = disabledUi.renderSettings();
-  assert.ok(disabledUi.collectText(disabledUi.find(disabledTree, 'agy-safety-monitor-disabled')).includes('已关闭，后台安检监测已停止'));
+  assert.ok(disabledUi.collectText(disabledUi.find(disabledTree, 'agy-safety-monitor-disabled')).includes('已关闭日志监测（软件自带的安全检查不受影响）。'));
   assert.equal(disabledUi.find(disabledTree, 'agy-safety-monitor-expand'), null);
   assert.equal(disabledUi.find(disabledTree, 'agy-safety-monitor-refresh'), null);
 
@@ -422,17 +426,169 @@ test('safety monitor panel renders no-record, missing-log, and host-disabled sta
   }
 });
 
-test('includeSafetyMonitor copy names the background safety checks master switch', () => {
+test('safety monitor panel prioritizes critical risk and shows guidance, incomplete notice, triggers, and richer recent rows', async () => {
+  const now = 1_800_000_000_000;
+  const ui = createSettingsUi({}, {
+    request: () => Promise.resolve({
+      ok: true,
+      enabled: true,
+      parseStatus: 'ok',
+      risk: {
+        level: 'critical',
+        code: 'quota_pressure',
+        summary: '后台安检在短时间内被大量触发，额度可能很快耗尽。',
+        actions: ['暂停高频率工具调用', '等待几分钟后再继续']
+      },
+      incomplete: true,
+      sources: {
+        filesScanned: 2,
+        logFound: true,
+        mainLogFound: true,
+        recognizedLines: 9,
+        unmatchedLines: 3,
+        incomplete: true,
+        restoredFromPersistence: true
+      },
+      recentEvents: [
+        { at: now - 30_000, stage: 'stage3', kind: 'parentFailed', parentFailed: true, reason: 'unsupported_tool', tool: 'terminal', estimatedInputTokens: 1250 },
+        { at: now - 60_000, stage: 'stage1', kind: 'trigger', reason: 'unknown_command' }
+      ],
+      lastEventAt: now,
+      rolling5h: {
+        status: 'ok',
+        stage1: {
+          reasons: [
+            { reason: 'unknown_command', count: 4 },
+            { reason: 'unsupported_tool', tool: 'terminal', count: 2 }
+          ]
+        },
+        stage2: { calls: 6, rateLimited: 2 },
+        stage3: { calls: 2, rateLimited: 1, parentFailed: 1 },
+        attributable429: 3
+      }
+    })
+  });
+  let tree = ui.renderSettings();
+  ui.find(tree, 'agy-settings-cat-features').props.onClick();
+  tree = ui.renderSettings();
+  ui.find(tree, 'agy-safety-monitor-expand').props.onClick();
+  await new Promise(resolve => setTimeout(resolve, 0));
+  tree = ui.renderSettings();
+  const status = ui.find(tree, 'agy-safety-monitor-status');
+  assert.equal(status.props['data-status'], 'risk_critical');
+  assert.ok(ui.collectText(status).includes('风险告警'));
+  assert.equal(ui.find(tree, 'agy-safety-monitor-status-dot').props.style.background, 'var(--error)');
+  const risk = ui.find(tree, 'agy-safety-monitor-risk');
+  assert.ok(risk);
+  assert.equal(risk.props['data-level'], 'critical');
+  const riskText = ui.collectText(risk);
+  assert.ok(riskText.includes('后台安检在短时间内被大量触发'));
+  assert.ok(riskText.includes('建议处理'));
+  assert.equal(ui.findAll(tree, 'agy-safety-monitor-risk-action').length, 2);
+  assert.ok(ui.collectText(ui.find(tree, 'agy-safety-monitor-incomplete')).includes('部分日志行过长或已被清理'));
+  const triggers = ui.find(tree, 'agy-safety-monitor-triggers');
+  const triggerText = ui.collectText(triggers);
+  assert.ok(triggerText.includes('主要触发原因'));
+  assert.ok(triggerText.includes('无法识别的命令'));
+  assert.ok(triggerText.includes('工具不受支持'));
+  assert.ok(triggerText.includes('× 4'));
+  const items = ui.findAll(tree, 'agy-safety-monitor-recent-item');
+  assert.equal(items[0].props['data-phase'], 'deep');
+  assert.equal(items[0].props['data-parent-failed'], 'true');
+  const recentText = ui.collectText(items[0]);
+  assert.ok(recentText.includes('快速检查失败后升级'));
+  assert.ok(recentText.includes('工具不受支持'));
+  assert.ok(recentText.includes('约 5 千字符'));
+  const visible = ui.collectText(ui.find(tree, 'agy-safety-monitor-panel'));
+  for (const term of ['sir_flash_lite', 'severe_internal_risks_agy', 'gemini-4-hydrogen-sonar', 'RESOURCE_EXHAUSTED']) {
+    assert.equal(visible.includes(term), false, term);
+  }
+});
+
+test('safety monitor panel shows warning risk instead of running normally and keeps normal status when risk is absent', async () => {
+  const warnUi = createSettingsUi({}, {
+    request: () => Promise.resolve({
+      ok: true,
+      enabled: true,
+      parseStatus: 'ok',
+      risk: { level: 'warn', code: 'rate_limit', summary: '近 5 小时限流次数偏多。', actions: [] },
+      incomplete: true,
+      sources: { filesScanned: 1, logFound: true, mainLogFound: true, recognizedLines: 4, unmatchedLines: 0, incomplete: false },
+      recentEvents: [],
+      rolling5h: { status: 'ok', stage2: { calls: 2, rateLimited: 1 }, stage3: { calls: 0, rateLimited: 0 } }
+    })
+  });
+  let tree = warnUi.renderSettings();
+  warnUi.find(tree, 'agy-settings-cat-features').props.onClick();
+  tree = warnUi.renderSettings();
+  warnUi.find(tree, 'agy-safety-monitor-expand').props.onClick();
+  await new Promise(resolve => setTimeout(resolve, 0));
+  tree = warnUi.renderSettings();
+  const status = warnUi.find(tree, 'agy-safety-monitor-status');
+  assert.equal(status.props['data-status'], 'risk_warn');
+  assert.ok(warnUi.collectText(status).includes('需要留意'));
+  assert.equal(warnUi.find(tree, 'agy-safety-monitor-status-dot').props.style.background, 'var(--warning)');
+  assert.ok(warnUi.find(tree, 'agy-safety-monitor-risk'));
+  assert.ok(warnUi.collectText(warnUi.find(tree, 'agy-safety-monitor-incomplete')).includes('部分日志行过长或已被清理'));
+
+  const normalUi = createSettingsUi({}, {
+    request: () => Promise.resolve({
+      ok: true,
+      enabled: true,
+      parseStatus: 'ok',
+      sources: { filesScanned: 1, logFound: true, mainLogFound: true, recognizedLines: 4, unmatchedLines: 0, incomplete: false },
+      recentEvents: [],
+      rolling5h: { status: 'ok', stage2: { calls: 2, rateLimited: 0 }, stage3: { calls: 0, rateLimited: 0 } }
+    })
+  });
+  let normalTree = normalUi.renderSettings();
+  normalUi.find(normalTree, 'agy-settings-cat-features').props.onClick();
+  normalTree = normalUi.renderSettings();
+  normalUi.find(normalTree, 'agy-safety-monitor-expand').props.onClick();
+  await new Promise(resolve => setTimeout(resolve, 0));
+  normalTree = normalUi.renderSettings();
+  assert.ok(normalUi.collectText(normalUi.find(normalTree, 'agy-safety-monitor-status')).includes('运行正常'));
+  assert.equal(normalUi.find(normalTree, 'agy-safety-monitor-risk'), null);
+  assert.equal(normalUi.find(normalTree, 'agy-safety-monitor-incomplete'), null);
+});
+
+test('safety monitor disabled state and cache guard copy render in English without internal terms', () => {
+  const disabledUi = createSettingsUi({ language: 'en', safetyMonitorEnabled: false });
+  let tree = disabledUi.renderSettings();
+  disabledUi.find(tree, 'agy-settings-cat-features').props.onClick();
+  tree = disabledUi.renderSettings();
+  assert.ok(disabledUi.collectText(disabledUi.find(tree, 'agy-safety-monitor-disabled')).includes('Log monitoring is off (built-in safety checks are unaffected).'));
+  const visible = disabledUi.collectText(tree);
+  for (const sentence of [
+    'Assumed duration used for the local countdown and expiry estimate',
+    'may use quota',
+    'Read-only monitoring of local logs for background safety checks',
+    'Independently controls whether estimated background safety-check usage is included'
+  ]) {
+    assert.ok(visible.includes(sentence), sentence);
+  }
+  assert.equal(visible.includes('set the threshold to 0'), false);
+  for (const term of ['language_server', 'sir_flash_lite', 'severe_internal_risks_agy', 'RESOURCE_EXHAUSTED']) {
+    assert.equal(visible.includes(term), false, term);
+  }
+});
+
+test('includeSafetyMonitor copy explains independent control and avoids internal terms', () => {
   const ui = createSettingsUi();
   let tree = ui.renderSettings();
   ui.find(tree, 'agy-settings-cat-features').props.onClick();
   tree = ui.renderSettings();
   const row = ui.find(tree, 'agy-setting-row-includeSafetyMonitor');
   assert.ok(row);
-  assert.ok(ui.collectText(row).includes('后台安检监测'));
+  const rowText = ui.collectText(row);
+  assert.ok(rowText.includes('独立控制'));
+  assert.ok(rowText.includes('估算的后台安检消耗'));
+  assert.equal(rowText.includes('总开关'), false);
   const visible = ui.collectText(tree);
   assert.equal(visible.includes('language_server'), false);
   assert.equal(visible.includes('sir_flash_lite'), false);
+  assert.equal(visible.includes('severe_internal_risks_agy'), false);
+  assert.equal(visible.includes('RESOURCE_EXHAUSTED'), false);
 });
 
 test('cache guard UI copy and overlay labels are translated in every locale pack without technical jargon', () => {
@@ -445,6 +601,30 @@ test('cache guard UI copy and overlay labels are translated in every locale pack
     assert.ok(visible.includes(label), `missing zh-CN label ${label}`);
   }
   assert.doesNotMatch(visible, /TTL|Keepalive|PreInvocation|prefix_drift|IsDaemon/i);
+  for (const sentence of [
+    '不会改变服务端真实的缓存过期时间',
+    '可能消耗额度',
+    '不会修改或停止软件自带的安全检查',
+    '独立控制是否将估算的后台安检消耗并入用量统计与请求事件'
+  ]) {
+    assert.ok(visible.includes(sentence), `missing zh-CN copy ${sentence}`);
+  }
+  assert.equal(visible.includes('0 表示关闭'), false);
+  assert.equal(visible.includes('阈值设为 0'), false);
+  const englishUi = createSettingsUi({ language: 'en' });
+  let englishTree = englishUi.renderSettings();
+  englishUi.find(englishTree, 'agy-settings-cat-features').props.onClick();
+  englishTree = englishUi.renderSettings();
+  const englishVisible = englishUi.collectText(englishTree);
+  for (const sentence of [
+    'Assumed duration used for the local countdown and expiry estimate',
+    'may use quota',
+    'Read-only monitoring of local logs for background safety checks',
+    'Independently controls whether estimated background safety-check usage is included'
+  ]) {
+    assert.ok(englishVisible.includes(sentence), `missing en copy ${sentence}`);
+  }
+  assert.equal(englishVisible.includes('set the threshold to 0'), false);
   const keys = [
     'Cache & background protection',
     'Cache lifetime',
@@ -465,13 +645,33 @@ test('cache guard UI copy and overlay labels are translated in every locale pack
     'Auto warm-up in this conversation',
     'Warm-up limit',
     'Reset to global',
-    'Off by default. Includes background safety-check usage in Usage and Request Events. Reading safety-check records is also controlled by the Background safety checks master switch in Cache & background protection.',
-    'Turned off. Background safety checks have stopped.',
+    'Assumed duration used for the local countdown and expiry estimate; it does not change server-side cache expiration. Default 5 minutes, adjustable from 1 to 60 minutes.',
+    'Off by default. While a conversation is idle, automatically sends a small request to the model before the cache expires (may use quota); see the limits below.',
+    'On by default. Commands waiting longer than the threshold move to the background automatically so the conversation stays responsive.',
+    'Commands waiting longer than this many seconds move to the background automatically (1 to 86400 seconds, default 1800).',
+    'On by default. Read-only monitoring of local logs for background safety checks and rate-limit risk. It does not change or stop built-in safety checks; turning it off only stops monitoring and display.',
+    'Off by default. Independently controls whether estimated background safety-check usage is included in Usage and Request Events.',
+    'Log monitoring is off (built-in safety checks are unaffected).',
     'View check status',
     'Hide check status',
     'Check again',
     'Checking status…',
     'Running normally',
+    'Risk alert',
+    'Worth watching',
+    'Risk details',
+    'Suggested actions',
+    'Some log lines were too long or have been cleaned up, so current statistics may be incomplete.',
+    'Main triggers',
+    'Upgraded after quick-check failure',
+    'Unsupported tool',
+    'Unrecognized command',
+    'background model',
+    'quota limited',
+    'rate limit',
+    'about',
+    'k characters',
+    'characters',
     'No safety-check records yet',
     'Logs not found',
     'Currently unavailable',
