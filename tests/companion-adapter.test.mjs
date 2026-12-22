@@ -39,6 +39,7 @@ import {
   sanitizeImportedSettings
 } from '../lib/settings.mjs';
 import { createExternalAgentMcpServer } from '../scripts/external-agent-mcp.mjs';
+import { isolatedHostEnv } from './external-env-helpers.mjs';
 import { SUPPORTED_LANGUAGES, getLocalePack } from '../lib/locales/index.mjs';
 import { toZhTw } from '../lib/zh-tw.mjs';
 
@@ -686,6 +687,7 @@ test('real companion adapter end-to-end: zero auto-exec until trusted, probe, as
     const mcp = createExternalAgentMcpServer({
       service,
       dataDir,
+      env: isolatedHostEnv(),
       writeMessage: msg => messages.push(msg)
     });
     await mcp.dispatchMessage({
