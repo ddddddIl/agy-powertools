@@ -236,15 +236,16 @@ test('features cache guard group renders all five global settings after telemetr
   assert.equal(ui.find(tree, 'agy-setting-idleWakeupNotify').props.checked, false);
 });
 
-test('cache guard sub-items expand, accept valid values, and reset to defaults', () => {
+test('cache guard sub-items stay visible when global warm-up toggle is off, accept valid values, and reset to defaults', () => {
   const ui = createSettingsUi();
   let tree = ui.renderSettings();
   ui.find(tree, 'agy-settings-cat-features').props.onClick();
   tree = ui.renderSettings();
-  assert.equal(ui.find(tree, 'agy-setting-row-cacheAutoKeepaliveMaxCount'), null);
-  assert.equal(ui.find(tree, 'agy-setting-row-cacheAutoKeepaliveLeadSec'), null);
-  assert.equal(ui.find(tree, 'agy-setting-row-cacheAutoKeepaliveMinTokens'), null);
-  assert.equal(ui.find(tree, 'agy-setting-row-cacheAutoKeepaliveAllowCold'), null);
+  assert.equal(ui.find(tree, 'agy-setting-cacheAutoKeepalive').props.checked, false);
+  assert.ok(ui.find(tree, 'agy-setting-row-cacheAutoKeepaliveOptions'));
+  for (const key of ['cacheAutoKeepaliveMaxCount', 'cacheAutoKeepaliveLeadSec', 'cacheAutoKeepaliveMinTokens', 'cacheAutoKeepaliveAllowCold']) {
+    assert.ok(ui.find(tree, `agy-setting-row-${key}`), `missing visible sub-item ${key}`);
+  }
 
   ui.find(tree, 'agy-setting-cacheTtlMinutes').props.onChange({ target: { value: '12' } });
   assert.deepEqual(ui.changes.at(-1), { cacheTtlMinutes: 12 });
@@ -329,6 +330,147 @@ test('cache guard sub-items expand, accept valid values, and reset to defaults',
     safetyMonitorEnabled: true,
     safetyMonitorAlertNotify: false
   });
+});
+
+test('cache keepalive lead time renders dynamic minute conversion and new copy', () => {
+  const ui = createSettingsUi();
+  let tree = ui.renderSettings();
+  ui.find(tree, 'agy-settings-cat-features').props.onClick();
+  tree = ui.renderSettings();
+  const rowText = () => ui.collectText(ui.find(tree, 'agy-setting-row-cacheAutoKeepaliveLeadSec'));
+  const leadUnit = () => ui.find(tree, 'agy-setting-cacheAutoKeepaliveLeadSec-unit');
+  assert.equal(leadUnit().props.className, 'pt-guard-unit');
+  assert.ok(rowText().includes('默认 60'));
+  assert.ok(rowText().includes('约 1 分钟'));
+  assert.ok(rowText().includes('在缓存过期前多少秒开始续温（10 到 180 秒，默认 60 秒）。'));
+  assert.ok(ui.collectText(ui.find(tree, 'agy-setting-row-cacheAutoKeepalive')).includes('默认关闭。开启后新对话会默认启用续温：对话空闲、缓存即将到期前自动向模型发送一次小请求以续温（可能消耗额度）。下方参数和盈亏参考图始终可调，在浮层中为单个会话手动开启时同样沿用。'));
+
+  ui.find(tree, 'agy-setting-cacheAutoKeepaliveLeadSec').props.onChange({ target: { value: '90' } });
+  assert.deepEqual(ui.changes.at(-1), { cacheAutoKeepaliveLeadSec: 90 });
+  tree = ui.renderSettings();
+  assert.ok(rowText().includes('约 1.5 分钟'));
+
+  ui.find(tree, 'agy-setting-cacheAutoKeepaliveLeadSec').props.onChange({ target: { value: '45' } });
+  assert.deepEqual(ui.changes.at(-1), { cacheAutoKeepaliveLeadSec: 45 });
+  tree = ui.renderSettings();
+  assert.ok(rowText().includes('约 0.8 分钟'));
+
+  const enUi = createSettingsUi({ language: 'en' });
+  let enTree = enUi.renderSettings();
+  enUi.find(enTree, 'agy-settings-cat-features').props.onClick();
+  enTree = enUi.renderSettings();
+  const enRowText = enUi.collectText(enUi.find(enTree, 'agy-setting-row-cacheAutoKeepaliveLeadSec'));
+  assert.ok(enRowText.includes('Start keeping the cache warm this many seconds before expiry (10 to 180 seconds, default 60).'));
+  assert.ok(enRowText.includes('about 1 min'));
+  assert.ok(enUi.collectText(enUi.find(enTree, 'agy-setting-row-cacheAutoKeepalive')).includes('The options and chart below are always adjustable'));
+});
+
+test('number inputs keep a local draft, commit valid integers, and restore saved values', () => {
+  const ui = createSettingsUi();
+  let tree = ui.renderSettings();
+  ui.find(tree, 'agy-settings-cat-features').props.onClick();
+  tree = ui.renderSettings();
+  let input = ui.find(tree, 'agy-setting-cacheTtlMinutes');
+  assert.equal(input.props.value, 5);
+  assert.equal(typeof input.props.value, 'number');
+  const beforeClear = ui.changes.length;
+  input.props.onChange({ target: { value: '' } });
+  assert.equal(ui.changes.length, beforeClear);
+  tree = ui.renderSettings();
+  input = ui.find(tree, 'agy-setting-cacheTtlMinutes');
+  assert.equal(input.props.value, '');
+  input.props.onChange({ target: { value: '1' } });
+  assert.deepEqual(ui.changes.at(-1), { cacheTtlMinutes: 1 });
+  input.props.onChange({ target: { value: '12' } });
+  assert.deepEqual(ui.changes.at(-1), { cacheTtlMinutes: 12 });
+  tree = ui.renderSettings();
+  input = ui.find(tree, 'agy-setting-cacheTtlMinutes');
+  assert.equal(input.props.value, '12');
+
+  const beforeInvalid = ui.changes.length;
+  input.props.onChange({ target: { value: 'abc' } });
+  assert.equal(ui.changes.length, beforeInvalid);
+  input.props.onChange({ target: { value: '61' } });
+  assert.equal(ui.changes.length, beforeInvalid);
+  tree = ui.renderSettings();
+  input = ui.find(tree, 'agy-setting-cacheTtlMinutes');
+  assert.equal(input.props.value, '61');
+  input.props.onBlur();
+  tree = ui.renderSettings();
+  input = ui.find(tree, 'agy-setting-cacheTtlMinutes');
+  assert.equal(input.props.value, 12);
+  assert.equal(typeof input.props.value, 'number');
+
+  input.props.onChange({ target: { value: '' } });
+  tree = ui.renderSettings();
+  input = ui.find(tree, 'agy-setting-cacheTtlMinutes');
+  assert.equal(input.props.value, '');
+  input.props.onBlur();
+  tree = ui.renderSettings();
+  input = ui.find(tree, 'agy-setting-cacheTtlMinutes');
+  assert.equal(input.props.value, 12);
+
+  input.props.onChange({ target: { value: '0' } });
+  tree = ui.renderSettings();
+  input = ui.find(tree, 'agy-setting-cacheTtlMinutes');
+  assert.equal(input.props.value, '0');
+  input.props.onKeyDown({ key: 'Enter' });
+  tree = ui.renderSettings();
+  input = ui.find(tree, 'agy-setting-cacheTtlMinutes');
+  assert.equal(input.props.value, 12);
+
+  input.props.onChange({ target: { value: 'abc' } });
+  tree = ui.renderSettings();
+  input = ui.find(tree, 'agy-setting-cacheTtlMinutes');
+  assert.equal(input.props.value, 'abc');
+  input.props.onKeyDown({ key: 'Escape' });
+  tree = ui.renderSettings();
+  input = ui.find(tree, 'agy-setting-cacheTtlMinutes');
+  assert.equal(input.props.value, 12);
+});
+
+test('subagent timeout number inputs share the same draft behavior', () => {
+  const ui = createSettingsUi({ externalSubagents: true });
+  let tree = ui.renderSettings();
+  ui.find(tree, 'agy-settings-cat-beta').props.onClick();
+  tree = ui.renderSettings();
+  let input = ui.find(tree, 'agy-setting-externalWorkerTimeoutMinutes');
+  assert.ok(input);
+  assert.equal(input.props.value, 0);
+  assert.equal(input.props.min, 0);
+  assert.equal(input.props.max, 1440);
+  const beforeClear = ui.changes.length;
+  input.props.onChange({ target: { value: '' } });
+  assert.equal(ui.changes.length, beforeClear);
+  tree = ui.renderSettings();
+  input = ui.find(tree, 'agy-setting-externalWorkerTimeoutMinutes');
+  assert.equal(input.props.value, '');
+  input.props.onChange({ target: { value: '15' } });
+  assert.deepEqual(ui.changes.at(-1), { externalWorkerTimeoutMinutes: 15 });
+  tree = ui.renderSettings();
+  input = ui.find(tree, 'agy-setting-externalWorkerTimeoutMinutes');
+  assert.equal(input.props.value, '15');
+
+  const beforeInvalid = ui.changes.length;
+  input.props.onChange({ target: { value: '2000' } });
+  assert.equal(ui.changes.length, beforeInvalid);
+  tree = ui.renderSettings();
+  input = ui.find(tree, 'agy-setting-externalWorkerTimeoutMinutes');
+  assert.equal(input.props.value, '2000');
+  input.props.onBlur();
+  tree = ui.renderSettings();
+  input = ui.find(tree, 'agy-setting-externalWorkerTimeoutMinutes');
+  assert.equal(input.props.value, 15);
+  assert.equal(typeof input.props.value, 'number');
+
+  input.props.onChange({ target: { value: '' } });
+  tree = ui.renderSettings();
+  input = ui.find(tree, 'agy-setting-externalWorkerTimeoutMinutes');
+  assert.equal(input.props.value, '');
+  input.props.onKeyDown({ key: 'Enter' });
+  tree = ui.renderSettings();
+  input = ui.find(tree, 'agy-setting-externalWorkerTimeoutMinutes');
+  assert.equal(input.props.value, 15);
 });
 
 test('cache guard sub-items only expand under their parent conditions', () => {
