@@ -6,7 +6,8 @@ import {
   MANUAL_KEEPALIVE_COOLDOWN_MS,
   computeCacheCountdown,
   createKeepaliveScheduler,
-  evaluateKeepaliveEligibility
+  evaluateKeepaliveEligibility,
+  isKeepaliveText
 } from '../lib/cache-keepalive.mjs';
 
 const NOW = 1_700_000_000_000;
@@ -520,4 +521,15 @@ test('scheduler skips recording when disposed mid-flight', async () => {
   const results = await pending;
   assert.equal(records.length, 0);
   assert.equal(results[0].sent, true);
+});
+
+test('isKeepaliveText recognizes current prompt and legacy keepalive markers', () => {
+  assert.equal(isKeepaliveText(KEEPALIVE_PROMPT), true);
+  assert.equal(isKeepaliveText(`前缀 ${KEEPALIVE_PROMPT} 后缀`), true);
+  for (const text of ['[agy-dart TTL保活]', '[agy-dart TTL保活] 请回复', '[agy-dart TTL Keepalive]', '[agy-dart TTL keepalive] 继续缓存', '前缀 [agy-dart TTL Keepalive] 后缀']) {
+    assert.equal(isKeepaliveText(text), true, text);
+  }
+  for (const text of ['', '普通消息', '[agy-dart TTL]', '[agy-dart TTL KeepaliveX]', null, undefined, 123, {}, []]) {
+    assert.equal(isKeepaliveText(text), false, String(text));
+  }
 });

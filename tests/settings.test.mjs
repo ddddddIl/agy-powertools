@@ -18,6 +18,7 @@ import {
   EXTERNAL_PERMISSIONS,
   EXTERNAL_WORKER_EFFORTS,
   formatPromptEnhanceHotkey,
+  isExternalSubagentsEffectivelyEnabled,
   isValidPromptEnhanceHotkey,
   matchPromptEnhanceHotkey,
   NON_PORTABLE_SETTING_KEYS,
@@ -2431,7 +2432,107 @@ test('external profile settings default safely, validate strict profile shape, a
     assert.equal(store.reset().externalAllowProfileSwitch, false);
     assert.equal(store.get().externalDefaultProfileId, '');
     assert.deepEqual(store.get().externalProfiles, []);
+
+    assert.equal(NON_PORTABLE_SETTING_KEYS.has('externalProfiles'), true);
+    assert.equal(NON_PORTABLE_SETTING_KEYS.has('externalDefaultProfileId'), true);
+    assert.equal(NON_PORTABLE_SETTING_KEYS.has('externalAllowProfileSwitch'), true);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('cache and background protection settings use updated defaults, ranges, and portable export/import', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-settings-foundation-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const store = createSettingsStore(dir);
+  const defaults = store.get();
+  assert.equal(defaults.cacheAutoKeepaliveLeadSec, 60);
+  assert.equal(defaults.cacheAutoKeepaliveAllowCold, false);
+  assert.equal(defaults.safetyMonitorAlertNotify, false);
+  assert.equal(defaults.externalWorkerTimeoutMinutes, 0);
+  assert.equal(defaults.externalWorkerIdleTimeoutMinutes, 0);
+  assert.equal(defaults.daemonAutoPromoteMinTimeoutSec, 1800);
+
+  for (const value of [10, 60, 180]) {
+    assert.equal(store.set({ cacheAutoKeepaliveLeadSec: value }).cacheAutoKeepaliveLeadSec, value);
+  }
+  for (const value of [9, 181, 10.5, '60', null]) {
+    assert.throws(() => store.set({ cacheAutoKeepaliveLeadSec: value }), /设置/);
+  }
+  assert.equal(store.set({ cacheAutoKeepaliveLeadSec: 60 }).cacheAutoKeepaliveLeadSec, 60);
+
+  for (const value of [1, 1800, 86400]) {
+    assert.equal(store.set({ daemonAutoPromoteMinTimeoutSec: value }).daemonAutoPromoteMinTimeoutSec, value);
+  }
+  for (const value of [0, 86401, 1.5, '1800', null]) {
+    assert.throws(() => store.set({ daemonAutoPromoteMinTimeoutSec: value }), /设置/);
+  }
+  assert.equal(store.set({ daemonAutoPromoteMinTimeoutSec: 1800 }).daemonAutoPromoteMinTimeoutSec, 1800);
+
+  for (const key of ['externalWorkerTimeoutMinutes', 'externalWorkerIdleTimeoutMinutes']) {
+    for (const value of [0, 30, 120, 100000, 525600]) {
+      assert.equal(store.set({ [key]: value })[key], value);
+    }
+    for (const value of [-1, 525601, 1.5, '30', null]) {
+      assert.throws(() => store.set({ [key]: value }), /设置/);
+    }
+    assert.equal(store.set({ [key]: 0 })[key], 0);
+  }
+
+  for (const key of ['cacheAutoKeepaliveAllowCold', 'safetyMonitorAlertNotify']) {
+    assert.equal(store.set({ [key]: true })[key], true);
+    assert.equal(store.set({ [key]: false })[key], false);
+    for (const value of ['true', 1, null]) {
+      assert.throws(() => store.set({ [key]: value }), /设置/);
+    }
+  }
+
+  const profile = { id: 'profile_a', name: '配置 A', target: 'codex::gpt-5', permission: 'read-only' };
+  store.set({
+    externalProfiles: [profile],
+    externalDefaultProfileId: 'profile_a',
+    externalAllowProfileSwitch: true,
+    externalWorkerTimeoutMinutes: 120,
+    externalWorkerIdleTimeoutMinutes: 30,
+    cacheTtlMinutes: 12,
+    cacheAutoKeepalive: true,
+    cacheAutoKeepaliveMaxCount: 3,
+    cacheAutoKeepaliveLeadSec: 90,
+    cacheAutoKeepaliveMinTokens: 20000,
+    cacheAutoKeepaliveAllowCold: true,
+    idleWakeupGuard: 'record',
+    idleWakeupNotify: true,
+    daemonAutoPromote: false,
+    daemonAutoPromoteMinTimeoutSec: 1200,
+    safetyMonitorEnabled: false,
+    safetyMonitorAlertNotify: true
+  });
+  const localKeys = ['externalProfiles', 'externalDefaultProfileId', 'externalAllowProfileSwitch', 'externalWorkerTimeoutMinutes', 'externalWorkerIdleTimeoutMinutes'];
+  const portableKeys = ['cacheTtlMinutes', 'cacheAutoKeepalive', 'cacheAutoKeepaliveMaxCount', 'cacheAutoKeepaliveLeadSec', 'cacheAutoKeepaliveMinTokens', 'cacheAutoKeepaliveAllowCold', 'idleWakeupGuard', 'idleWakeupNotify', 'daemonAutoPromote', 'daemonAutoPromoteMinTimeoutSec', 'safetyMonitorEnabled', 'safetyMonitorAlertNotify'];
+  const exported = exportSettingsPayload(store.get());
+  for (const key of localKeys) assert.equal(NON_PORTABLE_SETTING_KEYS.has(key), true, `${key} must be non-portable`);
+  for (const key of portableKeys) assert.equal(exported.settings[key], store.get()[key], `${key} must be exported`);
+  for (const key of localKeys) assert.equal(Object.hasOwn(exported.settings, key), false, `${key} must be skipped by export`);
+
+  const imported = sanitizeImportedSettings({
+    format: SETTINGS_EXPORT_FORMAT,
+    schemaVersion: SETTINGS_EXPORT_SCHEMA_VERSION,
+    settings: Object.fromEntries([...localKeys, ...portableKeys].map(key => [key, store.get()[key]]))
+  });
+  for (const key of localKeys) assert.ok(imported.skippedKeys.includes(key), `${key} must be skipped by import`);
+  for (const key of portableKeys) assert.equal(imported.patch[key], store.get()[key], `${key} must be imported`);
+});
+
+test('isExternalSubagentsEffectivelyEnabled requires global switch, externalSubagents, and a non-empty profile list', () => {
+  const profile = { id: 'profile_a', name: '配置 A', target: 'codex::gpt-5' };
+  assert.equal(isExternalSubagentsEffectivelyEnabled(), false);
+  assert.equal(isExternalSubagentsEffectivelyEnabled(DEFAULT_SETTINGS), false);
+  assert.equal(isExternalSubagentsEffectivelyEnabled({}), false);
+  assert.equal(isExternalSubagentsEffectivelyEnabled({ externalSubagents: true, externalProfiles: [profile] }), true);
+  assert.equal(isExternalSubagentsEffectivelyEnabled({ enabled: true, externalSubagents: true, externalProfiles: [profile] }), true);
+  assert.equal(isExternalSubagentsEffectivelyEnabled({ enabled: false, externalSubagents: true, externalProfiles: [profile] }), false);
+  assert.equal(isExternalSubagentsEffectivelyEnabled({ externalSubagents: false, externalProfiles: [profile] }), false);
+  assert.equal(isExternalSubagentsEffectivelyEnabled({ externalSubagents: true, externalProfiles: [] }), false);
+  assert.equal(isExternalSubagentsEffectivelyEnabled({ externalSubagents: true, externalProfiles: null }), false);
+  assert.equal(isExternalSubagentsEffectivelyEnabled({ externalSubagents: true, externalProfiles: { length: 1 } }), false);
 });

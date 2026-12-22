@@ -255,7 +255,7 @@ test('cache guard sub-items expand, accept valid values, and reset to defaults',
   assert.equal(maxCount.props.value, 1);
   assert.equal(maxCount.props.min, 0);
   assert.equal(maxCount.props.max, 99);
-  assert.equal(lead.props.value, 30);
+  assert.equal(lead.props.value, 60);
   assert.equal(lead.props.min, 5);
   assert.equal(lead.props.max, 180);
   assert.equal(minTokens.props.value, 10000);
@@ -291,7 +291,7 @@ test('cache guard sub-items expand, accept valid values, and reset to defaults',
     cacheTtlMinutes: 5,
     cacheAutoKeepalive: false,
     cacheAutoKeepaliveMaxCount: 1,
-    cacheAutoKeepaliveLeadSec: 30,
+    cacheAutoKeepaliveLeadSec: 60,
     cacheAutoKeepaliveMinTokens: 10000,
     idleWakeupGuard: 'block',
     idleWakeupNotify: false,
