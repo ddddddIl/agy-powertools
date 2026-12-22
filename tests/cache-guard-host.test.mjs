@@ -334,6 +334,20 @@ test('safetyMonitor.status RPC is independent of includeSafetyMonitor and skips 
   const directReport = await host.safetyMonitor.report({ language: 'en' });
   assert.equal(directReport.ok, true);
   assert.ok(directReport.markdown.includes('Background Safety Check Report'));
+  for (const [language, expected, forbidden] of [
+    ['zh-TW', ['背景安檢排查報告', '常規安檢'], '后台安检排查报告'],
+    ['ja', ['バックグラウンド安全チェックレポート', '通常チェック'], null],
+    ['fr', ['Rapport de contrôle de sécurité en arrière-plan', 'Contrôles courants'], null],
+    ['de', ['Bericht zur Sicherheitsprüfung im Hintergrund', 'Regelmäßige Prüfungen'], null]
+  ]) {
+    const localized = await host.safetyMonitor.report({ language });
+    assert.equal(localized.ok, true, language);
+    for (const text of expected) assert.ok(localized.markdown.includes(text), `${language}: ${text}`);
+    if (forbidden) assert.equal(localized.markdown.includes(forbidden), false, `${language}: simplified heading leaked`);
+    if (language !== 'ja' && language !== 'zh-TW') {
+      assert.equal(/[一-鿿぀-ヿ]/.test(localized.markdown), false, `${language}: CJK or kana leaked`);
+    }
+  }
 
   reads.mock.resetCalls();
   const unavailable = await host.safetyMonitor.status({ remote: true });
@@ -435,6 +449,83 @@ test('safety alert notifications respect the opt-in setting, risk threshold, and
   clock += 60_000;
   await rpc('safetyMonitor.status');
   assert.equal(alerts.length, 2, 'notifications stay off when the setting is off');
+});
+
+test('safety notifications and reports localize titles, risk text, and markdown across all dashboard languages', async t => {
+  const home = makeDir(t);
+  const dataDir = makeDir(t);
+  const app = join(home, 'app');
+  const logs = join(app, 'logs');
+  mkdirSync(logs, { recursive: true });
+  const logPath = join(logs, 'language_server.log');
+  const now = new Date();
+  const two = value => String(value).padStart(2, '0');
+  const stamp = `${two(now.getMonth() + 1)}${two(now.getDate())} ${two(now.getHours())}:${two(now.getMinutes())}:${two(now.getSeconds())}.000000`;
+  const line = message => `I${stamp}   77 llm_monitor.go:89] ${message}\n`;
+  writeFileSync(logPath, [
+    line('LLM Monitor sir_flash_lite: Calling LLM (model: MODEL_TIER_FLASH_LITE)'),
+    line('HTTP 429 Too Many Requests')
+  ].join(''));
+  const settingsState = {
+    enabled: true,
+    includeCliUsage: false,
+    includeSafetyMonitor: false,
+    safetyMonitorEnabled: true,
+    safetyMonitorAlertNotify: true,
+    language: 'zh-CN'
+  };
+  const alerts = [];
+  let clock = 1_000_000;
+  const { rpc } = await startHost(t, {
+    dataDir,
+    settingsState,
+    parseSessionData: () => ({ steps: [] }),
+    env: { ANTIGRAVITY_USER_DATA_DIR: app, HOME: home, USERPROFILE: home },
+    safetyNotify: payload => alerts.push(payload),
+    safetyNotifyNow: () => clock,
+    safetyNotifyCooldownMs: 0
+  });
+  const expected = {
+    'zh-CN': { title: '需要留意', body: '限流', heading: '后台安检排查报告', report: '常规安检' },
+    'zh-TW': { title: '需要留意', body: '限流', heading: '背景安檢排查報告', report: '常規安檢' },
+    en: { title: 'Worth watching', body: 'rate-limited', heading: 'Background Safety Check Report', report: 'Routine checks' },
+    ja: { title: '注意が必要', body: '制限されました', heading: 'バックグラウンド安全チェックレポート', report: '通常チェック' },
+    fr: { title: 'À surveiller', body: 'limités', heading: 'Rapport de contrôle de sécurité en arrière-plan', report: 'Contrôles courants' },
+    de: { title: 'Beobachten', body: 'begrenzt', heading: 'Bericht zur Sicherheitsprüfung im Hintergrund', report: 'Regelmäßige Prüfungen' },
+    ko: { title: '주의 필요', body: '속도 제한', heading: '백그라운드 안전 검사 보고서', report: '일반 검사' },
+    es: { title: 'Conviene vigilar', body: 'limitadas', heading: 'Informe de comprobación de seguridad en segundo plano', report: 'Comprobaciones rutinarias' },
+    ru: { title: 'Стоит наблюдать', body: 'ограничены', heading: 'Отчёт о фоновой проверке безопасности', report: 'Обычные проверки' },
+    vi: { title: 'Cần chú ý', body: 'bị giới hạn', heading: 'Báo cáo kiểm tra an toàn chạy nền', report: 'Kiểm tra thường' },
+    'pt-BR': { title: 'Vale acompanhar', body: 'limitadas', heading: 'Relatório de verificação de segurança em segundo plano', report: 'Verificações rotineiras' },
+    tr: { title: 'Dikkat edilmeli', body: 'sınırlandı', heading: 'Arka plan güvenlik denetimi raporu', report: 'Rutin denetimler' },
+    th: { title: 'ควรจับตา', body: 'ถูกจำกัดอัตรา', heading: 'รายงานการตรวจสอบความปลอดภัยเบื้องหลัง', report: 'การตรวจสอบทั่วไป' }
+  };
+  let zhCnBody = '';
+  for (const [language, words] of Object.entries(expected)) {
+    settingsState.language = language;
+    clock += 1000;
+    const status = await rpc('safetyMonitor.status');
+    assert.equal(status.risk.level, 'warn', language);
+    const alert = alerts.at(-1);
+    assert.ok(alert, `${language}: missing notification`);
+    assert.equal(alert.title, words.title, `${language}: title`);
+    assert.ok(alert.body.includes(words.body), `${language}: body keyword`);
+    if (language === 'zh-CN') zhCnBody = alert.body;
+    if (language === 'zh-TW') {
+      assert.notEqual(alert.body, zhCnBody, 'zh-TW body must use traditional characters');
+      assert.ok(/[小時繼續]/.test(alert.body), 'zh-TW body must use traditional characters');
+    }
+    const report = await rpc('safetyMonitor.report', { language });
+    assert.equal(report.ok, true, language);
+    assert.ok(report.markdown.startsWith(`# ${words.heading}`), `${language}: report heading`);
+    assert.ok(report.markdown.includes(words.report), `${language}: report keyword`);
+    if (language === 'zh-TW') {
+      assert.equal(report.markdown.includes('后台安检排查报告'), false, 'zh-TW report keeps simplified heading');
+    }
+    if (!['zh-CN', 'zh-TW', 'ja'].includes(language)) {
+      assert.equal(/[一-鿿぀-ヿ]/.test(alert.title + alert.body + report.markdown), false, `${language}: CJK or kana leaked`);
+    }
+  }
 });
 
 test('host RPC cacheGuard.state/override/reset share session state without HTTP handler', async t => {

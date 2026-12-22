@@ -747,6 +747,7 @@ test('attribute localization preserves dynamic React title/placeholder updates w
 });
 
 import { getLocalePack, SUPPORTED_LANGUAGES } from '../lib/locales/index.mjs';
+import { safetyMonitorPatterns } from '../lib/locales/safety-monitor.mjs';
 import { nativeSource, swarmI18nSource } from '../lib/native-host.mjs';
 
 const packLanguages = SUPPORTED_LANGUAGES.filter(language => getLocalePack(language));
@@ -3590,6 +3591,24 @@ test('safety event and inline model picker strings are localized across the dash
   }
 });
 
+
+test('safety monitor locale patterns stay localized without forbidden separators', () => {
+  const languages = ['fr', 'ja', 'ko', 'de', 'es', 'ru', 'vi', 'pt-BR', 'tr', 'th'];
+  const base = safetyMonitorPatterns('fr');
+  assert.ok(base.length > 20);
+  for (const language of languages) {
+    const patterns = safetyMonitorPatterns(language);
+    assert.deepEqual(patterns.map(([pattern]) => pattern), base.map(([pattern]) => pattern), language);
+    for (const [pattern, template] of patterns) {
+      assert.ok(typeof template === 'string' && template.trim(), `${language}: empty template for ${pattern}`);
+      assert.doesNotMatch(template, /[\u00b7\u2022\u2027\u30fb]/u, `${language}: forbidden separator in ${pattern}`);
+      assert.doesNotThrow(() => new RegExp(pattern), `${language}: invalid pattern ${pattern}`);
+      if (language !== 'ja') {
+        assert.doesNotMatch(template, /[\u4e00-\u9fff\u3040-\u30ff]/u, `${language}: CJK or kana leaked in ${pattern}`);
+      }
+    }
+  }
+});
 
 test('native labels added for versions 2.37 and 2.38 have entries in all thirteen languages', () => {
   const source = readFileSync('lib/native-i18n.js', 'utf8').replace(

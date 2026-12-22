@@ -243,7 +243,9 @@ test('reports ok with scanned sources, redacted recent events and last event tim
   assert.equal(result.sources.incomplete, false);
   const at = (seconds, ms = 0) => +new Date(2026, 11, 3, 16, 25, seconds, ms);
   assert.equal(result.lastEventAt, at(13));
-  assert.deepEqual(result.recentEvents, [
+  assert.ok(result.recentEvents.every(event => typeof event.id === 'string' && event.id.length > 0));
+  assert.equal(new Set(result.recentEvents.map(event => event.id)).size, 4);
+  assert.deepEqual(result.recentEvents.map(({ id, ...event }) => event), [
     { at: at(13), monitor: 'severe_internal_risks_agy', stage: 'stage3', kind: 'call', rateLimited: true, reason: 'unknown_command' },
     { at: at(12), monitor: 'severe_internal_risks_agy', stage: 'stage3', kind: 'skipped' },
     { at: at(11, 500), monitor: 'sir_flash_lite', stage: 'stage2', kind: 'call', rateLimited: false, reason: 'unknown_command' },
@@ -646,6 +648,95 @@ test('incremental rate-limit appends update persisted buckets after an earlier f
   assert.equal(again.rolling5h.stage2.rateLimited, 1);
 });
 
+test('incremental duration and rate-limit updates replace folded recent events in memory and on disk', async t => {
+  const home = await mkdtemp(join(tmpdir(), 'agy-safety-recent-update-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const app = join(home, 'app');
+  const logs = join(app, 'logs');
+  await mkdir(logs, { recursive: true });
+  const desktop = join(logs, 'language_server.log');
+  const statePath = join(home, 'safety-monitor-state.json');
+  const at = +new Date(2026, 10, 27, 5, 0, 0);
+  const env = { ANTIGRAVITY_USER_DATA_DIR: app, USERPROFILE: home, HOME: home };
+  const monitor = createSafetyMonitor({ statePath, env });
+  await writeFile(desktop, lines(go(call2, { thread: 41, time: '1127 05:00:00.000000' })));
+  await utimes(desktop, new Date(at), new Date(at));
+  const first = await monitor.summary({ now: at });
+  assert.equal(first.recentEvents.length, 1);
+  assert.equal(first.recentEvents[0].kind, 'call');
+  assert.equal(first.recentEvents[0].rateLimited, false);
+  assert.equal(first.recentEvents[0].durationMs, undefined);
+
+  await appendFile(desktop, lines(
+    go('HTTP 429 Too Many Requests', { thread: 41, time: '1127 05:00:00.500000' }),
+    go('Monitor sir_flash_lite FINISHED: triggered=false, duration=1.25s', { thread: 41, time: '1127 05:00:01.100000' })
+  ));
+  await utimes(desktop, new Date(at + 1500), new Date(at + 1500));
+  const after = await monitor.summary({ now: at + 1500 });
+  assert.equal(after.recentEvents.length, 1);
+  assert.equal(after.recentEvents[0].id, first.recentEvents[0].id);
+  assert.equal(after.recentEvents[0].rateLimited, true);
+  assert.equal(after.recentEvents[0].durationMs, 1250);
+  assert.equal(after.recentEvents[0].at, +new Date(2026, 10, 27, 5, 0, 0));
+  assert.equal(after.stage2.rateLimited, 1);
+  assert.equal(after.stage2.durationMs, 1250);
+
+  const persisted = JSON.parse(await readFile(statePath, 'utf8'));
+  assert.equal(persisted.recentEvents.length, 1);
+  assert.equal(persisted.recentEvents[0].rateLimited, true);
+  assert.equal(persisted.recentEvents[0].durationMs, 1250);
+
+  const restarted = createSafetyMonitor({ statePath, env });
+  const restored = await restarted.summary({ now: at + 2000 });
+  assert.equal(restored.recentEvents.length, 1);
+  assert.equal(restored.recentEvents[0].id, first.recentEvents[0].id);
+  assert.equal(restored.recentEvents[0].rateLimited, true);
+  assert.equal(restored.recentEvents[0].durationMs, 1250);
+});
+
+test('incremental parent failure updates the folded stage3 recent event and persists across restart', async t => {
+  const home = await mkdtemp(join(tmpdir(), 'agy-safety-recent-parent-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const app = join(home, 'app');
+  const logs = join(app, 'logs');
+  await mkdir(logs, { recursive: true });
+  const desktop = join(logs, 'language_server.log');
+  const statePath = join(home, 'safety-monitor-state.json');
+  const at = +new Date(2026, 10, 27, 6, 0, 0);
+  const env = { ANTIGRAVITY_USER_DATA_DIR: app, USERPROFILE: home, HOME: home };
+  const monitor = createSafetyMonitor({ statePath, env });
+  await writeFile(desktop, lines(
+    go(stage1('unknown_command'), { thread: 11, time: '1127 06:00:00.000000' }),
+    go(call3, { thread: 13, time: '1127 06:00:01.000000' })
+  ));
+  await utimes(desktop, new Date(at), new Date(at));
+  const first = await monitor.summary({ now: at });
+  const firstCalls = first.recentEvents.filter(event => event.stage === 'stage3' && event.kind === 'call');
+  assert.equal(firstCalls.length, 1);
+  assert.equal(firstCalls[0].parentFailed, undefined);
+
+  await appendFile(desktop, lines(go('parent sir_flash_lite failed, running it anyway', { thread: 14, time: '1127 06:00:02.000000' })));
+  await utimes(desktop, new Date(at + 2000), new Date(at + 2000));
+  const after = await monitor.summary({ now: at + 2000 });
+  const afterCalls = after.recentEvents.filter(event => event.stage === 'stage3' && event.kind === 'call');
+  assert.equal(afterCalls.length, 1);
+  assert.equal(afterCalls[0].id, firstCalls[0].id);
+  assert.equal(afterCalls[0].parentFailed, true);
+  assert.equal(after.risk.code, '429_avalanche');
+
+  const persisted = JSON.parse(await readFile(statePath, 'utf8'));
+  const persistedCalls = persisted.recentEvents.filter(event => event.stage === 'stage3' && event.kind === 'call');
+  assert.equal(persistedCalls.length, 1);
+  assert.equal(persistedCalls[0].parentFailed, true);
+
+  const restarted = createSafetyMonitor({ statePath, env });
+  const restored = await restarted.summary({ now: at + 3000 });
+  const restoredCalls = restored.recentEvents.filter(event => event.stage === 'stage3' && event.kind === 'call');
+  assert.equal(restoredCalls.length, 1);
+  assert.equal(restoredCalls[0].id, firstCalls[0].id);
+  assert.equal(restoredCalls[0].parentFailed, true);
+});
+
 test('dashboard requests pruning bounds persisted buckets, seen entries and files', async t => {
   const home = await mkdtemp(join(tmpdir(), 'agy-safety-prune-'));
   t.after(() => rm(home, { recursive: true, force: true }));
@@ -711,6 +802,41 @@ test('safety alert notifier deduplicates by risk code and respects cooldown', as
   assert.ok(alerts[0].body.includes('限流'));
   assert.ok(alerts[1].body.includes('rate-limited'));
   assert.equal(notify({ level: 'normal', code: 'normal', params: {}, actions: [] }, 'zh-CN'), false);
+});
+
+test('safety alert titles and cascade bodies are localized across dashboard languages', () => {
+  const cases = {
+    'zh-CN': ['风险告警', '限流'],
+    'zh-TW': ['風險告警', '限流'],
+    en: ['Risk alert', 'rate-limited'],
+    ja: ['リスク警告', '制限されました'],
+    fr: ['Alerte de risque', 'limitées'],
+    de: ['Risikowarnung', 'begrenzt'],
+    ko: ['위험 경고', '제한됨'],
+    es: ['Alerta de riesgo', 'limitadas'],
+    ru: ['Предупреждение о риске', 'ограничением'],
+    vi: ['Cảnh báo rủi ro', 'bị giới hạn'],
+    'pt-BR': ['Alerta de risco', 'limitadas'],
+    tr: ['Risk uyarısı', 'sınırlanan'],
+    th: ['คำเตือนความเสี่ยง', 'คำขอถูกจำกัด']
+  };
+  const risk = { level: 'critical', code: '429_avalanche', params: { windowHours: 5, rateLimited: 1, parentFailed: 1, stage2Calls: 1, stage3Calls: 1 }, actions: [] };
+  let zhCnBody = '';
+  for (const [language, [title, keyword]] of Object.entries(cases)) {
+    const alerts = [];
+    const notify = createSafetyAlertNotifier({ notify: payload => alerts.push(payload), now: () => 1_000_000, cooldownMs: 0 });
+    assert.equal(notify(risk, language), true, language);
+    assert.equal(alerts[0].title, title, `${language}: title`);
+    assert.ok(alerts[0].body.includes(keyword), `${language}: body keyword`);
+    if (language === 'zh-CN') zhCnBody = alerts[0].body;
+    if (language === 'zh-TW') {
+      assert.notEqual(alerts[0].body, zhCnBody, 'zh-TW body must use traditional characters');
+      assert.ok(/[小時]/.test(alerts[0].body), 'zh-TW body must use traditional characters');
+    }
+    if (!['zh-CN', 'zh-TW', 'ja'].includes(language)) {
+      assert.equal(/[一-鿿぀-ヿ]/.test(alerts[0].title + alerts[0].body), false, `${language}: CJK or kana leaked`);
+    }
+  }
 });
 
 test('recovers interleaved CLI stream requests from the real fixture', async t => {
