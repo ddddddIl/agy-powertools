@@ -318,6 +318,34 @@ Die folgenden Erweiterungen werden unabhängig von Community-Autoren gepflegt un
 
 ## Changelog
 
+### v2.20.17
+
+**Fehlerbehebungen**
+- **overview** Aktives Wochenzeitfenster beim Aktualisieren des Kontingents stabil gehalten, sodass die Übersicht nicht mehr zwischen Tages- und Wochenverbrauch flackert
+
+### v2.20.16
+
+**Neue Funktionen**
+- **plugins** Project Style (projektbezogene Farbverläufe, Symbole und Ungelesen-Badges, PR #791) und Command Hang Guard (begrenzt Benachrichtigungs-Timeouts für Hintergrundbefehle gegen stilles Hängenbleiben, PR #808) im Community-Erweiterungsverzeichnis ergänzt
+
+**Fehlerbehebungen**
+- **settings** Gemeinsame Auswahl für Übersetzungs-Engine und Zielsprache an den Anfang der Übersetzungsgruppe verschoben, doppelte Menüs in den drei Unterbereichen entfernt und leere Titel-Schublade ohne KI-Engine ausgeblendet (#807)
+- **quota** Fehlberechnung des Wochenzyklus-Beginns bei leichter Abweichung der zurückgemeldeten Reset-Zeit innerhalb desselben Zyklus behoben
+- **accounts** Unterstützung für das vereinheitlichte Antigravity-2.40-Anmeldetoken-Format für Kontowechsel und Remote-SSH-Kontingentabruf ergänzt (#655)
+- **sidebar** Veraltete Laufzustände abgeschlossener Chats und liegengebliebener Subagenten unterdrückt, sodass laufende Seitenleisten-Effekte und Badges nicht hängen bleiben (PR #792)
+- **sidebar** Projektbezogenes Gesprächslimit beim verzögerten Einbinden der Seitenleiste nach dem Start automatisch erneut angewendet (#800, PR #804)
+- **providers** Maximale Länge für benutzerdefinierte API-Schlüssel von 512 auf 8192 Zeichen erhöht und Warnung beim Überspringen ungültiger Einträge ergänzt (#801, PR #802)
+- **intent** Ausgabetoken-Budget für Gemini-Reasoning-Modelle bei der Eingabevorhersage erhöht, damit Vorschläge nicht leer bleiben (#795, PR #796)
+- **macos** Umbenannte oder neu paketierte Antigravity-Apps anhand der App-Kennung statt nur über den Dateinamen erkannt (PR #786)
+
+### v2.20.15
+
+**Fehlerbehebungen**
+- **codex** Fehlerhafte `(+0 -0)`-Anzeige bei Dateiänderungen durch Codex-Sub-Agenten behoben: echte hinzugefügte/entfernte Zeilen und Diffs werden aus lokalen Sitzungsprotokollen gelesen, ohne Werte wird stattdessen die Änderungsart angezeigt
+
+<details>
+<summary>v2.20.14 / v2.20.0</summary>
+
 ### v2.20.14
 
 **Neue Funktionen**
@@ -347,9 +375,6 @@ Die folgenden Erweiterungen werden unabhängig von Community-Autoren gepflegt un
 **Fehlerbehebungen**
 - **pricing** Neues Tabellenformat der Google AI Studio Preisseite unterstützt, damit das Aktualisieren der Modellpreise in Stable wieder funktioniert (PR #765)
 - **webdav** Speichern von WebDAV-Passwörtern unter WSL behoben, sodass die Windows-Anmeldeinformationsverwaltung korrekt genutzt wird (#767, PR #769)
-
-<details>
-<summary>v2.20.11 / v2.20.0</summary>
 
 ### v2.20.11
 

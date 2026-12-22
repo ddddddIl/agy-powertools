@@ -8190,13 +8190,15 @@ test('Settings Advanced 6th category tab renders inline Beta tags, dropdowns, cu
   opts = { ...opts, language: 'zh-CN' };
   tree = renderTree(React.createElement(panels.Settings));
 
-  // 3. Turn ON betaThinkingTranslate -> sub-drawer uses uniform Select dropdowns
+  // 3. Shared top-level translation engine & target language (Issue #807); sub-drawers carry feature-specific options only
+  assert.ok(findById(tree, 'agy-setting-row-betaThinkingEngine'));
+  assert.ok(findById(tree, 'agy-setting-row-betaTranslateTargetLang'));
+  assert.ok(findById(tree, 'agy-beta-engine-select'));
+  assert.ok(findById(tree, 'agy-beta-target-lang-select'));
   findById(tree, 'agy-setting-betaThinkingTranslate').props.onCheckedChange(true);
   await new Promise(r => setImmediate(r));
   tree = renderTree(React.createElement(panels.Settings));
   assert.ok(findById(tree, 'agy-setting-row-betaThinkingOptions'));
-  assert.ok(findById(tree, 'agy-beta-engine-select'));
-  assert.ok(findById(tree, 'agy-beta-target-lang-select'));
   assert.ok(findById(tree, 'agy-beta-display-select'));
   assert.ok(findById(tree, 'agy-beta-trigger-select'));
   assert.match(collectText(findById(tree, 'agy-beta-target-lang-select')), /跟随界面语言/);
@@ -8206,14 +8208,17 @@ test('Settings Advanced 6th category tab renders inline Beta tags, dropdowns, cu
   assert.equal(opts.betaTranslateTargetLang, 'en');
   assert.match(collectText(findById(tree, 'agy-beta-target-lang-select')), /English/);
 
-  // Turn ON betaSidebarTitleTranslate -> shares the same target language selector and syncs updates
+  // Turn ON betaSidebarTitleTranslate -> no duplicate engine/target-lang dropdowns or empty bubble panel under non-AI engine
   findById(tree, 'agy-setting-betaSidebarTitleTranslate').props.onCheckedChange(true);
   await new Promise(r => setImmediate(r));
   tree = renderTree(React.createElement(panels.Settings));
-  assert.ok(findById(tree, 'agy-beta-title-engine-select'));
-  assert.ok(findById(tree, 'agy-beta-title-target-lang-select'));
-  assert.match(collectText(findById(tree, 'agy-beta-title-target-lang-select')), /English/);
-  findById(tree, 'agy-beta-title-target-lang-select-').props.onClick();
+  assert.ok(findById(tree, 'agy-beta-engine-select'));
+  assert.equal(findById(tree, 'agy-beta-title-engine-select'), null);
+  assert.equal(findById(tree, 'agy-beta-title-target-lang-select'), null);
+  assert.equal(findById(tree, 'agy-beta-activity-engine-select'), null);
+  assert.equal(findById(tree, 'agy-beta-activity-target-lang-select'), null);
+  assert.equal(findById(tree, 'agy-setting-row-betaSidebarTitleOptions'), null);
+  findById(tree, 'agy-beta-target-lang-select-').props.onClick();
   await new Promise(r => setImmediate(r));
   tree = renderTree(React.createElement(panels.Settings));
   assert.equal(opts.betaTranslateTargetLang, '');
@@ -8222,6 +8227,7 @@ test('Settings Advanced 6th category tab renders inline Beta tags, dropdowns, cu
   const beforePromptEditor = opts;
   opts = { ...opts, betaThinkingEngine: 'ai', betaAiModel: 'provider::gpt-5-mini' };
   tree = renderTree(React.createElement(panels.Settings));
+  assert.ok(findById(tree, 'agy-setting-row-betaSidebarTitleOptions'));
   assert.equal(findById(tree, 'agy-beta-title-retitle-now').props.disabled, true);
   activeTitleConversation = 'active-title-id';
   findById(tree, 'agy-beta-title-prompt-input').props.onChange({ target: { value: 'Use an action verb' } });
@@ -8260,6 +8266,7 @@ test('Settings Advanced 6th category tab renders inline Beta tags, dropdowns, cu
   assert.ok(findById(tree, 'agy-provider-proto-gemini'));
   assert.equal(findById(tree, 'agy-provider-proto-ollama'), null);
   assert.equal(findById(tree, 'agy-provider-api-key').props.type, 'password');
+  assert.equal(findById(tree, 'agy-provider-api-key').props.maxLength, 8192);
   findById(tree, 'agy-provider-key-toggle').props.onClick();
   tree = renderTree(React.createElement(panels.Settings));
   assert.equal(findById(tree, 'agy-provider-api-key').props.type, 'text');
@@ -18148,6 +18155,74 @@ test('PR #300: live quota stays scoped to window identity across pending RPCs, r
   assert.equal(env.account(), null);
   assert.equal(count('quota.observe'), observations);
   assert.equal(count('accounts.autoSwitchCandidate'), candidates);
+});
+
+test('refreshing live quota carries matching estimates while quota.observe is in flight and clears them on cycle rollover', async t => {
+  const p = page(true);
+  const options = { enabled: true, multiAccount: false };
+  const resetA = 1_800_000_000_000;
+  const resetB = resetA + 7 * 86_400_000;
+  let currentReset = resetA;
+  let env, pendingObserve;
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  p.context.__agyInitialSettings = options;
+  p.context.__agyPanels = value => { env = value; return { dispose() {} }; };
+  p.context.__agyNativeAdapter.capabilities = () => ({ email: 'u@example.com' });
+  p.context.__agyNativeAdapter.installPage = () => true;
+  p.context.__agyNativeAdapter.service = () => ({
+    retrieveUserQuotaSummary: async () => ({
+      response: {
+        groups: [{
+          displayName: 'Gemini',
+          buckets: [{ bucketId: 'gemini-weekly', window: 'weekly', remainingFraction: 0.55, resetTime: { seconds: Math.floor(currentReset / 1000), nanos: 0 } }]
+        }]
+      }
+    })
+  });
+  p.context.__agyPowertoolsHost = raw => {
+    const req = JSON.parse(raw);
+    const reply = data => p.context.__agyPowertoolsReceive(req.id, data);
+    if (req.method === 'quota.observe') {
+      pendingObserve = reply;
+      return;
+    }
+    queueMicrotask(() => reply(req.method.startsWith('settings.') ? options : {}));
+  };
+  vm.runInContext(source, p.context);
+  t.after(() => p.context.__agyPowertools.dispose());
+  await settle();
+
+  const firstRefresh = env.loadDashboard(true);
+  await settle();
+  assert.ok(pendingObserve);
+  const estA = [{ bucketId: 'gemini-weekly', resetTimeMs: resetA, cycleStartMs: resetA - 5 * 86_400_000, estimateUsd: 100 }];
+  pendingObserve({ estimates: estA });
+  pendingObserve = null;
+  await firstRefresh;
+  await settle();
+  assert.deepEqual(env.estimates(), estA);
+
+  const secondRefresh = env.loadDashboard(true);
+  await settle();
+  assert.ok(pendingObserve);
+  assert.deepEqual(env.estimates(), estA, 'matching estimates must survive while quota.observe is in flight');
+  pendingObserve({ estimates: [], skipped: true });
+  pendingObserve = null;
+  await secondRefresh;
+  await settle();
+  assert.deepEqual(env.estimates(), estA);
+
+  currentReset = resetB;
+  const rolloverRefresh = env.loadDashboard(true);
+  await settle();
+  assert.ok(pendingObserve);
+  assert.deepEqual(env.estimates(), [], 'stale estimates from prior resetTimeMs must not carry over');
+  const estB = [{ bucketId: 'gemini-weekly', resetTimeMs: resetB, cycleStartMs: resetB - 7 * 86_400_000, estimateUsd: 120 }];
+  pendingObserve({ estimates: estB });
+  pendingObserve = null;
+  await rolloverRefresh;
+  await settle();
+  assert.deepEqual(env.estimates(), estB);
 });
 
 test('Overview renders the Codex row only with both options and keeps the collapsed Google badge independent', () => {

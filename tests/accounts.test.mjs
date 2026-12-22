@@ -3605,18 +3605,20 @@ test('v2.17.2 UI: Progress supports failed/skipped & stops spinning when idle, N
   assert.ok(autoUi.find(betaTree, 'agy-setting-row-betaActivityTranslate'));
   assert.ok(autoUi.find(betaTree, 'agy-setting-betaActivityTranslate'));
 
-  // Turning off betaThinkingTranslate still keeps betaActivityTranslate visible with shared engine, target language & clear cache controls
+  // Turning off betaThinkingTranslate still keeps betaActivityTranslate visible with shared top-level engine, target language & clear cache controls
   autoUi.find(betaTree, 'agy-setting-betaThinkingTranslate').props.onCheckedChange(false);
   betaTree = autoUi.renderSettings();
   assert.equal(autoUi.find(betaTree, 'agy-setting-row-betaThinkingOptions'), null);
   assert.ok(autoUi.find(betaTree, 'agy-setting-row-betaActivityTranslate'));
   assert.ok(autoUi.find(betaTree, 'agy-setting-row-betaActivityOptions'));
-  assert.ok(autoUi.find(betaTree, 'agy-beta-activity-engine-select'));
-  assert.ok(autoUi.find(betaTree, 'agy-beta-activity-target-lang-select'));
+  assert.ok(autoUi.find(betaTree, 'agy-beta-engine-select'));
+  assert.ok(autoUi.find(betaTree, 'agy-beta-target-lang-select'));
+  assert.equal(autoUi.find(betaTree, 'agy-beta-activity-engine-select'), null);
+  assert.equal(autoUi.find(betaTree, 'agy-beta-activity-target-lang-select'), null);
   assert.ok(autoUi.find(betaTree, 'agy-beta-activity-clear-cache'));
-  autoUi.find(betaTree, 'agy-beta-activity-engine-select-ai').props.onClick();
+  autoUi.find(betaTree, 'agy-beta-engine-select-ai').props.onClick();
   assert.deepEqual({ ...changes.at(-1) }, { betaThinkingEngine: 'ai' });
-  autoUi.find(betaTree, 'agy-beta-activity-target-lang-select-en').props.onClick();
+  autoUi.find(betaTree, 'agy-beta-target-lang-select-en').props.onClick();
   assert.deepEqual({ ...changes.at(-1) }, { betaTranslateTargetLang: 'en' });
   autoUi.find(betaTree, 'agy-beta-activity-clear-cache').props.onClick();
   assert.equal(clearCacheCalls, 1);
@@ -5909,16 +5911,18 @@ test('PR #166 autoAllow, PR #172 sidebarRunningGroupKeepUnread, PR #175 betaSide
   ui.find(tree, 'agy-setting-autoAllowTurboOnly').props.onCheckedChange(false);
   assert.deepEqual({ ...changes.at(-1) }, { autoAllowTurboOnly: false });
 
-  // 3. PR #175: betaSidebarTitleTranslate Beta section under Advanced
+  // 3. PR #175 + Issue #807: betaSidebarTitleTranslate shows prompt editor drawer only under AI engine
   ui.find(tree, 'agy-settings-cat-beta').props.onClick();
   tree = ui.renderSettings();
   assert.ok(ui.find(tree, 'agy-setting-row-betaSidebarTitleTranslate'));
   assert.equal(ui.find(tree, 'agy-setting-row-betaSidebarTitleOptions'), null, 'Title translation options hidden when OFF');
   ui.find(tree, 'agy-setting-betaSidebarTitleTranslate').props.onCheckedChange(true);
   tree = ui.renderSettings();
-  assert.ok(ui.find(tree, 'agy-setting-row-betaSidebarTitleOptions'));
-  ui.find(tree, 'agy-beta-title-engine-select-ai').props.onClick();
+  assert.equal(ui.find(tree, 'agy-setting-row-betaSidebarTitleOptions'), null, 'No empty title drawer under non-AI engine');
+  ui.find(tree, 'agy-beta-engine-select-ai').props.onClick();
   assert.deepEqual({ ...changes.at(-1) }, { betaThinkingEngine: 'ai' });
+  tree = ui.renderSettings();
+  assert.ok(ui.find(tree, 'agy-setting-row-betaSidebarTitleOptions'));
 
   // 4. Issue #168: Windows Direct Launcher inside Network Proxy section when platform === 'win32'
   ui.find(tree, 'agy-settings-cat-accounts').props.onClick();

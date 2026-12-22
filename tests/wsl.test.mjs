@@ -137,6 +137,43 @@ test('createWslCdpBridge multiplexes HTTP and concurrent TCP streams over stdio 
   }
 });
 
+test('WSL2 restores wrapped unified tokens and reverts slot and flag on scope failure', t => {
+  const home = mkdtempSync(join(tmpdir(), 'agy-wsl-rollback-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const legacy = join(home, '.gemini', 'jetski-standalone-oauth-token');
+  const scope = join(home, '.config', 'antigravity', 'credential-user-scope');
+  const unified = `${legacy}-unified`;
+  const flag = `${unified}-session`;
+  mkdirSync(join(home, '.gemini'));
+  mkdirSync(join(home, '.config', 'antigravity'), { recursive: true });
+  writeFileSync(legacy, 'original');
+  writeFileSync(unified, 'prior');
+  writeFileSync(scope, 'old-scope');
+  const wrapped = `go-keyring-base64:${Buffer.from('{"unified":true,"id_token_email":"new@example.com"}').toString('base64')}`;
+  const data = Buffer.from(JSON.stringify({ v: 1, token: Buffer.from(wrapped).toString('base64'), scope: Buffer.from('next').toString('base64') })).toString('base64');
+  let fail = scope;
+  const vault = createCredentialVault({ platform: 'linux', home, env: {}, wsl: true, wslDistro: 'Ubuntu',
+    runSpawn() { return { status: 0, stdout: JSON.stringify({ ok: true, exists: true, data }) }; },
+    writeSecure(path, buf) {
+      if (path === fail) throw new Error('injected write failure');
+      writeFileSync(path, buf);
+    }
+  });
+  for (fail of [scope, flag]) {
+    assert.equal(vault.restoreToActive('new').rolledBack, true);
+    assert.equal(readFileSync(legacy, 'utf8'), 'original');
+    assert.equal(readFileSync(unified, 'utf8'), 'prior');
+    assert.equal(readFileSync(scope, 'utf8'), 'old-scope');
+    assert.equal(existsSync(flag), false);
+  }
+  fail = '';
+  assert.equal(vault.restoreToActive('new').ok, true);
+  assert.equal(readFileSync(unified, 'utf8'), wrapped);
+  assert.equal(readFileSync(scope, 'utf8'), 'next');
+  assert.equal(existsSync(flag), true);
+  assert.equal(existsSync(legacy), false);
+});
+
 test('WSL2 hybrid credential vault pairs file active state with isolated Windows Credential Manager backup slots', () => {
   const dir = mkdtempSync(join(tmpdir(), 'agy-wsl-vault-'));
   try {
