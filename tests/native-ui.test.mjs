@@ -11287,6 +11287,58 @@ test('PR #166: native-ui syncs defaults, wires installAutoAllow with localizer.o
   assert.equal(capturedInstallOpts.signal.aborted, true);
 });
 
+test('native-ui defaults include cache keepalive and background guard settings', async () => {
+  const p = page(true);
+  p.context.location.pathname = '/c/conv-defaults-1';
+  let capturedEnv = null;
+  p.context.__agyLocalization = {
+    apply() {},
+    dispose() {},
+    originalText: el => el?.orig || ''
+  };
+  p.context.installAutoAllow = () => ({
+    sync() {},
+    dispose() {}
+  });
+  p.context.__agyNativeAdapter.installPage = () => true;
+  p.context.__agyPanels = env => {
+    capturedEnv = env;
+    return { Page: () => null, Sidebar: () => null, dispose() {} };
+  };
+  const currentSettings = { enabled: true };
+  p.context.__agyPowertoolsHost = raw => {
+    const req = JSON.parse(raw);
+    queueMicrotask(() => {
+      if (req.method === 'settings.get') p.context.__agyPowertoolsReceive(req.id, currentSettings);
+      else p.context.__agyPowertoolsReceive(req.id, { ok: true });
+    });
+  };
+  p.context.__agyInitialSettings = { ...currentSettings };
+  vm.runInContext(source, p.context);
+  await new Promise(r => setTimeout(r, 25));
+
+  assert.ok(capturedEnv);
+  const expectedDefaults = {
+    cacheTtlMinutes: 5,
+    cacheAutoKeepalive: false,
+    cacheAutoKeepaliveMaxCount: 1,
+    cacheAutoKeepaliveLeadSec: 60,
+    cacheAutoKeepaliveMinTokens: 10000,
+    cacheAutoKeepaliveAllowCold: false,
+    idleWakeupGuard: 'block',
+    idleWakeupNotify: false,
+    daemonAutoPromote: true,
+    daemonAutoPromoteMinTimeoutSec: 1800,
+    safetyMonitorAlertNotify: false
+  };
+  for (const [key, value] of Object.entries(expectedDefaults)) {
+    assert.ok(Object.hasOwn(capturedEnv.defaults, key), `${key} should be present in env.defaults`);
+    assert.equal(capturedEnv.defaults[key], value, `${key} should default to ${JSON.stringify(value)}`);
+  }
+
+  p.context.__agyPowertools.dispose();
+});
+
 test('Issue #168: native-ui exposes windowsDirectLauncher env bridge mirroring macDirectLauncher on Windows and no-oping on macOS', async () => {
   // 1. Non-Windows host skips launcher.windowsDirectStatus RPC
   const macPage = page(true);
