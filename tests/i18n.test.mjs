@@ -4765,3 +4765,52 @@ test('refined English UI copy, singular/plural templates, and explicit labels st
     }
   }
 });
+
+test('cache guard locale covers attribution, cold-cache switch, safety metrics, and timeouts in ten languages', () => {
+  const keys = [
+    'Compacted',
+    'Undetermined',
+    'Idle expiry',
+    'Model switch',
+    'System message',
+    'Media',
+    'The gap since the last request was longer than the cache window.',
+    'The conversation was compacted or truncated, so the cache had to be rebuilt.',
+    'The model changed, so the previous cache could not be reused.',
+    'A new system message was inserted, so the cache had to be rebuilt.',
+    'Images or other media were added, so the cache had to be recalculated.',
+    'The cache hit rate dropped without a clear cause.',
+    'Keep warming even on a cold cache',
+    'Off by default. If a warm-up finds the cache did not hit, later warm-ups stop automatically; turn this on to ignore that protection and keep warming (may use quota).',
+    'Start keeping the cache warm this many seconds before expiry (10 to 180 seconds, default 60, about 1 minute).',
+    'Task timeout',
+    'Inactivity timeout (advanced)',
+    'Maximum runtime for one subagent task in minutes, up to 1440 minutes; 0 means no time limit (default 0).',
+    'Stop a task after this many minutes without new output, up to 1440 minutes; 0 means no limit (default 0).',
+    'Alert on hidden quota burn',
+    'Send a system notification when risk reaches the alert threshold; off by default. The same risk will not repeat during the cooldown.',
+    'Copied. You can paste it directly.',
+    'Copy failed. Please try again.',
+    'Copy diagnostics (privacy-safe)',
+    'Heavy reviews',
+    'False alarm rate unavailable',
+    'Average characters unavailable',
+    'Hidden background request share',
+    'Waiting time and estimated usage'
+  ];
+  const source = readFileSync('lib/locales/cache-guard.mjs', 'utf8');
+  for (const key of keys) {
+    assert.ok(source.includes(`["${key}"`), `cache-guard.mjs missing key ${key}`);
+  }
+  assert.equal(packLanguages.length, 10);
+  for (const language of packLanguages) {
+    const { uiEntries } = getLocalePack(language);
+    for (const key of keys) {
+      const translated = uiEntries[key];
+      assert.ok(translated?.trim(), `${language}: missing ${key}`);
+      assert.notEqual(translated, key, `${language}: untranslated ${key}`);
+      assert.doesNotMatch(translated, /[\u00b7\u2022\u2027\u30fb]/u, `${language}: forbidden dot in ${key}`);
+      if (language !== 'ja') assert.doesNotMatch(translated, /[\u4e00-\u9fff]/u, `${language}: CJK in ${key}`);
+    }
+  }
+});
