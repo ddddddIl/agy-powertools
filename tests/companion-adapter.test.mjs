@@ -10,6 +10,8 @@ import {
   writeFileSync
 } from 'node:fs';
 import { tmpdir } from 'node:os';
+import { EventEmitter } from 'node:events';
+import { PassThrough } from 'node:stream';
 import { join } from 'node:path';
 import vm from 'node:vm';
 import {
@@ -273,19 +275,27 @@ test('trustedCompanionAdapters setting is validated, non-portable, and mod:* tar
 
     const updated = store.set({
       trustedCompanionAdapters: ['agy-powertools-mods-cursor', 'agy-powertools-mods-cursor'],
-      externalWorkerTarget: 'mod:cursor-cli::claude-4-sonnet',
-      externalCodexEffort: 'high',
-      externalWorkerEffort: 'medium'
+      externalProfiles: [{
+        id: 'p1',
+        name: 'Companion',
+        target: 'mod:cursor-cli::claude-4-sonnet',
+        effort: 'medium',
+        permission: 'default',
+        serviceTier: ''
+      }],
+      externalDefaultProfileId: 'p1'
     });
     assert.deepEqual(updated.trustedCompanionAdapters, ['agy-powertools-mods-cursor']);
-    assert.equal(updated.externalWorkerTarget, 'mod:cursor-cli::claude-4-sonnet');
-    // Setting worker effort for a companion target must not overwrite codex effort
-    assert.equal(updated.externalCodexEffort, 'high');
-    assert.equal(updated.externalWorkerEffort, 'medium');
+    assert.equal(updated.externalProfiles.length, 1);
+    assert.equal(updated.externalProfiles[0].target, 'mod:cursor-cli::claude-4-sonnet');
+    assert.equal(updated.externalProfiles[0].effort, 'medium');
+    assert.equal(updated.externalProfiles[0].permission, 'default');
+    assert.equal(updated.externalDefaultProfileId, 'p1');
 
-    // Invalid mod ID rejected
     assert.throws(() => store.set({ trustedCompanionAdapters: ['not-a-valid-mod'] }));
-    assert.throws(() => store.set({ externalWorkerTarget: 'mod:codex::default' }));
+    assert.throws(() => store.set({
+      externalProfiles: [{ id: 'bad', name: 'Bad', target: 'mod:codex::default', effort: '', permission: 'default', serviceTier: '' }]
+    }));
 
     // Export excludes trustedCompanionAdapters
     const exported = exportSettingsPayload(updated, { pluginVersion: '2.20.0' });
@@ -362,6 +372,117 @@ test('bridge env scrubbing and permission clamping prevent privilege escalation'
   );
 });
 
+test('runCompanionAdapterExec disables hidden timeouts by default, applies explicit timeouts without a one-hour cap, and rejects invalid values', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const adapter = {
+    id: 'cursor-cli',
+    modId: 'agy-powertools-mods-cursor',
+    entryPath: join(tmpdir(), 'fake-adapter.mjs'),
+    defaultModel: 'cursor-auto',
+    capabilities: { permissions: ['read-only'] }
+  };
+  const makeChild = ({ killSpy } = {}) => {
+    const child = new EventEmitter();
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    child.stdin = new PassThrough();
+    child.exitCode = null;
+    child.signalCode = null;
+    child.killed = false;
+    child.kill = () => {
+      child.killed = true;
+      killSpy?.();
+      setImmediate(() => {
+        child.exitCode = 1;
+        child.emit('exit', 1);
+        child.emit('close', 1);
+      });
+      return true;
+    };
+    return child;
+  };
+  const finishChild = child => {
+    child.stdout.write(`${JSON.stringify({ type: 'done', text: 'finished' })}\n`);
+    child.stdout.end();
+    child.exitCode = 0;
+    child.emit('close', 0);
+  };
+  const baseOpts = {
+    adapter,
+    prompt: 'wait for completion',
+    permission: 'read-only'
+  };
+
+  for (const timeouts of [{}, { timeoutMs: 0, idleTimeoutMs: 0 }]) {
+    let killed = false;
+    const child = makeChild({ killSpy: () => { killed = true; } });
+    const pending = runCompanionAdapterExec({ ...baseOpts, ...timeouts, spawnFn: () => child });
+    t.mock.timers.tick(2_000_000);
+    assert.equal(killed, false, 'no hidden timeout may terminate the companion adapter');
+    finishChild(child);
+    const res = await pending;
+    assert.equal(res.text, 'finished');
+  }
+
+  let totalKilled = false;
+  const totalChild = makeChild({ killSpy: () => { totalKilled = true; } });
+  const totalPending = runCompanionAdapterExec({
+    ...baseOpts,
+    timeoutMs: 60,
+    idleTimeoutMs: 0,
+    spawnFn: () => totalChild
+  });
+  t.mock.timers.tick(60);
+  await assert.rejects(totalPending, err => err.code === 'TIMEOUT');
+  assert.equal(totalKilled, true);
+
+  let idleKilled = false;
+  const idleChild = makeChild({ killSpy: () => { idleKilled = true; } });
+  const idlePending = runCompanionAdapterExec({
+    ...baseOpts,
+    timeoutMs: 0,
+    idleTimeoutMs: 60,
+    spawnFn: () => idleChild
+  });
+  t.mock.timers.tick(60);
+  await assert.rejects(idlePending, err => err.code === 'TIMEOUT');
+  assert.equal(idleKilled, true);
+
+  let longKilled = false;
+  const longChild = makeChild({ killSpy: () => { longKilled = true; } });
+  const longPending = runCompanionAdapterExec({
+    ...baseOpts,
+    timeoutMs: 7_200_000,
+    idleTimeoutMs: 0,
+    spawnFn: () => longChild
+  });
+  t.mock.timers.tick(3_600_000);
+  assert.equal(longKilled, false, 'positive timeoutMs must not be capped to one hour');
+  t.mock.timers.tick(3_600_000);
+  await assert.rejects(longPending, err => err.code === 'TIMEOUT');
+  assert.equal(longKilled, true);
+
+  let spawnCount = 0;
+  const noSpawn = () => {
+    spawnCount += 1;
+    throw new Error('invalid timeout must not spawn');
+  };
+  for (const invalid of [
+    { timeoutMs: -1 },
+    { timeoutMs: Number.NaN },
+    { timeoutMs: Number.POSITIVE_INFINITY },
+    { idleTimeoutMs: -1 },
+    { idleTimeoutMs: Number.NaN },
+    { idleTimeoutMs: Number.POSITIVE_INFINITY }
+  ]) {
+    await assert.rejects(
+      () => runCompanionAdapterExec({ ...baseOpts, ...invalid, spawnFn: noSpawn }),
+      err => err.code === 'invalid-timeout'
+    );
+  }
+  assert.equal(spawnCount, 0);
+});
+
 test('real companion adapter end-to-end: zero auto-exec until trusted, probe, ask, worker, resume, abort, MCP', async () => {
   clearCompanionAdapterCaches();
   const tmp = makeTempDir('agy-adapter-e2e-');
@@ -396,9 +517,14 @@ test('real companion adapter end-to-end: zero auto-exec until trusted, probe, as
     settingsStore.set({
       enabled: true,
       externalSubagents: true,
-      externalPermission: 'workspace-write',
-      externalWorkerTarget: 'mod:cursor-cli::default',
-      externalAllowModelOverride: true,
+      externalProfiles: [
+        { id: 'p1', name: 'Cursor', target: 'mod:cursor-cli::default', effort: '', permission: 'workspace-write', serviceTier: '' },
+        { id: 'p2', name: 'Sonnet review', target: 'mod:cursor-cli::claude-4-sonnet', effort: 'high', permission: 'read-only', serviceTier: '' },
+        { id: 'p3', name: 'Unsupported', target: 'mod:cursor-cli::cursor-auto', effort: '', permission: 'full-access', serviceTier: '' },
+        { id: 'p4', name: 'Implement', target: 'mod:cursor-cli::cursor-auto', effort: 'medium', permission: 'workspace-write', serviceTier: '' }
+      ],
+      externalDefaultProfileId: 'p1',
+      externalAllowProfileSwitch: true,
       trustedCompanionAdapters: []
     });
 
@@ -458,7 +584,8 @@ test('real companion adapter end-to-end: zero auto-exec until trusted, probe, as
     const askRes = await service.ask({
       target: 'mod:cursor-cli::claude-4-sonnet',
       prompt: 'explain this',
-      reasoningEffort: 'high'
+      reasoningEffort: 'high',
+      profile: 'p2'
     });
     assert.equal(askRes.ok, true);
     assert.equal(askRes.backend, 'companion');
@@ -475,7 +602,8 @@ test('real companion adapter end-to-end: zero auto-exec until trusted, probe, as
       target: 'mod:cursor-cli::cursor-auto',
       prompt: 'implement feature',
       cwd: workspaceDir,
-      permission: 'full-access'
+      permission: 'full-access',
+      profile: 'p3'
     });
     assert.equal(unsupportedRun.ok, false);
     assert.equal(unsupportedRun.code, 'unsupported-permission');
@@ -488,6 +616,7 @@ test('real companion adapter end-to-end: zero auto-exec until trusted, probe, as
       cwd: workspaceDir,
       permission: 'workspace-write',
       reasoningEffort: 'medium',
+      profile: 'p4',
       onProgress: evt => progressEvents.push(evt)
     });
     assert.equal(runRes.ok, true);
@@ -504,7 +633,7 @@ test('real companion adapter end-to-end: zero auto-exec until trusted, probe, as
     assert.equal(runEcho.permission, 'workspace-write');
     assert.equal(runEcho.resumedFrom, '');
 
-    // 5. Continue worker uses the saved adapterSessionId and passes the requested declared permission through.
+    // 5. Continue worker uses the saved adapterSessionId and keeps the locked profile permission.
     const resumeRes = await service.continueWorker({
       sessionId: runRes.sessionId,
       prompt: 'follow up',
@@ -512,15 +641,15 @@ test('real companion adapter end-to-end: zero auto-exec until trusted, probe, as
       permission: 'workspace-exec'
     });
     assert.equal(resumeRes.ok, true);
-    assert.equal(resumeRes.effectivePermission, 'workspace-exec');
+    assert.equal(resumeRes.effectivePermission, 'workspace-write');
     const resumeEcho = JSON.parse(resumeRes.text);
     assert.equal(resumeEcho.resumedFrom, 'cur_sess_001');
-    assert.equal(resumeEcho.permission, 'workspace-exec');
+    assert.equal(resumeEcho.permission, 'workspace-write');
 
     const detail = service.getSessionDetail({ sessionId: runRes.sessionId });
     assert.equal(detail.ok, true);
     assert.equal(detail.session.backend, 'companion');
-    assert.equal(detail.session.permission, 'workspace-exec');
+    assert.equal(detail.session.permission, 'workspace-write');
     assert.equal(detail.session.turns.length, 2);
 
     // 6. Abort running companion worker cleanly
@@ -554,8 +683,8 @@ test('real companion adapter end-to-end: zero auto-exec until trusted, probe, as
     const listReply = JSON.parse(messages.at(-1).result.content[0].text);
     assert.equal(listReply.ok, undefined);
     assert.equal(listReply.enabled, true);
-    assert.equal(listReply.allowSwitch, false);
-    assert.equal(listReply.profiles.length, 1);
+    assert.equal(listReply.allowSwitch, true);
+    assert.equal(listReply.profiles.length, 4);
     assert.equal(listReply.profiles[0].isDefault, true);
 
     await mcp.dispatchMessage({
@@ -655,8 +784,8 @@ test('UI renders companion adapter trust toggle, picker rail, and 13-language lo
     enabled: true,
     language: 'zh-CN',
     externalSubagents: true,
-    externalWorkerTarget: '',
-    externalPermission: 'read-only',
+    externalProfiles: [],
+    externalDefaultProfileId: '',
     trustedCompanionAdapters: []
   };
 
@@ -878,13 +1007,13 @@ test('UI renders companion adapter trust toggle, picker rail, and 13-language lo
   assert.ok(findByTestId(tree, 'agy-setting-externalWorkerTarget-option-mod:cursor-cli::default'));
   assert.ok(findByTestId(tree, 'agy-setting-externalWorkerTarget-option-mod:cursor-cli::cursor-auto'));
 
-  // Select companion model in profile form then revoke trust -> clears legacy externalWorkerTarget cleanly
+  // Select companion model in profile form then revoke trust cleanly
   findByTestId(tree, 'agy-setting-externalWorkerTarget-option-mod:cursor-cli::cursor-auto').props.onClick();
   tree = renderTree(React.createElement(panels.Settings, {}));
   assert.ok(collectText(findByTestId(tree, 'agy-setting-externalWorkerTarget')).includes('cursor-auto'));
   findByTestId(tree, 'agy-mod-adapter-trust-agy-powertools-mods-cursor').props.onCheckedChange(false);
   assert.deepEqual(Array.from(currentOpts.trustedCompanionAdapters), []);
-  assert.equal(currentOpts.externalWorkerTarget, '');
+  assert.deepEqual(Array.from(currentOpts.externalProfiles), []);
   panels.dispose?.();
 
   // Verify 13-language localization parity for all new adapter keys & zero forbidden dots

@@ -112,12 +112,11 @@ function createPanelsHarness(initialOpts = {}, hooks = {}) {
     enabled: true,
     language: 'zh-CN',
     externalSubagents: true,
-    externalWorkerTarget: '',
-    externalWorkerEffort: '',
-    externalCodexEffort: '',
-    externalClaudeEffort: '',
-    externalCodexServiceTier: '',
-    externalPermission: 'read-only',
+    externalProfiles: [],
+    externalDefaultProfileId: '',
+    externalAllowProfileSwitch: false,
+    externalWorkerTimeoutMinutes: 0,
+    externalWorkerIdleTimeoutMinutes: 0,
     betaThinkingTranslate: true,
     betaThinkingEngine: 'ai',
     betaComposerPredict: true,
@@ -784,6 +783,81 @@ test('runClaudeExec enforces stdin-only prompt delivery, env hygiene, stdout lin
   );
 });
 
+test('runClaudeExec disables hidden default timeouts, applies explicit timeouts, and rejects invalid timeout values', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const baseOpts = {
+    binPath: '/usr/local/bin/claude',
+    cliVersion: '2.1.336',
+    prompt: 'wait for completion',
+    permission: 'read-only'
+  };
+  const makeChild = opts => {
+    const child = makeFakeChild(opts);
+    child.pid = undefined;
+    return child;
+  };
+  const completeSuccess = child => {
+    child.stdout.write(`${JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: 'OK', usage: { input_tokens: 1, output_tokens: 1 } })}\n`);
+    child.stdout.end();
+    child.emit('close', 0);
+  };
+
+  for (const timeouts of [{}, { timeoutMs: 0, idleTimeoutMs: 0 }]) {
+    let killed = false;
+    const child = makeChild({ killSpy: () => { killed = true; } });
+    const pending = runClaudeExec({ ...baseOpts, ...timeouts, spawnFn: () => child });
+    t.mock.timers.tick(200_000);
+    assert.equal(killed, false, 'no hidden timeout may terminate the task');
+    completeSuccess(child);
+    const res = await pending;
+    assert.equal(res.text, 'OK');
+  }
+
+  let totalKilled = false;
+  const totalChild = makeChild({ killSpy: () => { totalKilled = true; } });
+  const totalPending = runClaudeExec({
+    ...baseOpts,
+    timeoutMs: 60,
+    idleTimeoutMs: 0,
+    spawnFn: () => totalChild
+  });
+  t.mock.timers.tick(60);
+  await assert.rejects(totalPending, err => err.code === 'TIMEOUT' && err.name === 'TimeoutError');
+  assert.equal(totalKilled, true);
+
+  let idleKilled = false;
+  const idleChild = makeChild({ killSpy: () => { idleKilled = true; } });
+  const idlePending = runClaudeExec({
+    ...baseOpts,
+    timeoutMs: 0,
+    idleTimeoutMs: 25,
+    spawnFn: () => idleChild
+  });
+  t.mock.timers.tick(25);
+  await assert.rejects(idlePending, err => err.code === 'TIMEOUT' && err.name === 'TimeoutError');
+  assert.equal(idleKilled, true);
+
+  let spawnCount = 0;
+  const noSpawn = () => {
+    spawnCount += 1;
+    throw new Error('invalid timeout must not spawn');
+  };
+  for (const invalid of [
+    { timeoutMs: -1 },
+    { timeoutMs: Number.NaN },
+    { timeoutMs: Number.POSITIVE_INFINITY },
+    { idleTimeoutMs: -1 },
+    { idleTimeoutMs: Number.NaN },
+    { idleTimeoutMs: Number.POSITIVE_INFINITY }
+  ]) {
+    await assert.rejects(
+      () => runClaudeExec({ ...baseOpts, ...invalid, spawnFn: noSpawn }),
+      err => err.code === 'invalid-timeout'
+    );
+  }
+  assert.equal(spawnCount, 0);
+});
+
 test('detectClaudeBinary caches probes and listClaudeModels reads Claude settings & capabilities', async () => {
   clearClaudeCaches();
   let execCalls = 0;
@@ -830,8 +904,8 @@ test('ExternalAgentService strictly performs on-demand Claude discovery (0 Claud
     createSettingsStore(s.dataDir).set({
       enabled: true,
       externalSubagents: true,
-      externalWorkerTarget: '',
-      externalPermission: 'workspace-write'
+      externalProfiles: [{ id: 'p1', name: 'P', target: 'codex::default', effort: '', permission: 'workspace-write', serviceTier: '' }],
+      externalDefaultProfileId: 'p1'
     });
     let claudeProbes = 0;
     let codexProbes = 0;
@@ -886,7 +960,10 @@ test('ExternalAgentService strictly performs on-demand Claude discovery (0 Claud
     assert.equal(forced.claude.probed, true);
 
     // 3. When user selects a claude::* target in settings, listWorkers() probes Claude cleanly
-    createSettingsStore(s.dataDir).set({ externalWorkerTarget: 'claude::sonnet' });
+    createSettingsStore(s.dataDir).set({
+      externalProfiles: [{ id: 'p1', name: 'P', target: 'claude::sonnet', effort: '', permission: 'default', serviceTier: '' }],
+      externalDefaultProfileId: 'p1'
+    });
     const configuredClaude = await svc.listWorkers();
     assert.equal(claudeProbes, 3);
     assert.equal(configuredClaude.claude.probed, true);
@@ -937,8 +1014,8 @@ test('ExternalAgentService enforces consistent ephemeral:true contract on Claude
     createSettingsStore(s.dataDir).set({
       enabled: true,
       externalSubagents: true,
-      externalWorkerTarget: 'claude::sonnet',
-      externalPermission: 'workspace-write'
+      externalProfiles: [{ id: 'p1', name: 'P', target: 'claude::sonnet', effort: '', permission: 'workspace-write', serviceTier: '' }],
+      externalDefaultProfileId: 'p1'
     });
     const execCalls = [];
     const svc = createExternalAgentService({
@@ -1036,8 +1113,8 @@ test('ExternalAgentService passes configured permission through on initial run a
     store.set({
       enabled: true,
       externalSubagents: true,
-      externalWorkerTarget: 'claude::opus',
-      externalPermission: 'full-access'
+      externalProfiles: [{ id: 'p1', name: 'P', target: 'claude::opus', effort: '', permission: 'full-access', serviceTier: '' }],
+      externalDefaultProfileId: 'p1'
     });
     const execCalls = [];
     const svc = createExternalAgentService({
@@ -1112,16 +1189,19 @@ test('ExternalAgentService passes configured permission through on initial run a
     assert.equal(explicitFullResume.effectivePermission, 'full-access');
     assert.equal(execCalls.at(-1).permission, 'full-access');
 
-    // 5. Changing legacy externalPermission does not clamp an explicit permission
-    store.set({ externalPermission: 'read-only' });
+    // 5. Lowering the locked profile permission clamps explicit resume permissions
+    store.set({
+      externalProfiles: [{ id: 'p1', name: 'P', target: 'claude::opus', effort: '', permission: 'read-only', serviceTier: '' }],
+      externalDefaultProfileId: 'p1'
+    });
     const explicitResume = await svc.continueWorker({
       sessionId: fullRun.sessionId,
-      prompt: 'Keep explicit permission after default changed',
+      prompt: 'Respect profile permission after default changed',
       permission: 'full-access'
     });
     assert.equal(explicitResume.ok, true);
-    assert.equal(explicitResume.effectivePermission, 'full-access');
-    assert.equal(execCalls.at(-1).permission, 'full-access');
+    assert.equal(explicitResume.effectivePermission, 'read-only');
+    assert.equal(execCalls.at(-1).permission, 'read-only');
   } finally {
     s.clean();
   }
@@ -1135,8 +1215,8 @@ test('UnifiedModelPicker integrates Claude Code ONLY for External Subagents, pro
     {
       language: 'zh-CN',
       externalSubagents: true,
-      externalWorkerTarget: '',
-      externalPermission: 'workspace-exec',
+      externalProfiles: [],
+      externalDefaultProfileId: '',
       betaThinkingTranslate: true,
       betaThinkingEngine: 'ai',
       betaComposerPredict: true,

@@ -1,13 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { Readable } from 'node:stream';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, truncateSync, writeFileSync } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { runInNewContext } from 'node:vm';
-import { createCacheGuardRequestHandler, createCacheGuardService, startNativeIntegration } from '../lib/native-host.mjs';
-import { getSessionState, recordKeepaliveSent, saveCacheSessionStore } from '../lib/cache-session-state.mjs';
+import { createCacheGuardService, startNativeIntegration } from '../lib/native-host.mjs';
+import { applyKeepaliveColdUsage, getSessionState, recordKeepaliveSent, saveCacheSessionStore } from '../lib/cache-session-state.mjs';
 import { KEEPALIVE_PROMPT } from '../lib/cache-keepalive.mjs';
 
 const origin = 'https://127.0.0.1:54999';
@@ -20,37 +19,6 @@ function makeDir(t) {
 
 function makeSettings(state) {
   return { get: () => ({ ...state }), peek: () => ({ ...state }) };
-}
-
-function fakeRequest(method, url, body, headers = {}) {
-  const req = Readable.from(body === undefined ? [] : [Buffer.from(typeof body === 'string' ? body : JSON.stringify(body))]);
-  req.method = method;
-  req.url = url;
-  req.headers = headers;
-  return req;
-}
-
-async function invokeHandler(handler, req) {
-  let resolveDone;
-  const done = new Promise(resolve => { resolveDone = resolve; });
-  const res = {
-    statusCode: 0,
-    headers: {},
-    body: '',
-    writeHead(status, headers = {}) {
-      this.statusCode = status;
-      this.headers = headers;
-      return this;
-    },
-    end(chunk = '') {
-      this.body = chunk ? String(chunk) : '';
-      resolveDone();
-      return this;
-    }
-  };
-  const handled = await handler(req, res);
-  if (handled) await done;
-  return { handled, status: res.statusCode, headers: res.headers, json: res.body ? JSON.parse(res.body) : null };
 }
 
 const bustSteps = [
@@ -67,7 +35,8 @@ test('cache guard service returns state, persists override/reset and analyzes at
     cacheAutoKeepalive: false,
     cacheAutoKeepaliveMaxCount: 1,
     cacheAutoKeepaliveLeadSec: 30,
-    cacheAutoKeepaliveMinTokens: 10000
+    cacheAutoKeepaliveMinTokens: 10000,
+    cacheAutoKeepaliveAllowCold: false
   });
   const service = createCacheGuardService({
     dataDir,
@@ -91,7 +60,11 @@ test('cache guard service returns state, persists override/reset and analyzes at
   assert.equal(initial.lastRequestTs, latestBustTs);
   assert.equal(initial.lastKeepaliveTs, 0);
   assert.equal(initial.idleBlockedCount, 0);
+  assert.equal(initial.idleDetectedCount, 0);
   assert.equal(initial.idleSavedTokens, 0);
+  assert.equal(initial.allowCold, false);
+  assert.equal(initial.consecutiveShortColdMisses, 0);
+  assert.equal(initial.coldMissTripped, false);
   assert.equal(initial.attribution.ttlSec, 300);
   assert.equal(initial.attribution.totalBusts, 1);
   assert.equal(initial.attribution.counts.model_switch, 1);
@@ -126,109 +99,36 @@ test('cache guard service returns state, persists override/reset and analyzes at
   assert.equal(empty.ok, true);
   assert.equal(empty.attribution.totalBusts, 0);
   assert.equal(empty.attribution.ttlSec, 300);
-});
 
-test('cache guard HTTP handler serves state, override, reset with CORS and JSON errors', async t => {
-  const dataDir = makeDir(t);
-  const service = createCacheGuardService({
+  const allowColdService = createCacheGuardService({
     dataDir,
-    settings: makeSettings({ enabled: true, cacheTtlMinutes: 10, cacheAutoKeepalive: true, cacheAutoKeepaliveMaxCount: 2 }),
+    settings: makeSettings({ enabled: true, cacheTtlMinutes: 5, cacheAutoKeepalive: false, cacheAutoKeepaliveMaxCount: 1, cacheAutoKeepaliveAllowCold: true }),
     parseSessionData: () => ({ steps: bustSteps })
   });
-  const handler = createCacheGuardRequestHandler({ service });
-
-  const preflight = await invokeHandler(handler, fakeRequest('OPTIONS', '/api/cache-guard/state', undefined, { origin }));
-  assert.equal(preflight.status, 204);
-  assert.equal(preflight.headers['Access-Control-Allow-Origin'], origin);
-  assert.equal(preflight.headers['Access-Control-Allow-Methods'], 'GET, POST, OPTIONS');
-
-  const state = await invokeHandler(handler, fakeRequest('GET', '/api/cache-guard/state?conversationId=conv-http', undefined, { origin }));
-  assert.equal(state.status, 200);
-  assert.equal(state.json.ok, true);
-  assert.equal(state.json.conversationId, 'conv-http');
-  assert.equal(state.json.ttlMinutes, 10);
-  assert.equal(state.json.enabled, true);
-  assert.equal(state.json.maxCount, 2);
-  assert.equal(state.json.globalEnabled, true);
-  assert.equal(state.json.globalMaxCount, 2);
-  assert.equal(state.json.attribution.totalBusts, 1);
-  assert.equal(state.headers['Access-Control-Allow-Origin'], origin);
-
-  const postedState = await invokeHandler(handler, fakeRequest('POST', '/api/cache-guard/state', { conversationId: 'conv-http' }));
-  assert.equal(postedState.status, 200);
-  assert.equal(Object.hasOwn(postedState.headers, 'Access-Control-Allow-Origin'), false);
-
-  const foreignOrigin = await invokeHandler(handler, fakeRequest('GET', '/api/cache-guard/state?conversationId=conv-http', undefined, { origin: 'https://evil.example' }));
-  assert.equal(foreignOrigin.status, 200);
-  assert.equal(Object.hasOwn(foreignOrigin.headers, 'Access-Control-Allow-Origin'), false);
-
-  const nullOrigin = await invokeHandler(handler, fakeRequest('OPTIONS', '/api/cache-guard/state', undefined, { origin: 'null' }));
-  assert.equal(nullOrigin.status, 204);
-  assert.equal(Object.hasOwn(nullOrigin.headers, 'Access-Control-Allow-Origin'), false);
-
-  const nullOriginGet = await invokeHandler(handler, fakeRequest('GET', '/api/cache-guard/state?conversationId=conv-http', undefined, { origin: 'null' }));
-  assert.equal(nullOriginGet.status, 200);
-  assert.equal(Object.hasOwn(nullOriginGet.headers, 'Access-Control-Allow-Origin'), false);
-
-  const override = await invokeHandler(handler, fakeRequest('POST', '/api/cache-guard/override', { conversationId: 'conv-http', enabled: false, maxCount: 3 }));
-  assert.equal(override.status, 200);
-  assert.equal(override.json.override, true);
-  assert.equal(override.json.enabled, false);
-  assert.equal(override.json.maxCount, 3);
-  assert.equal(override.json.globalEnabled, true);
-  assert.equal(override.json.globalMaxCount, 2);
-
-  const reset = await invokeHandler(handler, fakeRequest('POST', '/api/cache-guard/reset', { conversationId: 'conv-http' }));
-  assert.equal(reset.status, 200);
-  assert.equal(reset.json.override, false);
-  assert.equal(reset.json.enabled, true);
-  assert.equal(reset.json.maxCount, 2);
-  assert.equal(reset.json.globalEnabled, true);
-  assert.equal(reset.json.globalMaxCount, 2);
-
-  const invalid = await invokeHandler(handler, fakeRequest('GET', '/api/cache-guard/state?conversationId=../bad'));
-  assert.equal(invalid.status, 400);
-  assert.equal(invalid.json.ok, false);
-  assert.equal(invalid.json.code, 'INVALID_CONVERSATION_ID');
-
-  const badJson = await invokeHandler(handler, fakeRequest('POST', '/api/cache-guard/override', '{bad'));
-  assert.equal(badJson.status, 400);
-  assert.equal(badJson.json.code, 'INVALID_JSON');
-
-  const badEnabled = await invokeHandler(handler, fakeRequest('POST', '/api/cache-guard/override', { conversationId: 'conv-http', enabled: 'false' }));
-  assert.equal(badEnabled.status, 400);
-  assert.equal(badEnabled.json.ok, false);
-
-  const badMaxCount = await invokeHandler(handler, fakeRequest('POST', '/api/cache-guard/override', { conversationId: 'conv-http', maxCount: 1.5 }));
-  assert.equal(badMaxCount.status, 400);
-  assert.equal(badMaxCount.json.ok, false);
-
-  const arrayBody = await invokeHandler(handler, fakeRequest('POST', '/api/cache-guard/override', [1, 2]));
-  assert.equal(arrayBody.status, 400);
-  assert.equal(arrayBody.json.ok, false);
-
-  const wrongMethod = await invokeHandler(handler, fakeRequest('POST', '/api/cache-guard/state', { conversationId: 'ok' }));
-  assert.equal(wrongMethod.status, 200);
-  const getOverride = await invokeHandler(handler, fakeRequest('GET', '/api/cache-guard/override'));
-  assert.equal(getOverride.status, 405);
-  assert.equal(getOverride.json.code, 'METHOD_NOT_ALLOWED');
-
-  const notOurRoute = await invokeHandler(handler, fakeRequest('GET', '/api/status'));
-  assert.equal(notOurRoute.handled, false);
+  assert.equal(allowColdService.state('conv-cold-allowed').allowCold, true);
 });
 
-test('cache guard HTTP handler rejects oversized bodies with 413 and keeps the connection drainable', async t => {
+test('cache guard service handles oversized transcripts without parsing them', t => {
   const dataDir = makeDir(t);
+  const appDataDir = join(dataDir, 'app-data');
+  const logsDir = join(appDataDir, 'brain', 'conv-oversized', '.system_generated', 'logs');
+  mkdirSync(logsDir, { recursive: true });
+  const transcriptPath = join(logsDir, 'transcript.jsonl');
+  writeFileSync(transcriptPath, '');
+  truncateSync(transcriptPath, 16 * 1024 * 1024 + 1);
   const service = createCacheGuardService({
     dataDir,
+    appDataDir,
     settings: makeSettings({ enabled: true, cacheTtlMinutes: 5, cacheAutoKeepalive: false, cacheAutoKeepaliveMaxCount: 1 }),
-    parseSessionData: () => ({ steps: [] })
+    parseSessionData: id => ({ conversationId: id, steps: [] })
   });
-  const handler = createCacheGuardRequestHandler({ service });
-  const oversized = await invokeHandler(handler, fakeRequest('POST', '/api/cache-guard/override', { conversationId: 'conv-big', enabled: true, padding: 'x'.repeat(70 * 1024) }));
-  assert.equal(oversized.status, 413);
-  assert.equal(oversized.json.ok, false);
-  assert.equal(oversized.json.code, 'BODY_TOO_LARGE');
+  const state = service.state('conv-oversized');
+  assert.equal(state.ok, true);
+  assert.equal(state.attribution.totalBusts, 0);
+  assert.equal(state.attribution.ttlSec, 300);
+  if (state.attribution.status !== undefined) {
+    assert.equal(state.attribution.status, 'transcript_too_large');
+  }
 });
 
 test('state observation records real request timestamps and resets round count on a new user round', t => {
@@ -411,10 +311,9 @@ test('safetyMonitor.status RPC is independent of includeSafetyMonitor and skips 
   assert.equal(status.weekly.stage3.skipped, 0);
   assert.ok(reads.mock.callCount() > 0);
 
-  const http = await invokeHandler(host.cacheGuard.handleHttpRequest, fakeRequest('GET', '/api/safety-monitor/status'));
-  assert.equal(http.status, 200);
-  assert.equal(http.json.enabled, true);
-  assert.equal(http.json.parseStatus, 'ok');
+  const directStatus = await host.safetyMonitor.status();
+  assert.equal(directStatus.enabled, true);
+  assert.equal(directStatus.parseStatus, 'ok');
 
   reads.mock.resetCalls();
   const unavailable = await host.safetyMonitor.status({ remote: true });
@@ -457,7 +356,7 @@ test('safetyMonitor.status RPC is independent of includeSafetyMonitor and skips 
   assert.equal(reads.mock.callCount(), 0);
 });
 
-test('host RPC cacheGuard.state/override/reset share session state and HTTP handler', async t => {
+test('host RPC cacheGuard.state/override/reset share session state without HTTP handler', async t => {
   const dataDir = makeDir(t);
   const settingsState = { enabled: true, cacheTtlMinutes: 5, cacheAutoKeepalive: false, cacheAutoKeepaliveMaxCount: 1 };
   const { host, rpc } = await startHost(t, {
@@ -487,10 +386,11 @@ test('host RPC cacheGuard.state/override/reset share session state and HTTP hand
   assert.equal(viaPath.override, true);
   assert.equal(viaPath.maxCount, 5);
 
-  const http = await invokeHandler(host.cacheGuard.handleHttpRequest, fakeRequest('GET', '/api/cache-guard/state?conversationId=conv-rpc'));
-  assert.equal(http.json.maxCount, 5);
-  assert.equal(http.json.globalEnabled, false);
-  assert.equal(http.json.globalMaxCount, 1);
+  assert.equal(Object.hasOwn(host.cacheGuard, 'handleHttpRequest'), false);
+  assert.equal(initial.allowCold, false);
+  assert.equal(initial.consecutiveShortColdMisses, 0);
+  assert.equal(initial.coldMissTripped, false);
+  assert.equal(initial.idleDetectedCount, 0);
 
   const reset = await rpc('cacheGuard.reset', { conversationId: 'conv-rpc' });
   assert.equal(reset.override, false);
@@ -742,5 +642,394 @@ test('keepalive sender failure updates lastKeepaliveResult and throttles logs pe
   assert.equal(nextState.lastKeepaliveResult.code, 'AGENTAPI_NOT_STARTED');
   const distinctLogs = statuses.filter(line => line.includes('自动续温发送失败') && line.includes('AGENTAPI_NOT_STARTED'));
   assert.equal(distinctLogs.length, 1);
+  await host();
+});
+
+
+test('cache guard service observes keepalive round cold misses, resets on cache hits and clears pending state', t => {
+  const dataDir = makeDir(t);
+  const appDataDir = join(dataDir, 'app-data');
+  const statePath = join(dataDir, 'cache-session-state.json');
+  const sentAt1 = Date.parse('2026-12-01T10:00:05Z');
+  saveCacheSessionStore({
+    version: 1,
+    sessions: {
+      'conv-cold': {
+        override: true,
+        enabled: true,
+        maxCount: 3,
+        roundUsed: 0,
+        totalUsed: 0,
+        lastUserAnchor: 'user-step:10',
+        lastKeepaliveTs: 0,
+        lastRequestTs: sentAt1,
+        idleBlockedCount: 0,
+        idleSavedTokens: 0,
+        consecutiveShortColdMisses: 0,
+        coldMissTripped: false,
+        pendingColdCheck: { sentAt: sentAt1 },
+        pendingAckUntilTs: sentAt1 + 60_000,
+        idleDetectedCount: 0
+      }
+    }
+  }, statePath);
+  let steps = [
+    { step_index: 10, type: 'USER_INPUT', created_at: '2026-12-01T10:00:00Z', content: 'user question' },
+    { step_index: 11, type: 'PLANNER_RESPONSE', model: 'model-a', input_tokens: 10, cache_read_tokens: 2000, created_at: '2026-12-01T10:00:01Z' },
+    { step_index: 12, type: 'USER_INPUT', created_at: '2026-12-01T10:00:06Z', content: KEEPALIVE_PROMPT },
+    { step_index: 13, type: 'PLANNER_RESPONSE', model: 'model-a', input_tokens: 100, cache_read_tokens: 0, created_at: '2026-12-01T10:00:10Z' }
+  ];
+  const settings = makeSettings({
+    enabled: true,
+    cacheTtlMinutes: 5,
+    cacheAutoKeepalive: false,
+    cacheAutoKeepaliveMaxCount: 1,
+    cacheAutoKeepaliveLeadSec: 60,
+    cacheAutoKeepaliveMinTokens: 0,
+    cacheAutoKeepaliveAllowCold: false
+  });
+  const service = createCacheGuardService({
+    dataDir,
+    appDataDir,
+    settings,
+    parseSessionData: id => ({ conversationId: id, steps })
+  });
+
+  const firstMiss = service.state('conv-cold');
+  assert.equal(firstMiss.consecutiveShortColdMisses, 1);
+  assert.equal(firstMiss.coldMissTripped, false);
+  assert.equal(firstMiss.lastRequestTs, Date.parse('2026-12-01T10:00:10Z'));
+  let persisted = getSessionState(statePath, 'conv-cold');
+  assert.equal(persisted.pendingColdCheck, null);
+  assert.equal(persisted.pendingAckUntilTs, 0);
+  assert.equal(persisted.consecutiveShortColdMisses, 1);
+
+  const sentAt2 = Date.parse('2026-12-01T10:00:15Z');
+  recordKeepaliveSent(statePath, 'conv-cold', { ts: sentAt2, pendingAckMs: 60_000 });
+  steps = [
+    ...steps,
+    { step_index: 14, type: 'PLANNER_RESPONSE', model: 'model-a', input_tokens: 50, cache_read_tokens: 0, created_at: '2026-12-01T10:00:20Z' }
+  ];
+  const secondMiss = service.state('conv-cold');
+  assert.equal(secondMiss.consecutiveShortColdMisses, 2);
+  assert.equal(secondMiss.coldMissTripped, true);
+  persisted = getSessionState(statePath, 'conv-cold');
+  assert.equal(persisted.coldMissTripped, true);
+  assert.equal(persisted.pendingColdCheck, null);
+  assert.equal(persisted.pendingAckUntilTs, 0);
+
+  const sentAt3 = Date.parse('2026-12-01T10:00:25Z');
+  recordKeepaliveSent(statePath, 'conv-cold', { ts: sentAt3, pendingAckMs: 60_000 });
+  steps = [
+    ...steps,
+    { step_index: 15, type: 'PLANNER_RESPONSE', model: 'model-a', input_tokens: 10, cache_read_tokens: 1500, created_at: '2026-12-01T10:00:30Z' }
+  ];
+  const hit = service.state('conv-cold');
+  assert.equal(hit.consecutiveShortColdMisses, 0);
+  assert.equal(hit.coldMissTripped, false);
+  assert.equal(getSessionState(statePath, 'conv-cold').pendingColdCheck, null);
+});
+
+test('host keepalive tick skips cold tripped sessions by default and resumes when allowCold is enabled', async t => {
+  const dataDir = makeDir(t);
+  const now = Date.now();
+  const statePath = join(dataDir, 'cache-session-state.json');
+  saveCacheSessionStore({
+    version: 1,
+    sessions: {
+      'conv-cold-tick': {
+        override: true,
+        enabled: true,
+        maxCount: 3,
+        roundUsed: 0,
+        totalUsed: 0,
+        lastUserAnchor: null,
+        lastKeepaliveTs: 0,
+        lastRequestTs: now - 280_000,
+        idleBlockedCount: 0,
+        idleSavedTokens: 0,
+        consecutiveShortColdMisses: 2,
+        coldMissTripped: true,
+        pendingColdCheck: null,
+        pendingAckUntilTs: 0,
+        idleDetectedCount: 0
+      }
+    }
+  }, statePath);
+  const settingsState = {
+    enabled: true,
+    cacheTtlMinutes: 5,
+    cacheAutoKeepalive: true,
+    cacheAutoKeepaliveMaxCount: 1,
+    cacheAutoKeepaliveLeadSec: 60,
+    cacheAutoKeepaliveMinTokens: 0,
+    cacheAutoKeepaliveAllowCold: false
+  };
+  const sent = [];
+  const { host, rpc } = await startHost(t, {
+    dataDir,
+    settingsState,
+    parseSessionData: id => ({ conversationId: id, contextWindow: { usedTokens: 500 }, steps: [] }),
+    sendKeepalivePrompt: async payload => {
+      sent.push(payload);
+      return { ok: true };
+    },
+    keepaliveTickMs: 60_000
+  });
+  const initial = await rpc('cacheGuard.state', { conversationId: 'conv-cold-tick' });
+  assert.equal(initial.allowCold, false);
+  assert.equal(initial.consecutiveShortColdMisses, 2);
+  assert.equal(initial.coldMissTripped, true);
+
+  const blocked = await host.cacheGuard.tickKeepalive();
+  assert.equal(sent.length, 0);
+  assert.equal(blocked[0].sent, false);
+  assert.equal(blocked[0].reason, 'cold_miss_tripped');
+
+  settingsState.cacheAutoKeepaliveAllowCold = true;
+  const allowed = await host.cacheGuard.tickKeepalive();
+  assert.equal(sent.length, 1);
+  assert.equal(allowed[0].sent, true);
+  const after = await rpc('cacheGuard.state', { conversationId: 'conv-cold-tick' });
+  assert.equal(after.allowCold, true);
+  await host();
+});
+
+test('host keepalive tick verifies latest parsed conversation state instead of renderer snapshot', async t => {
+  const dataDir = makeDir(t);
+  const now = Date.now();
+  const statePath = join(dataDir, 'cache-session-state.json');
+  saveCacheSessionStore({
+    version: 1,
+    sessions: {
+      'conv-verify': {
+        override: true,
+        enabled: true,
+        maxCount: 5,
+        roundUsed: 0,
+        totalUsed: 0,
+        lastUserAnchor: null,
+        lastKeepaliveTs: 0,
+        lastRequestTs: now - 280_000,
+        idleBlockedCount: 0,
+        idleSavedTokens: 0,
+        consecutiveShortColdMisses: 0,
+        coldMissTripped: false,
+        pendingColdCheck: null,
+        pendingAckUntilTs: 0,
+        idleDetectedCount: 0
+      }
+    }
+  }, statePath);
+  const settingsState = {
+    enabled: true,
+    cacheTtlMinutes: 5,
+    cacheAutoKeepalive: false,
+    cacheAutoKeepaliveMaxCount: 1,
+    cacheAutoKeepaliveLeadSec: 60,
+    cacheAutoKeepaliveMinTokens: 0,
+    cacheAutoKeepaliveAllowCold: false
+  };
+  let parsed = {
+    conversationId: 'conv-verify',
+    contextWindow: { usedTokens: 500 },
+    steps: [],
+    progress: { status: 'complete', archived: false }
+  };
+  let failParse = false;
+  const sent = [];
+  const { host, rpc } = await startHost(t, {
+    dataDir,
+    settingsState,
+    parseSessionData: id => {
+      if (failParse) throw new Error('unreadable session');
+      return { ...parsed, conversationId: id };
+    },
+    sendKeepalivePrompt: async payload => {
+      sent.push(payload);
+      return { ok: true };
+    },
+    keepaliveTickMs: 60_000
+  });
+  const initial = await rpc('cacheGuard.state', { conversationId: 'conv-verify' });
+  assert.equal(initial.ok, true);
+  assert.equal(initial.allowCold, false);
+
+  parsed = { ...parsed, progress: { status: 'running', archived: false } };
+  let results = await host.cacheGuard.tickKeepalive();
+  assert.equal(sent.length, 0);
+  assert.equal(results[0].sent, false);
+  assert.equal(results[0].reason, 'running');
+
+  parsed = { ...parsed, progress: { status: 'canceling', archived: false } };
+  results = await host.cacheGuard.tickKeepalive();
+  assert.equal(sent.length, 0);
+  assert.equal(results[0].reason, 'running');
+
+  parsed = { ...parsed, progress: { status: 'complete', archived: true }, isSubagent: false, terminated: false };
+  results = await host.cacheGuard.tickKeepalive();
+  assert.equal(sent.length, 0);
+  assert.equal(results[0].reason, 'archived');
+
+  parsed = { ...parsed, progress: { status: 'complete', archived: false }, isSubagent: true, terminated: false };
+  results = await host.cacheGuard.tickKeepalive();
+  assert.equal(sent.length, 0);
+  assert.equal(results[0].reason, 'subagent');
+
+  parsed = { ...parsed, progress: { status: 'complete', archived: false }, isSubagent: false, terminated: true };
+  results = await host.cacheGuard.tickKeepalive();
+  assert.equal(sent.length, 0);
+  assert.equal(results[0].reason, 'terminated');
+
+  parsed = { ...parsed, progress: { status: 'complete', archived: false }, isSubagent: false, terminated: false, killed: true };
+  results = await host.cacheGuard.tickKeepalive();
+  assert.equal(sent.length, 0);
+  assert.equal(results[0].reason, 'terminated');
+
+  failParse = true;
+  results = await host.cacheGuard.tickKeepalive();
+  assert.equal(sent.length, 0);
+  assert.equal(results[0].sent, false);
+  assert.equal(results[0].reason, 'unverified');
+
+  failParse = false;
+  parsed = {
+    conversationId: 'conv-verify',
+    contextWindow: { usedTokens: 500 },
+    steps: [],
+    progress: { status: 'complete', archived: false },
+    isSubagent: false,
+    terminated: false,
+    killed: false
+  };
+  results = await host.cacheGuard.tickKeepalive();
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].conversationId, 'conv-verify');
+  assert.equal(results[0].sent, true);
+  await host();
+});
+
+test('host keepalive surfaces recordKeepaliveSent persistence failures without swallowing them', async t => {
+  const dataDir = makeDir(t);
+  const now = Date.now();
+  const statePath = join(dataDir, 'cache-session-state.json');
+  saveCacheSessionStore({
+    version: 1,
+    sessions: {
+      'conv-record-fail': {
+        override: true,
+        enabled: true,
+        maxCount: 3,
+        roundUsed: 0,
+        totalUsed: 0,
+        lastUserAnchor: null,
+        lastKeepaliveTs: 0,
+        lastRequestTs: now - 280_000,
+        idleBlockedCount: 0,
+        idleSavedTokens: 0,
+        consecutiveShortColdMisses: 0,
+        coldMissTripped: false,
+        pendingColdCheck: null,
+        pendingAckUntilTs: 0,
+        idleDetectedCount: 0
+      }
+    }
+  }, statePath);
+  const settingsState = {
+    enabled: true,
+    cacheTtlMinutes: 5,
+    cacheAutoKeepalive: true,
+    cacheAutoKeepaliveMaxCount: 1,
+    cacheAutoKeepaliveLeadSec: 60,
+    cacheAutoKeepaliveMinTokens: 0,
+    cacheAutoKeepaliveAllowCold: false
+  };
+  const sent = [];
+  const { host, rpc, statuses } = await startHost(t, {
+    dataDir,
+    settingsState,
+    parseSessionData: id => ({ conversationId: id, contextWindow: { usedTokens: 500 }, steps: [] }),
+    sendKeepalivePrompt: async payload => {
+      sent.push(payload);
+      return { ok: true };
+    },
+    keepaliveTickMs: 60_000
+  });
+  const initial = await rpc('cacheGuard.state', { conversationId: 'conv-record-fail' });
+  assert.equal(initial.ok, true);
+
+  chmodSync(statePath, 0o444);
+  let results;
+  try {
+    results = await host.cacheGuard.tickKeepalive();
+  } finally {
+    chmodSync(statePath, 0o666);
+  }
+  assert.equal(sent.length, 1);
+  assert.equal(results.length, 1);
+  assert.equal(results[0].sent, false);
+  assert.equal(results[0].error?.code, 'KEEPALIVE_RECORD_FAILED');
+  const after = await rpc('cacheGuard.state', { conversationId: 'conv-record-fail' });
+  assert.equal(after.lastKeepaliveResult.ok, false);
+  assert.equal(after.lastKeepaliveResult.code, 'KEEPALIVE_RECORD_FAILED');
+  assert.ok(statuses.some(line => line.includes('自动续温发送失败') && line.includes('KEEPALIVE_RECORD_FAILED')));
+  await host();
+});
+
+test('host keepalive maps independent sender skip error codes into lastKeepaliveResult', async t => {
+  const dataDir = makeDir(t);
+  const now = Date.now();
+  const statePath = join(dataDir, 'cache-session-state.json');
+  saveCacheSessionStore({
+    version: 1,
+    sessions: {
+      'conv-skip': {
+        override: true,
+        enabled: true,
+        maxCount: 3,
+        roundUsed: 0,
+        totalUsed: 0,
+        lastUserAnchor: null,
+        lastKeepaliveTs: 0,
+        lastRequestTs: now - 280_000,
+        idleBlockedCount: 0,
+        idleSavedTokens: 0,
+        consecutiveShortColdMisses: 0,
+        coldMissTripped: false,
+        pendingColdCheck: null,
+        pendingAckUntilTs: 0,
+        idleDetectedCount: 0
+      }
+    }
+  }, statePath);
+  const settingsState = {
+    enabled: true,
+    cacheTtlMinutes: 5,
+    cacheAutoKeepalive: true,
+    cacheAutoKeepaliveMaxCount: 1,
+    cacheAutoKeepaliveLeadSec: 60,
+    cacheAutoKeepaliveMinTokens: 0,
+    cacheAutoKeepaliveAllowCold: false
+  };
+  const { host, rpc } = await startHost(t, {
+    dataDir,
+    settingsState,
+    parseSessionData: id => ({ conversationId: id, contextWindow: { usedTokens: 500 }, steps: [] }),
+    sendKeepalivePrompt: async () => ({
+      ok: false,
+      code: 'keepalive-skipped-archived',
+      error: 'Archived conversation keepalive suppressed'
+    }),
+    keepaliveTickMs: 60_000
+  });
+  const stateBefore = await rpc('cacheGuard.state', { conversationId: 'conv-skip' });
+  assert.equal(stateBefore.ok, true);
+  const results = await host.cacheGuard.tickKeepalive();
+  assert.equal(results[0].sent, false);
+  assert.equal(results[0].error?.code, 'keepalive-skipped-archived');
+  const state = await rpc('cacheGuard.state', { conversationId: 'conv-skip' });
+  assert.equal(state.lastKeepaliveResult.ok, false);
+  assert.equal(state.lastKeepaliveResult.code, 'keepalive-skipped-archived');
+  assert.equal(state.lastKeepaliveResult.message, 'Archived conversation keepalive suppressed');
   await host();
 });

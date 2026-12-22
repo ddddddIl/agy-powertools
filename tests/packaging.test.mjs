@@ -4,15 +4,21 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
-import { collectPackage, optionalComponentSetting, sha256, validatePackage, writePackage } from '../lib/package.mjs';
-import { atomicJson, installationPaths, installPlugin, resolveWindowsSidecarNodeCommand, updateInstalledComponentSettings } from '../lib/lifecycle.mjs';
+import { collectPackage, isOptionalComponentEnabled, optionalComponentSetting, sha256, validatePackage, writePackage } from '../lib/package.mjs';
+import { atomicJson, installationPaths, installPlugin, repairInstalledWakeupHook, resolveWindowsSidecarNodeCommand, updateInstalledComponentSettings } from '../lib/lifecycle.mjs';
 
-import { createSettingsStore } from '../lib/settings.mjs';
+import { createSettingsStore, isExternalSubagentsEffectivelyEnabled } from '../lib/settings.mjs';
 
 const FORBIDDEN_DOT_RE = /[\u00b7\u2022\u2027\u30fb]/;
 const repoRoot = resolve('.');
 const bundle = collectPackage(repoRoot);
 const noopStop = async () => {};
+const externalProfile = { id: 'p1', name: 'P', target: 'codex::default', effort: '', permission: 'default', serviceTier: '' };
+const externalEnabledSettings = {
+  externalSubagents: true,
+  externalProfiles: [externalProfile],
+  externalDefaultProfileId: 'p1'
+};
 
 function createSandbox(homeName = 'home') {
   const root = mkdtempSync(join(tmpdir(), 'agy-pack-'));
@@ -213,7 +219,7 @@ test('Issue #138: installPlugin leaves ASCII Windows users untouched with comman
 test('Issue #138: installPlugin patches sidecar.json to pure-ASCII node.exe for non-ASCII Windows users and updates receipt sha256', async () => {
   const s = createSandbox('用户目录');
   try {
-    createSettingsStore(s.paths.data).set({ externalSubagents: true });
+    createSettingsStore(s.paths.data).set({ ...externalEnabledSettings });
     const asciiNode = 'C:\\Program Files\\nodejs\\node.exe';
     const result = await installPlugin({
       bundle,
@@ -420,7 +426,7 @@ test('install and settings changes keep pristine optional files and a receipt fo
     const receipt = JSON.parse(readFileSync(receiptPath, 'utf8'));
     for (const file of receipt.files) assert.equal(sha256(readFileSync(join(s.paths.installed, file.path))), file.sha256);
     for (const [path, key] of optionalPaths) {
-      const enabled = settings.get()[key];
+      const enabled = isOptionalComponentEnabled(key, settings.get());
       const optEntry = receipt.optionalFiles.find(file => file.path === path);
       assert.ok(optEntry, path);
       const bundled = bundle.files.find(file => file.path === path);
@@ -434,13 +440,13 @@ test('install and settings changes keep pristine optional files and a receipt fo
     const hooks = JSON.parse(readFileSync(join(s.paths.installed, 'hooks.json'), 'utf8'));
     assert.equal(hooks['agy-powertools/cache-guard']?.enabled, true);
     assert.equal(hooks['agy-powertools-telemetry']?.enabled, false);
-    assert.equal(hooks['agy-powertools/external-wakeup']?.enabled, Boolean(settings.get().externalSubagents));
+    assert.equal(hooks['agy-powertools/external-wakeup']?.enabled, isExternalSubagentsEffectivelyEnabled(settings.get()));
   }
   await installPlugin({ bundle, home: s.home, stop: noopStop });
   check();
   assert.equal(existsSync(join(s.paths.installed, 'hooks.json')), true);
   assert.equal(existsSync(join(s.paths.installed, 'skills', 'external-subagent')), false);
-  await sync(() => settings.set({ externalSubagents: true, responseBranch: false }));
+  await sync(() => settings.set({ ...externalEnabledSettings, responseBranch: false }));
   check();
   assert.equal(existsSync(join(s.paths.installed, 'skills', 'branch-session')), false);
   await sync(() => settings.reset());
@@ -453,7 +459,7 @@ test('legacy receipts migrate hooks.json out of optionalFiles without deleting c
   const settings = createSettingsStore(s.paths.data);
   const receiptPath = join(s.paths.installed, '.agy-install.json');
   const sync = (update, opts) => updateInstalledComponentSettings({ home: s.home, pluginDir: s.paths.installed, dataDir: s.paths.data }, settings, update, opts);
-  settings.set({ externalSubagents: true });
+  settings.set({ ...externalEnabledSettings });
   await installPlugin({ bundle, home: s.home, stop: noopStop });
   const receipt = JSON.parse(readFileSync(receiptPath, 'utf8'));
   const hooksFile = receipt.files.find(file => file.path === 'hooks.json');
@@ -480,7 +486,7 @@ test('legacy receipts migrate hooks.json out of optionalFiles without deleting c
   assert.ok(migratedHooks);
   assert.equal(migratedHooks.sha256, sha256(readFileSync(join(s.paths.installed, 'hooks.json'))));
 
-  await sync(() => settings.set({ externalSubagents: true }));
+  await sync(() => settings.set({ ...externalEnabledSettings }));
   const enabled = JSON.parse(readFileSync(join(s.paths.installed, 'hooks.json'), 'utf8'));
   assert.equal(enabled['agy-powertools/cache-guard']?.enabled, true);
   assert.equal(enabled['agy-powertools/external-wakeup']?.enabled, true);
@@ -492,7 +498,7 @@ test('legacy receipts with hooks.json only in files still disable the wakeup hoo
   const settings = createSettingsStore(s.paths.data);
   const receiptPath = join(s.paths.installed, '.agy-install.json');
   const sync = (update, opts) => updateInstalledComponentSettings({ home: s.home, pluginDir: s.paths.installed, dataDir: s.paths.data }, settings, update, opts);
-  settings.set({ externalSubagents: true });
+  settings.set({ ...externalEnabledSettings });
   await installPlugin({ bundle, home: s.home, stop: noopStop });
   const legacyReceipt = JSON.parse(readFileSync(receiptPath, 'utf8'));
   assert.equal(legacyReceipt.files.some(file => file.path === 'hooks.json'), true);
@@ -545,7 +551,7 @@ test('malformed installed hooks.json is left untouched during legacy synchroniza
   const settings = createSettingsStore(s.paths.data);
   const receiptPath = join(s.paths.installed, '.agy-install.json');
   const sync = (update, opts) => updateInstalledComponentSettings({ home: s.home, pluginDir: s.paths.installed, dataDir: s.paths.data }, settings, update, opts);
-  settings.set({ externalSubagents: true });
+  settings.set({ ...externalEnabledSettings });
   await installPlugin({ bundle, home: s.home, stop: noopStop });
   const receipt = JSON.parse(readFileSync(receiptPath, 'utf8'));
   const hooksFile = receipt.files.find(file => file.path === 'hooks.json');
@@ -628,4 +634,237 @@ test('cache guard modules and hook script are required in release archives and u
   }
   const hooks = JSON.parse(readFileSync(join(repoRoot, 'hooks.json'), 'utf8'));
   assert.equal(hooks['agy-powertools/cache-guard']?.enabled, true);
+});
+
+
+test('externalSubagents without externalProfiles keeps wakeup hooks and optional components disabled', async t => {
+  const s = createSandbox();
+  t.after(s.clean);
+  const settings = createSettingsStore(s.paths.data);
+  const sync = update => updateInstalledComponentSettings({ home: s.home, pluginDir: s.paths.installed, dataDir: s.paths.data }, settings, update);
+  await installPlugin({ bundle, home: s.home, stop: noopStop });
+  await sync(() => settings.set({ externalSubagents: true, responseBranch: false }));
+  assert.equal(isExternalSubagentsEffectivelyEnabled(settings.get()), false);
+  assert.equal(isOptionalComponentEnabled('externalSubagents', settings.get()), false);
+  assert.equal(isOptionalComponentEnabled('responseBranch', settings.get()), false);
+  for (const path of ['mcp_config.json', 'skills/external-subagent/SKILL.md', 'skills/branch-session/SKILL.md']) {
+    assert.equal(existsSync(join(s.paths.installed, path)), false, path);
+  }
+  let hooks = JSON.parse(readFileSync(join(s.paths.installed, 'hooks.json'), 'utf8'));
+  assert.equal(hooks['agy-powertools/external-wakeup']?.enabled, false);
+  assert.equal(hooks['agy-powertools/cache-guard']?.enabled, true);
+  let receipt = JSON.parse(readFileSync(join(s.paths.installed, '.agy-install.json'), 'utf8'));
+  assert.equal(receipt.files.some(file => file.path === 'mcp_config.json'), false);
+
+  await sync(() => settings.set({ ...externalEnabledSettings, responseBranch: true }));
+  assert.equal(isExternalSubagentsEffectivelyEnabled(settings.get()), true);
+  for (const path of ['mcp_config.json', 'skills/external-subagent/SKILL.md', 'skills/branch-session/SKILL.md']) {
+    assert.equal(existsSync(join(s.paths.installed, path)), true, path);
+  }
+  hooks = JSON.parse(readFileSync(join(s.paths.installed, 'hooks.json'), 'utf8'));
+  assert.equal(hooks['agy-powertools/external-wakeup']?.enabled, true);
+  receipt = JSON.parse(readFileSync(join(s.paths.installed, '.agy-install.json'), 'utf8'));
+  for (const path of ['mcp_config.json', 'skills/external-subagent/SKILL.md', 'skills/branch-session/SKILL.md']) {
+    const entry = receipt.files.find(file => file.path === path);
+    assert.ok(entry, path);
+    assert.equal(sha256(readFileSync(join(s.paths.installed, path))), entry.sha256, path);
+  }
+});
+
+test('legacy optional hooks.json restore adds a managed cache-guard group when missing or non-managed', async t => {
+  for (const variant of ['missing', 'non-managed']) {
+    await t.test(variant, async t => {
+      const s = createSandbox();
+      t.after(s.clean);
+      const settings = createSettingsStore(s.paths.data);
+      const receiptPath = join(s.paths.installed, '.agy-install.json');
+      const sync = (update, opts) => updateInstalledComponentSettings({ home: s.home, pluginDir: s.paths.installed, dataDir: s.paths.data }, settings, update, opts);
+      settings.set({ ...externalEnabledSettings });
+      await installPlugin({ bundle, home: s.home, stop: noopStop });
+      const hooksPath = join(s.paths.installed, 'hooks.json');
+      const installedBytes = readFileSync(hooksPath);
+      const legacyConfig = JSON.parse(installedBytes.toString('utf8'));
+      if (variant === 'missing') {
+        delete legacyConfig['agy-powertools/cache-guard'];
+      } else {
+        legacyConfig['agy-powertools/cache-guard'] = {
+          enabled: false,
+          PreInvocation: [{ type: 'command', command: 'node scripts/legacy-hook.mjs', timeout: 5 }],
+          PreToolUse: [{ matcher: '^other$', hooks: [{ type: 'command', command: 'custom-wrapper', timeout: 5 }] }]
+        };
+      }
+      const legacyBytes = Buffer.from(JSON.stringify(legacyConfig, null, 2) + '\n', 'utf8');
+      const legacyHash = sha256(legacyBytes);
+      writeFileSync(hooksPath, legacyBytes);
+      const cachePath = join(s.paths.data, 'optional-components', legacyHash);
+      mkdirSync(join(s.paths.data, 'optional-components'), { recursive: true });
+      writeFileSync(cachePath, legacyBytes);
+      const receipt = JSON.parse(readFileSync(receiptPath, 'utf8'));
+      receipt.files = receipt.files.filter(file => file.path !== 'hooks.json');
+      receipt.optionalFiles.push({ path: 'hooks.json', sha256: legacyHash });
+      atomicJson(receiptPath, receipt);
+      rmSync(hooksPath);
+
+      await sync(() => settings.get(), { legacyOnly: true });
+
+      const restoredBytes = readFileSync(hooksPath);
+      const restored = JSON.parse(restoredBytes.toString('utf8'));
+      const guard = restored['agy-powertools/cache-guard'];
+      assert.equal(guard?.enabled, true);
+      const scriptPath = join(s.paths.installed, 'scripts', 'cache-guard-hook.mjs');
+      const nodePath = process.execPath;
+      const quote = value => process.platform === 'win32' ? `"${value}"` : `'${value.replaceAll("'", "'\\''")}'`;
+      assert.equal(guard.PreInvocation?.[0]?.command, `${quote(nodePath)} ${quote(scriptPath)} PreInvocation`);
+      assert.equal(guard.PreToolUse?.[0]?.matcher, '^(run_command|(.*[_:/. -])?run_command|call_mcp_tool|mcp_tool)$');
+      assert.equal(guard.PreToolUse?.[0]?.hooks?.[0]?.command, `${quote(nodePath)} ${quote(scriptPath)} PreToolUse`);
+      assert.equal(restored['agy-powertools/external-wakeup']?.enabled, true);
+      const migrated = JSON.parse(readFileSync(receiptPath, 'utf8'));
+      assert.equal(migrated.optionalFiles.some(file => file.path === 'hooks.json'), false);
+      assert.equal(migrated.files.find(file => file.path === 'hooks.json')?.sha256, sha256(restoredBytes));
+    });
+  }
+});
+
+test('cache-guard PreToolUse matcher matches every tool form handled by the hook script', () => {
+  const hooks = JSON.parse(readFileSync(join(repoRoot, 'hooks.json'), 'utf8'));
+  const matcher = new RegExp(`^(?:${hooks['agy-powertools/cache-guard'].PreToolUse[0].matcher})$`);
+  for (const name of ['run_command', 'default__run_command', 'mcp__agy-powertools__run_command', 'tool.run_command', 'call_mcp_tool', 'mcp_tool']) {
+    assert.match(name, matcher, name);
+  }
+  for (const name of ['agent_run', 'run_command_backup', 'other_tool']) {
+    assert.doesNotMatch(name, matcher, name);
+  }
+});
+
+test('cache-guard hooks are rewritten and self-healed with empty PATH, Electron Helper, and non-ASCII Windows homes', async t => {
+  const winQuote = value => `"${value}"`;
+  const winNodeCommand = (exe, script, event) => `${/(?:^|[\\/])node\.exe$/i.test(exe) ? '' : 'set "ELECTRON_RUN_AS_NODE=1" && '}${winQuote(exe)} ${winQuote(script)}${event ? ` ${event}` : ''}`;
+  const shQuote = value => `'${value.replaceAll("'", "'\\''")}'`;
+  const scenarios = [
+    {
+      name: 'empty PATH with absolute node',
+      platform: 'linux',
+      installExe: '/usr/local/bin/node',
+      legacyExe: '/usr/local/bin/node',
+      homeName: 'home',
+      async install(s) {
+        await installPlugin({ bundle, home: s.home, stop: noopStop, platform: 'linux', env: { PATH: '' }, execPath: '/usr/local/bin/node' });
+      },
+      command: (exe, script, event) => `${shQuote(exe)} ${shQuote(script)}${event ? ` ${event}` : ''}`,
+      repair: s => repairInstalledWakeupHook({ home: s.home, installDir: s.paths.installed, platform: 'linux', env: { PATH: '' } })
+    },
+    {
+      name: 'macOS Electron Helper',
+      platform: 'darwin',
+      installExe: '/Applications/Antigravity.app/Contents/Frameworks/Antigravity Helper.app/Contents/MacOS/Antigravity Helper',
+      legacyExe: '/Applications/Antigravity.app/Contents/Frameworks/Antigravity Helper.app/Contents/MacOS/Antigravity Helper',
+      homeName: 'hook-home',
+      async install(s) {
+        const exe = '/Applications/Antigravity.app/Contents/Frameworks/Antigravity Helper.app/Contents/MacOS/Antigravity Helper';
+        await installPlugin({ bundle, home: s.home, stop: noopStop, platform: 'darwin', env: {}, execPath: exe });
+      },
+      command: (exe, script, event) => `ELECTRON_RUN_AS_NODE=1 ${shQuote(exe)} ${shQuote(script)}${event ? ` ${event}` : ''}`,
+      repair: s => repairInstalledWakeupHook({ home: s.home, installDir: s.paths.installed, platform: 'darwin', env: {} })
+    },
+    {
+      name: 'Windows non-ASCII user directory',
+      platform: 'win32',
+      installExe: 'C:\\Program Files\\nodejs\\node.exe',
+      legacyExe: 'C:\\Program Files\\Antigravity\\Antigravity.exe',
+      homeName: '用户目录',
+      async install(s) {
+        const asciiNode = 'C:\\Program Files\\nodejs\\node.exe';
+        const appData = join(s.root, 'AppData', 'Roaming');
+        await installPlugin({
+          bundle, home: s.home, stop: noopStop, platform: 'win32',
+          env: { USERPROFILE: s.home, APPDATA: appData },
+          execPath: 'C:\\Users\\用户目录\\AppData\\Local\\nvm\\v22.15.0\\node.exe',
+          probeNode: cmd => cmd === asciiNode ? { exit: 0, version: 'v22.15.0\r\n' } : { exit: 1, version: '' },
+          findNodeInPath: () => [asciiNode]
+        });
+      },
+      command: winNodeCommand,
+      repair: s => {
+        const appData = join(s.root, 'AppData', 'Roaming');
+        return repairInstalledWakeupHook({
+          home: s.home, installDir: s.paths.installed, platform: 'win32',
+          env: { USERPROFILE: s.home, APPDATA: appData }
+        });
+      }
+    }
+  ];
+  for (const scenario of scenarios) {
+    await t.test(scenario.name, async t => {
+      const s = createSandbox(scenario.homeName);
+      t.after(s.clean);
+      createSettingsStore(s.paths.data).set({ ...externalEnabledSettings });
+      await scenario.install(s);
+      const hooksPath = join(s.paths.installed, 'hooks.json');
+      const receiptPath = join(s.paths.installed, '.agy-install.json');
+      const scriptPath = join(s.paths.installed, 'scripts', 'cache-guard-hook.mjs');
+      const workerScript = join(s.paths.installed, 'scripts', 'external-worker-hook.mjs');
+      const expectedGuard = (exe, event) => scenario.command(exe, scriptPath, event);
+      const readGuards = () => {
+        const cfg = JSON.parse(readFileSync(hooksPath, 'utf8'));
+        return {
+          preInvocation: cfg['agy-powertools/cache-guard'].PreInvocation[0].command,
+          preToolUse: cfg['agy-powertools/cache-guard'].PreToolUse[0].hooks[0].command,
+          external: cfg['agy-powertools/external-wakeup'].PreToolUse[0].hooks[0].command,
+          matcher: cfg['agy-powertools/cache-guard'].PreToolUse[0].matcher
+        };
+      };
+      const setGuards = (preInvocation, preToolUse, { updateReceipt = true } = {}) => {
+        const cfg = JSON.parse(readFileSync(hooksPath, 'utf8'));
+        cfg['agy-powertools/cache-guard'].PreInvocation[0].command = preInvocation;
+        cfg['agy-powertools/cache-guard'].PreToolUse[0].hooks[0].command = preToolUse;
+        const bytes = Buffer.from(JSON.stringify(cfg, null, 2) + '\n', 'utf8');
+        writeFileSync(hooksPath, bytes);
+        if (updateReceipt) {
+          const receipt = JSON.parse(readFileSync(receiptPath, 'utf8'));
+          receipt.files.find(file => file.path === 'hooks.json').sha256 = sha256(bytes);
+          atomicJson(receiptPath, receipt);
+        }
+        return bytes;
+      };
+      const assertReceiptHash = () => {
+        const receipt = JSON.parse(readFileSync(receiptPath, 'utf8'));
+        assert.equal(receipt.files.find(file => file.path === 'hooks.json').sha256, sha256(readFileSync(hooksPath)));
+      };
+
+      let guards = readGuards();
+      assert.equal(guards.preInvocation, expectedGuard(scenario.installExe, 'PreInvocation'));
+      assert.equal(guards.preToolUse, expectedGuard(scenario.installExe, 'PreToolUse'));
+      assert.equal(guards.matcher, '^(run_command|(.*[_:/. -])?run_command|call_mcp_tool|mcp_tool)$');
+      assert.equal(guards.external, scenario.command(scenario.installExe, workerScript, ''));
+      assertReceiptHash();
+      assert.deepEqual(scenario.repair(s), { repaired: false, reason: 'already-valid' });
+
+      let legacyPre = scenario.command(scenario.legacyExe, scriptPath, 'PreInvocation').replace('ELECTRON_RUN_AS_NODE=1 ', '');
+      let legacyTool = scenario.command(scenario.legacyExe, scriptPath, 'PreToolUse').replace('ELECTRON_RUN_AS_NODE=1 ', '');
+      if (legacyPre === expectedGuard(scenario.legacyExe, 'PreInvocation')) legacyPre = legacyPre.replace(/ PreInvocation$/, '');
+      if (legacyTool === expectedGuard(scenario.legacyExe, 'PreToolUse')) legacyTool = legacyTool.replace(/ PreToolUse$/, '');
+      setGuards(legacyPre, legacyTool);
+      const beforeRepair = readFileSync(hooksPath);
+      const first = scenario.repair(s);
+      assert.equal(first.repaired, true);
+      assert.equal(first.command, expectedGuard(scenario.legacyExe, 'PreInvocation'));
+      guards = readGuards();
+      assert.equal(guards.preInvocation, expectedGuard(scenario.legacyExe, 'PreInvocation'));
+      assert.equal(guards.preToolUse, expectedGuard(scenario.legacyExe, 'PreToolUse'));
+      assert.notDeepEqual(readFileSync(hooksPath), beforeRepair);
+      assertReceiptHash();
+      assert.deepEqual(scenario.repair(s), { repaired: false, reason: 'already-valid' });
+
+      const tamperedBytes = setGuards(legacyPre, legacyTool, { updateReceipt: false });
+      assert.notEqual(sha256(tamperedBytes), JSON.parse(readFileSync(receiptPath, 'utf8')).files.find(file => file.path === 'hooks.json').sha256);
+      assert.deepEqual(scenario.repair(s), { repaired: false, reason: 'modified' });
+      assert.deepEqual(readFileSync(hooksPath), tamperedBytes);
+
+      rmSync(scriptPath);
+      setGuards(legacyPre, legacyTool);
+      const missingBefore = readFileSync(hooksPath);
+      assert.deepEqual(scenario.repair(s), { repaired: false, reason: 'unmanaged' });
+      assert.deepEqual(readFileSync(hooksPath), missingBefore);
+    });
+  }
 });
