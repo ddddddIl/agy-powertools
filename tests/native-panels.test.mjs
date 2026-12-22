@@ -211,6 +211,10 @@ test('features cache guard group renders all five global settings after telemetr
   for (const key of ['cacheTtlMinutes', 'cacheAutoKeepalive', 'idleWakeupGuard', 'daemonAutoPromote', 'safetyMonitorEnabled']) {
     assert.ok(ui.find(tree, `agy-setting-row-${key}`), `missing row ${key}`);
   }
+  const ttlPanel = ui.find(tree, 'agy-setting-row-cacheTtlMinutesPanel');
+  assert.ok(ttlPanel);
+  assert.equal(ttlPanel.props.className, 'pt-bubble-panel');
+  assert.ok(ui.find(ttlPanel, 'agy-setting-row-cacheTtlMinutes'));
   const ttl = ui.find(tree, 'agy-setting-cacheTtlMinutes');
   assert.equal(ttl.props.value, 5);
   assert.equal(ttl.props.min, 1);
@@ -239,6 +243,7 @@ test('cache guard sub-items expand, accept valid values, and reset to defaults',
   assert.equal(ui.find(tree, 'agy-setting-row-cacheAutoKeepaliveMaxCount'), null);
   assert.equal(ui.find(tree, 'agy-setting-row-cacheAutoKeepaliveLeadSec'), null);
   assert.equal(ui.find(tree, 'agy-setting-row-cacheAutoKeepaliveMinTokens'), null);
+  assert.equal(ui.find(tree, 'agy-setting-row-cacheAutoKeepaliveAllowCold'), null);
 
   ui.find(tree, 'agy-setting-cacheTtlMinutes').props.onChange({ target: { value: '12' } });
   assert.deepEqual(ui.changes.at(-1), { cacheTtlMinutes: 12 });
@@ -257,17 +262,34 @@ test('cache guard sub-items expand, accept valid values, and reset to defaults',
   assert.equal(maxCount.props.min, 0);
   assert.equal(maxCount.props.max, 99);
   assert.equal(lead.props.value, 60);
-  assert.equal(lead.props.min, 5);
+  assert.equal(lead.props.min, 10);
   assert.equal(lead.props.max, 180);
+  const leadRowText = ui.collectText(ui.find(tree, 'agy-setting-row-cacheAutoKeepaliveLeadSec'));
+  assert.ok(leadRowText.includes('默认 60'));
+  assert.ok(leadRowText.includes('约 1 分钟'));
   assert.equal(minTokens.props.value, 10000);
   assert.equal(minTokens.props.min, 0);
   assert.equal(minTokens.props.max, 500000);
+  for (const key of ['cacheAutoKeepaliveMaxCount', 'cacheAutoKeepaliveLeadSec', 'cacheAutoKeepaliveMinTokens', 'cacheAutoKeepaliveAllowCold']) {
+    assert.match(ui.find(tree, `agy-setting-row-${key}`).props.className, /pt-beam-subrow/, `${key} subrow divider`);
+  }
+  const allowCold = ui.find(tree, 'agy-setting-cacheAutoKeepaliveAllowCold');
+  assert.ok(allowCold);
+  assert.equal(allowCold.props.checked, false);
+  const allowColdText = ui.collectText(ui.find(tree, 'agy-setting-row-cacheAutoKeepaliveAllowCold'));
+  assert.ok(allowColdText.includes('冷缓存下仍继续自动续温'));
+  assert.ok(allowColdText.includes('默认关闭'));
+  const beforeInvalidLead = ui.changes.length;
+  lead.props.onChange({ target: { value: '9' } });
+  assert.equal(ui.changes.length, beforeInvalidLead);
   maxCount.props.onChange({ target: { value: '3' } });
   assert.deepEqual(ui.changes.at(-1), { cacheAutoKeepaliveMaxCount: 3 });
   lead.props.onChange({ target: { value: '45' } });
   assert.deepEqual(ui.changes.at(-1), { cacheAutoKeepaliveLeadSec: 45 });
   minTokens.props.onChange({ target: { value: '20000' } });
   assert.deepEqual(ui.changes.at(-1), { cacheAutoKeepaliveMinTokens: 20000 });
+  allowCold.props.onCheckedChange(true);
+  assert.deepEqual(ui.changes.at(-1), { cacheAutoKeepaliveAllowCold: true });
 
   ui.find(tree, 'agy-setting-idleWakeupNotify').props.onCheckedChange(true);
   assert.deepEqual(ui.changes.at(-1), { idleWakeupNotify: true });
@@ -298,6 +320,7 @@ test('cache guard sub-items expand, accept valid values, and reset to defaults',
     cacheAutoKeepaliveMaxCount: 1,
     cacheAutoKeepaliveLeadSec: 60,
     cacheAutoKeepaliveMinTokens: 10000,
+    cacheAutoKeepaliveAllowCold: false,
     idleWakeupGuard: 'block',
     idleWakeupNotify: false,
     daemonAutoPromote: true,
@@ -387,6 +410,9 @@ test('safety monitor panel shows disabled copy, status labels, stats, and sorted
   assert.deepEqual(requests, ['safetyMonitor.status']);
   assert.ok(ui.collectText(ui.find(tree, 'agy-safety-monitor-status')).includes('运行正常'));
   assert.ok(ui.collectText(ui.find(tree, 'agy-safety-monitor-expand')).includes('收起检测状态'));
+  const details = ui.find(tree, 'agy-safety-monitor-details');
+  assert.equal(details.props.style.padding, '8px 0 10px');
+  assert.equal(details.props.style.minWidth, 0);
   const stats = ui.collectText(ui.find(tree, 'agy-safety-monitor-stats'));
   for (const part of [
     '近 5 小时常规安检', '8 / 4,400', '0.2%，安全',
@@ -615,7 +641,7 @@ test('safety monitor panel shows restart-clear notice, normal summary, and prese
       ok: true,
       enabled: true,
       parseStatus: 'ok',
-      risk: { level: 'warn', code: 'legacy', summary: '检查了 429 次，HTTP 429 RESOURCE_EXHAUSTED', params: {}, actions: [] },
+      risk: { level: 'warn', code: 'legacy', summary: '检查了 429 次，HTTP 429，status 429，error code 429，429 RESOURCE_EXHAUSTED', params: {}, actions: [] },
       sources: { filesScanned: 1, logFound: true, mainLogFound: true, recognizedLines: 1, unmatchedLines: 0, incomplete: false },
       recentEvents: []
     })
@@ -629,8 +655,12 @@ test('safety monitor panel shows restart-clear notice, normal summary, and prese
   const riskText = sanitizeUi.collectText(sanitizeUi.find(sanitizeTree, 'agy-safety-monitor-risk'));
   assert.ok(riskText.includes('429 次'));
   assert.ok(riskText.includes('HTTP 限流'));
+  assert.ok(riskText.includes('status 限流'));
+  assert.ok(riskText.includes('error code 限流'));
+  assert.ok(riskText.includes('限流 额度受限'));
   assert.ok(riskText.includes('额度受限'));
   assert.equal(riskText.includes('限流 次'), false);
+  assert.equal(riskText.includes('429 RESOURCE_EXHAUSTED'), false);
 });
 
 test('safety monitor copy button copies the redacted report and reports success or failure', async () => {
@@ -846,7 +876,32 @@ test('cache guard UI copy and overlay labels are translated in every locale pack
     'Triggered',
     'Rate limited',
     'Skipped',
-    'Normal'
+    'Normal',
+    'Start keeping the cache warm this many seconds before expiry (10 to 180 seconds, default 60, about 1 minute).',
+    'Keep warming even on a cold cache',
+    'Off by default. If a warm-up finds the cache did not hit, later warm-ups stop automatically; turn this on to ignore that protection and keep warming (may use quota).',
+    'Compacted',
+    'Undetermined',
+    'The gap since the last request was longer than the cache window.',
+    'The conversation was compacted or truncated, so the cache had to be rebuilt.',
+    'The model changed, so the previous cache could not be reused.',
+    'A new system message was inserted, so the cache had to be rebuilt.',
+    'Images or other media were added, so the cache had to be recalculated.',
+    'The cache hit rate dropped without a clear cause.',
+    'Task timeout',
+    'Inactivity timeout (advanced)',
+    'Maximum runtime for one subagent task in minutes, up to 1440 minutes; 0 means no time limit (default 0).',
+    'Stop a task after this many minutes without new output, up to 1440 minutes; 0 means no limit (default 0).',
+    'Alert on hidden quota burn',
+    'Send a system notification when risk reaches the alert threshold; off by default. The same risk will not repeat during the cooldown.',
+    'Copied. You can paste it directly.',
+    'Copy failed. Please try again.',
+    'Copy diagnostics (privacy-safe)',
+    'Heavy reviews',
+    'False alarm rate unavailable',
+    'Average characters unavailable',
+    'Hidden background request share',
+    'Waiting time and estimated usage'
   ];
   const packLanguages = SUPPORTED_LANGUAGES.filter(language => getLocalePack(language));
   assert.equal(packLanguages.length, 10);
@@ -860,4 +915,32 @@ test('cache guard UI copy and overlay labels are translated in every locale pack
       if (language !== 'ja') assert.doesNotMatch(translated, /[一-鿿]/u, `${language}: CJK in ${key}`);
     }
   }
+});
+
+test('speedStats copy explains the cache countdown ring and 档位 typo stays gone', () => {
+  const ui = createSettingsUi();
+  let tree = ui.renderSettings();
+  ui.find(tree, 'agy-settings-cat-features').props.onClick();
+  tree = ui.renderSettings();
+  const row = ui.find(tree, 'agy-setting-row-speedStats');
+  assert.ok(row);
+  const rowText = ui.collectText(row);
+  assert.ok(rowText.includes('速度与统计'));
+  assert.ok(rowText.includes('缓存剩余时间圆环'));
+  assert.ok(rowText.includes('关闭后圆环也会一并消失'));
+  assert.equal(rowText.includes('telemetry'), false);
+
+  const enUi = createSettingsUi({ language: 'en' });
+  let enTree = enUi.renderSettings();
+  enUi.find(enTree, 'agy-settings-cat-features').props.onClick();
+  enTree = enUi.renderSettings();
+  const enText = enUi.collectText(enUi.find(enTree, 'agy-setting-row-speedStats'));
+  assert.ok(enText.includes('cache countdown ring'));
+  assert.ok(enText.includes('Turning this off also hides the ring'));
+
+  const forbidden = String.fromCharCode(0x6321, 0x4f4d);
+  for (const file of ['lib/native-panels.js', 'tests/accounts.test.mjs', 'README.md']) {
+    assert.equal(readFileSync(new URL(`../${file}`, import.meta.url), 'utf8').includes(forbidden), false, `${file} still contains ${forbidden}`);
+  }
+  assert.equal(ui.collectText(tree).includes(forbidden), false);
 });

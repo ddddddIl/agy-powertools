@@ -9560,7 +9560,7 @@ test('Settings exposes profile presets and allow-switch toggle, supports profile
   assert.ok(sw, 'externalAllowProfileSwitch switch must render');
   assert.equal(sw.props.checked, false);
   assert.ok(ui.collectText(row).includes('允许切换配置'));
-  assert.ok(ui.collectText(row).includes('关闭时仅暴露并使用默认配置；开启后允许主会话在已添加的配置间切换，但不能修改配置内的模型、挡位或权限。'));
+  assert.ok(ui.collectText(row).includes('关闭时仅暴露并使用默认配置；开启后允许主会话在已添加的配置间切换，但不能修改配置内的模型、档位或权限。'));
 
   // Toggle ON invokes env.change({ externalAllowProfileSwitch: true })
   sw.props.onCheckedChange(true);
@@ -9699,7 +9699,7 @@ test('Settings exposes profile presets and allow-switch toggle, supports profile
   assert.ok(cardText.includes('Codex 审查'));
   assert.ok(cardText.includes('用于代码审查'));
   assert.ok(cardText.includes('Codex / gpt-6.2-sol'));
-  assert.ok(cardText.includes('挡位 high'));
+  assert.ok(cardText.includes('档位 high'));
   assert.ok(cardText.includes('速度档位 Fast'));
   assert.ok(cardText.includes('权限 编辑代码'));
   assert.ok(cardText.includes('默认'));
@@ -9709,9 +9709,9 @@ test('Settings exposes profile presets and allow-switch toggle, supports profile
 
   // All 13 languages translate every profile UI string without forbidden middle dots
   const titleZh = '允许切换配置';
-  const descZh = '关闭时仅暴露并使用默认配置；开启后允许主会话在已添加的配置间切换，但不能修改配置内的模型、挡位或权限。';
+  const descZh = '关闭时仅暴露并使用默认配置；开启后允许主会话在已添加的配置间切换，但不能修改配置内的模型、档位或权限。';
   assert.equal(toZhTw(titleZh), '允許切換配置');
-  assert.equal(toZhTw(descZh), '關閉時僅暴露並使用預設配置；開啟後允許主會話在已新增的配置間切換，但不能修改配置內的模型、擋位或權限。');
+  assert.equal(toZhTw(descZh), '關閉時僅暴露並使用預設配置；開啟後允許主會話在已新增的配置間切換，但不能修改配置內的模型、檔位或權限。');
   const keys = [
     'Custom profiles',
     'Add profile',
