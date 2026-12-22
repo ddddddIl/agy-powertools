@@ -885,7 +885,7 @@ test('hooks.json registers cache-guard while preserving existing hook groups', (
     command: 'node ./scripts/cache-guard-hook.mjs PreInvocation',
     timeout: 5
   }]);
-  assert.equal(guard.PreToolUse[0].matcher, '^run_command$');
+  assert.equal(guard.PreToolUse[0].matcher, '^(run_command|(.*[_:/. -])?run_command|call_mcp_tool|mcp_tool)$');
   assert.deepEqual(guard.PreToolUse[0].hooks, [{
     type: 'command',
     command: 'node ./scripts/cache-guard-hook.mjs PreToolUse',

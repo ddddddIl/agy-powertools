@@ -20,6 +20,8 @@ import {createPricingStore} from '../lib/pricing.mjs';
 import {startNativeIntegration} from '../lib/native-host.mjs';
 
 const original=collectPackage(resolve('.')),stop=async()=>{};
+const externalProfile={id:'p1',name:'P',target:'codex::default',effort:'',permission:'default',serviceTier:''};
+const externalEnabledSettings={externalSubagents:true,externalProfiles:[externalProfile],externalDefaultProfileId:'p1'};
 test('发布包排除本地字体验证记录和效果图目录', () => {
   assert.ok(!original.files.some(file => file.path.startsWith('docs/local-font/') || file.path.startsWith('docs/images/')));
 });
@@ -97,7 +99,7 @@ test('update verification preserves the compatibility error in state and worker 
 test('Issue #479: lifecycle installs the wakeup hook with absolute paths and a verified receipt', async t => {
   const s = sandbox('agy hook 路径-');
   t.after(s.clean);
-  createSettingsStore(s.paths.data).set({ externalSubagents: true });
+  createSettingsStore(s.paths.data).set({ ...externalEnabledSettings });
   await installPlugin({ bundle: original, home: s.home, stop });
 
   const hooksBytes = readFileSync(join(s.paths.installed, 'hooks.json'));
@@ -137,7 +139,7 @@ test('Issue #479: lifecycle installs the wakeup hook with absolute paths and a v
 test('Issue #479: staged hook uses the installer Node path and POSIX shell quoting for macOS', async t => {
   const s = sandbox("agy hook's path-");
   t.after(s.clean);
-  createSettingsStore(s.paths.data).set({ externalSubagents: true });
+  createSettingsStore(s.paths.data).set({ ...externalEnabledSettings });
   const execPath = join(s.root, "Node's folder", 'bin', 'node');
   await installPlugin({ bundle: original, home: s.home, stop, platform: 'darwin', execPath });
   const config = JSON.parse(readFileSync(join(s.paths.installed, 'hooks.json'), 'utf8'));
@@ -150,7 +152,7 @@ test('Issue #479: staged hook uses the installer Node path and POSIX shell quoti
 test('Issue #554: a macOS hook run by the Electron helper sets ELECTRON_RUN_AS_NODE', async t => {
   const s = sandbox();
   t.after(s.clean);
-  createSettingsStore(s.paths.data).set({ externalSubagents: true });
+  createSettingsStore(s.paths.data).set({ ...externalEnabledSettings });
   const execPath = '/Applications/Antigravity.app/Contents/Frameworks/Antigravity Helper.app/Contents/MacOS/Antigravity Helper';
   await installPlugin({ bundle: original, home: s.home, stop, platform: 'darwin', execPath });
   const config = JSON.parse(readFileSync(join(s.paths.installed, 'hooks.json'), 'utf8'));
@@ -185,7 +187,7 @@ test('Windows wakeup hook sets ELECTRON_RUN_AS_NODE=1 for Electron and omits it 
     await t.test(label, async t => {
       const s = sandbox();
       t.after(s.clean);
-      createSettingsStore(s.paths.data).set({ externalSubagents: true });
+      createSettingsStore(s.paths.data).set({ ...externalEnabledSettings });
       await installPlugin({ bundle: original, home: s.home, stop, platform: 'win32', env: cleanEnv, execPath });
       const config = JSON.parse(readFileSync(join(s.paths.installed, 'hooks.json'), 'utf8'));
       const { command } = config['agy-powertools/external-wakeup'].PreToolUse[0].hooks[0];
@@ -198,7 +200,7 @@ test('Windows wakeup hook sets ELECTRON_RUN_AS_NODE=1 for Electron and omits it 
 test('reinstalling over a legacy unprefixed Electron wakeup hook re-patches hooks.json and preserves custom wrappers', async t => {
   const s = sandbox();
   t.after(s.clean);
-  createSettingsStore(s.paths.data).set({ externalSubagents: true });
+  createSettingsStore(s.paths.data).set({ ...externalEnabledSettings });
   const source = join(s.root, 'legacy-installed');
   writePackage(original, source);
 
@@ -264,7 +266,7 @@ test('repairInstalledWakeupHook heals unprefixed Electron commands from legacy u
     await t.test(`${platform}:${exe}`, async t => {
       const s = sandbox();
       t.after(s.clean);
-      createSettingsStore(s.paths.data).set({ externalSubagents: true });
+      createSettingsStore(s.paths.data).set({ ...externalEnabledSettings });
       await installPlugin({ bundle: original, home: s.home, stop, platform, env: cleanEnv, execPath: initialNode });
 
       const hooksPath = join(s.paths.installed, 'hooks.json');
@@ -306,7 +308,7 @@ test('repairInstalledWakeupHook heals unprefixed Electron commands from legacy u
   // Healthy node commands and git checkouts must be left untouched.
   const s = sandbox();
   t.after(s.clean);
-  createSettingsStore(s.paths.data).set({ externalSubagents: true });
+  createSettingsStore(s.paths.data).set({ ...externalEnabledSettings });
   await installPlugin({ bundle: original, home: s.home, stop, platform: 'linux', execPath: '/usr/bin/node' });
   const healthy = repairInstalledWakeupHook({ home: s.home, installDir: s.paths.installed, platform: 'linux' });
   assert.equal(healthy.repaired, false);
@@ -317,7 +319,7 @@ test('repairInstalledWakeupHook heals unprefixed Electron commands from legacy u
   // Healthy Windows node.exe commands and custom wrappers must be left untouched.
   const winHealthySandbox = sandbox();
   t.after(winHealthySandbox.clean);
-  createSettingsStore(winHealthySandbox.paths.data).set({ externalSubagents: true });
+  createSettingsStore(winHealthySandbox.paths.data).set({ ...externalEnabledSettings });
   await installPlugin({
     bundle: original, home: winHealthySandbox.home, stop, platform: 'win32',
     env: cleanEnv, execPath: 'C:\\Program Files\\nodejs\\node.exe'
@@ -344,7 +346,7 @@ test('repairInstalledWakeupHook heals unprefixed Electron commands from legacy u
   // Windows relative-script fallback (when the install path contains '%') also heals idempotently.
   const winPercentSandbox = sandbox('agy%hook-');
   t.after(winPercentSandbox.clean);
-  createSettingsStore(winPercentSandbox.paths.data).set({ externalSubagents: true });
+  createSettingsStore(winPercentSandbox.paths.data).set({ ...externalEnabledSettings });
   await installPlugin({
     bundle: original, home: winPercentSandbox.home, stop, platform: 'win32',
     env: cleanEnv, execPath: 'C:\\Program Files\\nodejs\\node.exe'
@@ -375,7 +377,7 @@ test('repairInstalledWakeupHook heals unprefixed Electron commands from legacy u
   // Unquoted `set ELECTRON_RUN_AS_NODE=1 &&` leaks a trailing space into cmd.exe env and must be repaired.
   const trailingSpaceSandbox = sandbox();
   t.after(trailingSpaceSandbox.clean);
-  createSettingsStore(trailingSpaceSandbox.paths.data).set({ externalSubagents: true });
+  createSettingsStore(trailingSpaceSandbox.paths.data).set({ ...externalEnabledSettings });
   await installPlugin({
     bundle: original, home: trailingSpaceSandbox.home, stop, platform: 'win32',
     env: cleanEnv, execPath: 'C:\\Program Files\\nodejs\\node.exe'
@@ -412,7 +414,7 @@ test('repairInstalledWakeupHook heals unprefixed Electron commands from legacy u
 test('repairInstalledWakeupHook moves a Linux hook to antigravity-app after the 2.42.0 rename', async t => {
   const s = sandbox();
   t.after(s.clean);
-  createSettingsStore(s.paths.data).set({ externalSubagents: true });
+  createSettingsStore(s.paths.data).set({ ...externalEnabledSettings });
   await installPlugin({ bundle: original, home: s.home, stop, platform: 'linux', env: {}, execPath: '/usr/bin/node' });
   const hooksPath = join(s.paths.installed, 'hooks.json');
   const receiptPath = join(s.paths.installed, '.agy-install.json');
@@ -673,13 +675,13 @@ test('Issue #607: a Git-based ~/.gemini works only with AGY_UPDATE_ALLOW_GIT_HOM
       const receiptPath = join(s.paths.installed, '.agy-install.json');
       const componentPaths = { home: s.home, pluginDir: s.paths.installed, dataDir: s.paths.data };
       await updateInstalledComponentSettings(componentPaths, settings,
-        () => settings.set({ externalSubagents: true, responseBranch: false }), { env: allow });
+        () => settings.set({ ...externalEnabledSettings, responseBranch: false }), { env: allow });
       assert.equal(existsSync(join(s.paths.installed, 'mcp_config.json')), true);
       assert.ok(JSON.parse(readFileSync(receiptPath, 'utf8')).files.some(file => file.path === 'mcp_config.json'));
 
       // Without the opt-in the same call keeps its non-destructive early return.
       await updateInstalledComponentSettings(componentPaths, settings,
-        () => settings.set({ externalSubagents: false, responseBranch: false }), { env: {} });
+        () => settings.set({ ...externalEnabledSettings, externalSubagents: false, responseBranch: false }), { env: {} });
       assert.equal(existsSync(join(s.paths.installed, 'mcp_config.json')), true);
       assert.ok(JSON.parse(readFileSync(receiptPath, 'utf8')).files.some(file => file.path === 'mcp_config.json'));
 
