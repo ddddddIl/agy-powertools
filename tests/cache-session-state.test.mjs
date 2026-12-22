@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import {
@@ -14,10 +15,12 @@ import {
 } from '../lib/settings.mjs';
 import { pluginDataDir } from '../lib/paths.mjs';
 import {
+  applyKeepaliveColdUsage,
   defaultSessionStatePath,
   getSessionState,
   loadCacheSessionStore,
   recordIdleWakeupBlocked,
+  recordIdleWakeupDetected,
   recordKeepaliveSent,
   recordRequestTimestamp,
   recordRoundAnchor,
@@ -26,6 +29,8 @@ import {
   saveCacheSessionStore,
   updateSessionOverride
 } from '../lib/cache-session-state.mjs';
+
+const SESSION_STATE_URL = new URL('../lib/cache-session-state.mjs', import.meta.url).href;
 
 const NEW_SETTING_KEYS = [
   'cacheTtlMinutes',
@@ -52,7 +57,12 @@ const DEFAULT_SESSION_STATE = {
   lastKeepaliveTs: 0,
   lastRequestTs: 0,
   idleBlockedCount: 0,
-  idleSavedTokens: 0
+  idleSavedTokens: 0,
+  consecutiveShortColdMisses: 0,
+  coldMissTripped: false,
+  pendingColdCheck: null,
+  pendingAckUntilTs: 0,
+  idleDetectedCount: 0
 };
 
 function makeTempDir(t, prefix = 'agy-cache-state-') {
@@ -197,7 +207,8 @@ test('resolveEffectiveCacheConfig applies global settings and session overrides'
     enabled: false,
     maxCount: 1,
     leadSec: 60,
-    minTokens: 10000
+    minTokens: 10000,
+    allowCold: false
   });
 
   const settings = {
@@ -214,7 +225,8 @@ test('resolveEffectiveCacheConfig applies global settings and session overrides'
     enabled: true,
     maxCount: 4,
     leadSec: 45,
-    minTokens: 500
+    minTokens: 500,
+    allowCold: false
   });
   assert.deepEqual(resolveEffectiveCacheConfig(settings, { override: true, enabled: false, maxCount: 7 }), {
     ttlMinutes: 12,
@@ -223,7 +235,8 @@ test('resolveEffectiveCacheConfig applies global settings and session overrides'
     enabled: false,
     maxCount: 7,
     leadSec: 45,
-    minTokens: 500
+    minTokens: 500,
+    allowCold: false
   });
   const nonOverride = resolveEffectiveCacheConfig(settings, { override: false, enabled: false, maxCount: 9 });
   assert.equal(nonOverride.override, false);
@@ -240,6 +253,12 @@ test('resolveEffectiveCacheConfig applies global settings and session overrides'
   assert.equal(invalid.minTokens, 10000);
   assert.equal(invalid.enabled, false);
   assert.equal(invalid.maxCount, 1);
+  assert.equal(invalid.allowCold, false);
+
+  const allowCold = resolveEffectiveCacheConfig({ cacheAutoKeepaliveAllowCold: true }, { override: true });
+  assert.equal(allowCold.allowCold, true);
+  const allowColdOverride = resolveEffectiveCacheConfig({ cacheAutoKeepaliveAllowCold: true }, { override: true, enabled: false, maxCount: 7 });
+  assert.equal(allowColdOverride.allowCold, true);
 });
 
 test('session override normalizes values, persists atomically, and isolates conversations', t => {
@@ -350,22 +369,33 @@ test('idle wakeup blocks accumulate counts and sanitized saved tokens', t => {
 
   let state = recordIdleWakeupBlocked(filePath, 'conv', { savedTokens: 1200, ts: 111 });
   assert.equal(state.idleBlockedCount, 1);
+  assert.equal(state.idleDetectedCount, 1);
   assert.equal(state.idleSavedTokens, 1200);
 
   state = recordIdleWakeupBlocked(filePath, 'conv', { savedTokens: '800' });
   assert.equal(state.idleBlockedCount, 2);
+  assert.equal(state.idleDetectedCount, 2);
   assert.equal(state.idleSavedTokens, 2000);
 
   state = recordIdleWakeupBlocked(filePath, 'conv', { savedTokens: -50 });
   assert.equal(state.idleBlockedCount, 3);
+  assert.equal(state.idleDetectedCount, 3);
   assert.equal(state.idleSavedTokens, 2000);
 
   state = recordIdleWakeupBlocked(filePath, 'conv', { savedTokens: 'bad' });
   assert.equal(state.idleBlockedCount, 4);
+  assert.equal(state.idleDetectedCount, 4);
+  assert.equal(state.idleSavedTokens, 2000);
+
+  state = recordIdleWakeupDetected(filePath, 'conv', { ts: 222 });
+  assert.equal(state.idleBlockedCount, 4);
+  assert.equal(state.idleDetectedCount, 5);
   assert.equal(state.idleSavedTokens, 2000);
 
   assert.equal(getSessionState(filePath, 'other').idleBlockedCount, 0);
+  assert.equal(getSessionState(filePath, 'other').idleDetectedCount, 0);
   assert.equal(loadCacheSessionStore(filePath).sessions.conv.idleBlockedCount, 4);
+  assert.equal(loadCacheSessionStore(filePath).sessions.conv.idleDetectedCount, 5);
   assert.equal(loadCacheSessionStore(filePath).sessions.conv.idleSavedTokens, 2000);
 });
 
@@ -414,4 +444,194 @@ test('saveCacheSessionStore persists atomically and reloads cleanly', t => {
   assert.equal(Object.hasOwn(raw.sessions, 'ignored'), false);
   assert.deepEqual(loadCacheSessionStore(filePath), saved);
   assert.deepEqual(readdirSync(dirname(filePath)), ['cache-session-state.json']);
+});
+
+test('keepalive sends persist pending cold check and ack deadline and cold usage accumulates and resets', t => {
+  const directory = makeTempDir(t);
+  const filePath = join(directory, 'cache-session-state.json');
+
+  let state = recordKeepaliveSent(filePath, 'conv', { ts: 1000, anchor: 'turn-1', pendingAckMs: 60_000 });
+  assert.deepEqual(state.pendingColdCheck, { sentAt: 1000, anchor: 'turn-1' });
+  assert.equal(state.pendingAckUntilTs, 61_000);
+  assert.equal(state.consecutiveShortColdMisses, 0);
+  assert.equal(state.coldMissTripped, false);
+
+  state = applyKeepaliveColdUsage(filePath, 'conv', { cacheReadTokens: 0, cacheReadReported: true });
+  assert.equal(state.consecutiveShortColdMisses, 1);
+  assert.equal(state.coldMissTripped, false);
+  assert.equal(state.pendingColdCheck, null);
+  assert.equal(state.pendingAckUntilTs, 0);
+
+  state = recordKeepaliveSent(filePath, 'conv', { ts: 2000, anchor: 'turn-1' });
+  assert.equal(state.pendingAckUntilTs, 62_000);
+  state = applyKeepaliveColdUsage(filePath, 'conv', { cacheReadTokens: 0, cacheReadReported: true });
+  assert.equal(state.consecutiveShortColdMisses, 2);
+  assert.equal(state.coldMissTripped, true);
+
+  state = applyKeepaliveColdUsage(filePath, 'conv', { cacheReadTokens: 0, cacheReadReported: false });
+  assert.equal(state.consecutiveShortColdMisses, 2);
+  assert.equal(state.coldMissTripped, true);
+
+  state = recordKeepaliveSent(filePath, 'conv', { ts: 3000, anchor: 'turn-1' });
+  state = applyKeepaliveColdUsage(filePath, 'conv', { cacheReadTokens: 1500, cacheReadReported: true });
+  assert.equal(state.consecutiveShortColdMisses, 0);
+  assert.equal(state.coldMissTripped, false);
+  assert.equal(state.pendingColdCheck, null);
+  assert.equal(state.pendingAckUntilTs, 0);
+
+  state = recordKeepaliveSent(filePath, 'conv', { ts: 4000, anchor: 'turn-1' });
+  state = applyKeepaliveColdUsage(filePath, 'conv', { cacheReadTokens: 0, cacheReadReported: true });
+  state = applyKeepaliveColdUsage(filePath, 'conv', { cacheReadTokens: 0, cacheReadReported: false });
+  assert.equal(state.consecutiveShortColdMisses, 1);
+  assert.equal(state.coldMissTripped, false);
+
+  state = recordRoundAnchor(filePath, 'conv', 'turn-2');
+  assert.equal(state.consecutiveShortColdMisses, 0);
+  assert.equal(state.coldMissTripped, false);
+  assert.equal(state.pendingColdCheck, null);
+  assert.equal(state.pendingAckUntilTs, 0);
+  assert.equal(state.roundUsed, 0);
+
+  state = applyKeepaliveColdUsage(filePath, 'conv', { cacheReadTokens: 0, cacheReadReported: true });
+  state = applyKeepaliveColdUsage(filePath, 'conv', { cacheReadTokens: 0, cacheReadReported: true });
+  assert.equal(state.coldMissTripped, true);
+  state = recordKeepaliveSent(filePath, 'conv', { ts: 5000, anchor: 'turn-2' });
+  assert.equal(state.coldMissTripped, true);
+  const reset = resetSessionOverride(filePath, 'conv');
+  assert.equal(reset.consecutiveShortColdMisses, 0);
+  assert.equal(reset.coldMissTripped, false);
+  assert.equal(reset.pendingColdCheck, null);
+  assert.equal(reset.pendingAckUntilTs, 0);
+  assert.equal(reset.totalUsed, 5);
+});
+
+test('newer observed request timestamp clears persisted pending ack deadline', t => {
+  const directory = makeTempDir(t);
+  const filePath = join(directory, 'cache-session-state.json');
+  const sent = recordKeepaliveSent(filePath, 'conv', { ts: 1000, pendingAckMs: 60_000 });
+  assert.equal(sent.pendingAckUntilTs, 61_000);
+  assert.deepEqual(sent.pendingColdCheck, { sentAt: 1000 });
+
+  const observed = recordRequestTimestamp(filePath, 'conv', 1500);
+  assert.equal(observed.pendingAckUntilTs, 0);
+  assert.deepEqual(observed.pendingColdCheck, { sentAt: 1000 });
+  assert.equal(observed.lastRequestTs, 1500);
+
+  const older = recordRequestTimestamp(filePath, 'conv', 1200);
+  assert.equal(older.lastRequestTs, 1200);
+});
+
+test('invalid persisted fields normalize to safe defaults', t => {
+  const directory = makeTempDir(t);
+  const filePath = join(directory, 'cache-session-state.json');
+  writeFileSync(filePath, JSON.stringify({
+    version: 1,
+    sessions: {
+      conv: {
+        consecutiveShortColdMisses: -3,
+        coldMissTripped: 'yes',
+        pendingColdCheck: { sentAt: -1 },
+        pendingAckUntilTs: -50,
+        idleDetectedCount: 'bad'
+      }
+    }
+  }));
+  const state = getSessionState(filePath, 'conv');
+  assert.equal(state.consecutiveShortColdMisses, 0);
+  assert.equal(state.coldMissTripped, false);
+  assert.equal(state.pendingColdCheck, null);
+  assert.equal(state.pendingAckUntilTs, 0);
+  assert.equal(state.idleDetectedCount, 0);
+
+  writeFileSync(filePath, JSON.stringify({
+    version: 1,
+    sessions: {
+      conv: {
+        consecutiveShortColdMisses: 2,
+        coldMissTripped: true,
+        pendingColdCheck: { sentAt: 1234, anchor: 'a1' },
+        pendingAckUntilTs: 9999,
+        idleDetectedCount: 7
+      }
+    }
+  }));
+  assert.deepEqual(getSessionState(filePath, 'conv'), {
+    ...DEFAULT_SESSION_STATE,
+    consecutiveShortColdMisses: 2,
+    coldMissTripped: true,
+    pendingColdCheck: { sentAt: 1234, anchor: 'a1' },
+    pendingAckUntilTs: 9999,
+    idleDetectedCount: 7
+  });
+});
+
+function spawnSessionChild(code) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, ['--input-type=module', '-e', code], { windowsHide: true });
+    let stderr = '';
+    child.stderr.on('data', chunk => { stderr += String(chunk); });
+    child.on('error', reject);
+    child.on('close', exitCode => {
+      if (exitCode === 0) resolve();
+      else reject(new Error(`child exited ${exitCode}: ${stderr}`));
+    });
+  });
+}
+
+test('session state mutations wait for a held cross-process lock and merge without losing fields', async t => {
+  const directory = makeTempDir(t);
+  const filePath = join(directory, 'cache-session-state.json');
+  const lockPath = `${filePath}.lock`;
+  recordKeepaliveSent(filePath, 'conv', { ts: 1000, anchor: 'a1' });
+  writeFileSync(lockPath, '');
+
+  const marker = join(directory, 'child-started.txt');
+  const childCode = `
+    import { writeFileSync } from 'node:fs';
+    import { recordIdleWakeupBlocked } from ${JSON.stringify(SESSION_STATE_URL)};
+    writeFileSync(${JSON.stringify(marker)}, '1');
+    recordIdleWakeupBlocked(${JSON.stringify(filePath)}, 'conv', { savedTokens: 50 });
+  `;
+  let childDone = false;
+  const childPromise = spawnSessionChild(childCode).then(() => { childDone = true; });
+  const deadline = Date.now() + 5000;
+  while (!existsSync(marker) && Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  assert.equal(existsSync(marker), true);
+  await new Promise(resolve => setTimeout(resolve, 80));
+  assert.equal(childDone, false);
+  rmSync(lockPath, { force: true });
+  await childPromise;
+  const merged = getSessionState(filePath, 'conv');
+  assert.equal(merged.idleBlockedCount, 1);
+  assert.equal(merged.idleSavedTokens, 50);
+  assert.equal(merged.roundUsed, 1);
+  assert.equal(merged.lastUserAnchor, 'a1');
+});
+
+test('session state recovers stale lock files and serializes concurrent processes', async t => {
+  const directory = makeTempDir(t);
+  const filePath = join(directory, 'cache-session-state.json');
+  const lockPath = `${filePath}.lock`;
+  writeFileSync(lockPath, '');
+  const old = new Date(Date.now() - 60_000);
+  utimesSync(lockPath, old, old);
+  const recovered = recordKeepaliveSent(filePath, 'conv', { ts: 1000, anchor: 'a1' });
+  assert.equal(recovered.roundUsed, 1);
+
+  const childA = `
+    import { recordIdleWakeupDetected } from ${JSON.stringify(SESSION_STATE_URL)};
+    for (let i = 0; i < 6; i++) recordIdleWakeupDetected(${JSON.stringify(filePath)}, 'conv', { ts: 1000 + i });
+  `;
+  const childB = `
+    import { recordRequestTimestamp } from ${JSON.stringify(SESSION_STATE_URL)};
+    for (let i = 0; i < 6; i++) recordRequestTimestamp(${JSON.stringify(filePath)}, 'conv', 2000 + i);
+  `;
+  await Promise.all([spawnSessionChild(childA), spawnSessionChild(childB)]);
+  const merged = getSessionState(filePath, 'conv');
+  assert.equal(merged.idleDetectedCount, 6);
+  assert.equal(merged.roundUsed, 1);
+  assert.equal(merged.lastUserAnchor, 'a1');
+  assert.ok(merged.lastRequestTs >= 2000);
 });
