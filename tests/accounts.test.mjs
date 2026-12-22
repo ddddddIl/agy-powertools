@@ -7301,7 +7301,7 @@ test('Safety request and error events display estimates and stay scoped to their
   const requestTree = ui.renderEventTable(dashboard);
   assert.equal(ui.collectText(ui.find(requestTree, 'agy-request-source-badge')), 'Safety');
   assert.equal(ui.collectText(ui.find(requestTree, 'agy-estimated-tokens')), 'est.');
-  assert.match(ui.collectText(ui.find(requestTree, 'agy-safety-event-details')), /Stage 2.*unsupported_tool.*example_tool.*402/);
+  assert.match(ui.collectText(ui.find(requestTree, 'agy-safety-event-details')), /Stage 2.*Unsupported tool.*example_tool.*402/);
   ui.find(requestTree, 'agy-source-filter-safety').props.onClick();
   assert.doesNotMatch(ui.collectText(ui.find(ui.renderEventTable(dashboard), 'agy-requests-table')), /peer-model/);
   const errors = ui.renderEventTable(dashboard, true);
@@ -7323,6 +7323,22 @@ test('Safety request and error events display estimates and stay scoped to their
   assert.ok(ui.find(ui.renderEventTable(empty), 'agy-source-filter-safety'));
   ui.setOptions({ includeSafetyMonitor: false });
   assert.equal(ui.find(ui.renderEventTable(empty), 'agy-source-filter-safety'), null);
+
+  ui.setOptions({ includeSafetyMonitor: true, safetyMonitorEnabled: true });
+  assert.ok(ui.find(ui.renderEventTable(empty), 'agy-source-filter-safety'));
+  ui.setOptions({ safetyMonitorEnabled: false });
+  const masterRequests = ui.renderEventTable(dashboard);
+  assert.equal(ui.find(masterRequests, 'agy-source-filter-safety'), null);
+  assert.doesNotMatch(ui.collectText(ui.find(masterRequests, 'agy-requests-table')), /sir_flash_lite/);
+  assert.match(ui.collectText(ui.find(masterRequests, 'agy-requests-table')), /peer-model/);
+  const masterErrors = ui.renderEventTable(dashboard, true);
+  assert.equal(ui.find(masterErrors, 'agy-source-filter-safety'), null);
+  assert.doesNotMatch(ui.collectText(ui.find(masterErrors, 'agy-errors-table')), /sir_flash_lite/);
+  const masterOverview = ui.renderOverview(dashboard);
+  assert.equal(ui.find(masterOverview, 'agy-overview-source-filter-safety'), null);
+  assert.equal(ui.find(masterOverview, 'agy-estimated-tokens'), null);
+  ui.setOptions({ safetyMonitorEnabled: true });
+  assert.ok(ui.find(ui.renderEventTable(dashboard), 'agy-source-filter-safety'));
 });
 
 test('Issue #218 / PR #219: autoCollapseMcpTools renders subordinate autoCollapseMcpMode selector when enabled', () => {

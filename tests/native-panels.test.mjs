@@ -389,7 +389,7 @@ test('safety monitor panel shows disabled copy, status labels, stats, and sorted
   assert.ok(ui.collectText(ui.find(tree, 'agy-safety-monitor-expand')).includes('收起检测状态'));
   const stats = ui.collectText(ui.find(tree, 'agy-safety-monitor-stats'));
   for (const part of [
-    '近 5 小时常规安检', '8 / 4,400', '0.2% · 安全',
+    '近 5 小时常规安检', '8 / 4,400', '0.2%，安全',
     '大模型白审', '3 次', '误判率 33.3%', '平均 180,000 字符',
     '后台隐藏请求占比', '62.5%', '5 / 8 次流式请求',
     '白等时间与估算消耗', '14.5 秒', '约消耗 1,200–1,600 tok'
