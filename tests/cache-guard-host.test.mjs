@@ -622,6 +622,59 @@ test('session refresh observation persists request timestamp and resets round co
   await host();
 });
 
+test('host state RPC alone registers keepalive candidates without cacheGuard.state and triggers inside the lead window', async t => {
+  const dataDir = makeDir(t);
+  const now = Date.now();
+  const statePath = join(dataDir, 'cache-session-state.json');
+  const makeSteps = ts => [
+    { step_index: 10, type: 'USER_INPUT', created_at: new Date(ts - 60_000).toISOString(), content: 'hello' },
+    { step_index: 11, type: 'PLANNER_RESPONSE', model: 'model-a', input_tokens: 10, cache_read_tokens: 2000, created_at: new Date(ts).toISOString() }
+  ];
+  const stepsByConversation = {
+    'conv-rpc-early': makeSteps(now - 100_000),
+    'conv-rpc-eligible': makeSteps(now - 280_000)
+  };
+  const sent = [];
+  const settingsState = {
+    enabled: true,
+    cacheTtlMinutes: 5,
+    cacheAutoKeepalive: true,
+    cacheAutoKeepaliveMaxCount: 1,
+    cacheAutoKeepaliveLeadSec: 60,
+    cacheAutoKeepaliveMinTokens: 0,
+    cacheAutoKeepaliveAllowCold: false
+  };
+  const { host, rpc } = await startHost(t, {
+    dataDir,
+    settingsState,
+    parseSessionData: id => ({
+      conversationId: id,
+      contextWindow: { usedTokens: 500 },
+      progress: { status: 'complete', archived: false },
+      steps: stepsByConversation[id] || []
+    }),
+    sendKeepalivePrompt: async payload => {
+      sent.push(payload);
+      return { ok: true };
+    },
+    keepaliveTickMs: 60_000
+  });
+  assert.equal(getSessionState(statePath, 'conv-rpc-eligible').lastRequestTs, 0);
+  await rpc('state', { conversationId: 'conv-rpc-early' });
+  await rpc('state', { conversationId: 'conv-rpc-eligible' });
+  const results = await host.cacheGuard.tickKeepalive();
+  const early = results.find(item => item.conversationId === 'conv-rpc-early');
+  const eligible = results.find(item => item.conversationId === 'conv-rpc-eligible');
+  assert.equal(early?.sent, false);
+  assert.equal(early?.reason, 'too_early');
+  assert.equal(eligible?.sent, true);
+  assert.deepEqual(sent, [{ conversationId: 'conv-rpc-eligible', prompt: KEEPALIVE_PROMPT }]);
+  const persisted = getSessionState(statePath, 'conv-rpc-eligible');
+  assert.equal(persisted.roundUsed, 1);
+  assert.ok(persisted.lastRequestTs > 0);
+  await host();
+});
+
 test('keepalive scheduler sends through injected local sender and never records its own timestamp as user anchor', async t => {
   const dataDir = makeDir(t);
   const now = Date.now();
