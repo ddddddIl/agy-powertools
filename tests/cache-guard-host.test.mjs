@@ -181,7 +181,7 @@ test('state observation records real request timestamps and resets round count o
   assert.equal(secondPersisted.lastRequestTs, Date.parse('2026-12-01T10:02:07Z'));
 });
 
-async function startHost(t, { dataDir, settingsState, parseSessionData, sendKeepalivePrompt, keepaliveTickMs = 50, env = {}, onStatus }) {
+async function startHost(t, { dataDir, settingsState, parseSessionData, sendKeepalivePrompt, keepaliveTickMs = 50, env = {}, onStatus, safetyNotify, safetyNotifyNow, safetyNotifyCooldownMs }) {
   const portFile = join(dataDir, 'DevToolsActivePort');
   writeFileSync(portFile, '54999');
   const target = { id: 'hub', type: 'page', url: origin, title: 'Antigravity', webSocketDebuggerUrl: 'ws://127.0.0.1:54999/devtools/page/hub' };
@@ -199,6 +199,9 @@ async function startHost(t, { dataDir, settingsState, parseSessionData, sendKeep
     settings: makeSettings(settingsState),
     sendKeepalivePrompt,
     keepaliveTickMs,
+    safetyNotify,
+    safetyNotifyNow,
+    safetyNotifyCooldownMs,
     onStatus: message => {
       statuses.push(String(message));
       onStatus?.(message);
@@ -255,7 +258,7 @@ test('safetyMonitor.status RPC is independent of includeSafetyMonitor and skips 
   const stamp = `${two(now.getMonth() + 1)}${two(now.getDate())} ${two(now.getHours())}:${two(now.getMinutes())}:${two(now.getSeconds())}.000000`;
   const line = message => `I${stamp} llm_monitor.go:89] ${message}`;
   writeFileSync(logPath, [
-    line('Monitor agy_tool_safety FINISHED: triggered=true, reason="unsupported_tool: demo", duration=1ms'),
+    line('Monitor agy_tool_safety FINISHED: triggered=true, reason="unsupported_tool: sk-abcdefghijklmnopq", duration=1ms'),
     line('LLM Monitor sir_flash_lite: Calling LLM (model: MODEL_TIER_FLASH_LITE)')
   ].join('\n') + '\n');
   const cliDir = join(home, '.gemini', 'antigravity-cli', 'log');
@@ -290,13 +293,14 @@ test('safetyMonitor.status RPC is independent of includeSafetyMonitor and skips 
   assert.equal(status.enabled, true);
   assert.equal(status.parseStatus, 'ok');
   assert.deepEqual(Object.keys(status.sources).sort(), [
-    'filesScanned', 'incomplete', 'logFound', 'mainLogFound', 'recognizedLines', 'restoredFromPersistence', 'unmatchedLines'
+    'clearedCount', 'filesScanned', 'incomplete', 'logFound', 'mainLogFound',
+    'oversizedLines', 'recognizedLines', 'restoredFromPersistence', 'truncated', 'unmatchedLines'
   ]);
   assert.equal(status.sources.restoredFromPersistence, false);
   assert.equal(status.incomplete, false);
   assert.equal(typeof status.risk.level, 'string');
   assert.equal(typeof status.risk.code, 'string');
-  assert.equal(typeof status.risk.summary, 'string');
+  assert.equal(typeof status.risk.params, 'object');
   assert.ok(Array.isArray(status.risk.actions));
   assert.ok(Array.isArray(status.stage1.reasons));
   assert.equal(status.stage2.calls, 2);
@@ -309,11 +313,27 @@ test('safetyMonitor.status RPC is independent of includeSafetyMonitor and skips 
   assert.equal(status.sources.logFound, true);
   assert.equal(status.rolling5h.stage2.calls, 2);
   assert.equal(status.weekly.stage3.skipped, 0);
+  assert.equal(status.metrics.regularChecks.used, 2);
+  assert.equal(status.metrics.regularChecks.limit, 4400);
+  assert.equal(status.streamRequests.hiddenSharePct, null);
+  assert.equal(status.clearedCount, 0);
   assert.ok(reads.mock.callCount() > 0);
+
+  const report = await rpc('safetyMonitor.report');
+  assert.equal(report.ok, true);
+  assert.ok(report.markdown.includes('后台安检排查报告'));
+  assert.ok(report.markdown.includes('常规安检'));
+  assert.ok(report.markdown.includes('后台隐藏请求占比'));
+  assert.equal(report.markdown.includes('RESOURCE_EXHAUSTED'), false);
+  assert.equal(report.markdown.includes('sk-abcdefghijklmnopq'), false);
+  assert.equal(JSON.stringify(status).includes('sk-abcdefghijklmnopq'), false);
 
   const directStatus = await host.safetyMonitor.status();
   assert.equal(directStatus.enabled, true);
   assert.equal(directStatus.parseStatus, 'ok');
+  const directReport = await host.safetyMonitor.report({ language: 'en' });
+  assert.equal(directReport.ok, true);
+  assert.ok(directReport.markdown.includes('Background Safety Check Report'));
 
   reads.mock.resetCalls();
   const unavailable = await host.safetyMonitor.status({ remote: true });
@@ -322,9 +342,10 @@ test('safetyMonitor.status RPC is independent of includeSafetyMonitor and skips 
   assert.equal(unavailable.enabled, true);
   assert.equal(unavailable.parseStatus, 'unavailable');
   assert.equal(unavailable.reason, 'remote');
-  assert.deepEqual(unavailable.risk, { level: 'none', code: 'none', summary: '', actions: [] });
+  assert.deepEqual(unavailable.risk, { level: 'none', code: 'none', params: {}, actions: [] });
   assert.deepEqual(Object.keys(unavailable.sources).sort(), [
-    'filesScanned', 'incomplete', 'logFound', 'mainLogFound', 'recognizedLines', 'restoredFromPersistence', 'unmatchedLines'
+    'clearedCount', 'filesScanned', 'incomplete', 'logFound', 'mainLogFound',
+    'oversizedLines', 'recognizedLines', 'restoredFromPersistence', 'truncated', 'unmatchedLines'
   ]);
   assert.equal(unavailable.incomplete, false);
   assert.deepEqual(unavailable.recentEvents, []);
@@ -335,6 +356,9 @@ test('safetyMonitor.status RPC is independent of includeSafetyMonitor and skips 
   assert.equal(unavailable.attributable429, 0);
   assert.equal(unavailable.rolling5h, null);
   assert.equal(unavailable.weekly, null);
+  const unavailableReport = await host.safetyMonitor.report({ remote: true });
+  assert.equal(unavailableReport.ok, true);
+  assert.equal(unavailableReport.markdown, '');
 
   settingsState.safetyMonitorEnabled = false;
   reads.mock.resetCalls();
@@ -342,7 +366,7 @@ test('safetyMonitor.status RPC is independent of includeSafetyMonitor and skips 
   assert.equal(disabled.ok, true);
   assert.equal(disabled.enabled, false);
   assert.equal(disabled.parseStatus, 'disabled');
-  assert.deepEqual(disabled.risk, { level: 'none', code: 'none', summary: '', actions: [] });
+  assert.deepEqual(disabled.risk, { level: 'none', code: 'none', params: {}, actions: [] });
   assert.deepEqual(disabled.recentEvents, []);
   assert.equal(disabled.lastEventAt, 0);
   assert.equal(disabled.incomplete, false);
@@ -354,6 +378,63 @@ test('safetyMonitor.status RPC is independent of includeSafetyMonitor and skips 
   assert.equal(disabled.rolling5h, null);
   assert.equal(disabled.weekly, null);
   assert.equal(reads.mock.callCount(), 0);
+  const disabledReport = await rpc('safetyMonitor.report');
+  assert.equal(disabledReport.ok, true);
+  assert.equal(disabledReport.markdown, '');
+  assert.equal(reads.mock.callCount(), 0);
+});
+
+test('safety alert notifications respect the opt-in setting, risk threshold, and cooldown', async t => {
+  const home = makeDir(t);
+  const dataDir = makeDir(t);
+  const app = join(home, 'app');
+  const logs = join(app, 'logs');
+  mkdirSync(logs, { recursive: true });
+  const logPath = join(logs, 'language_server.log');
+  const now = new Date();
+  const two = value => String(value).padStart(2, '0');
+  const stamp = `${two(now.getMonth() + 1)}${two(now.getDate())} ${two(now.getHours())}:${two(now.getMinutes())}:${two(now.getSeconds())}.000000`;
+  const line = message => `I${stamp}   77 llm_monitor.go:89] ${message}
+`;
+  writeFileSync(logPath, [
+    line('LLM Monitor sir_flash_lite: Calling LLM (model: MODEL_TIER_FLASH_LITE)'),
+    line('HTTP 429 Too Many Requests')
+  ].join(''));
+  const settingsState = {
+    enabled: true,
+    includeCliUsage: false,
+    includeSafetyMonitor: false,
+    safetyMonitorEnabled: true,
+    safetyMonitorAlertNotify: true,
+    language: 'zh-CN'
+  };
+  const alerts = [];
+  let clock = 1_000_000;
+  const { rpc } = await startHost(t, {
+    dataDir,
+    settingsState,
+    parseSessionData: () => ({ steps: [] }),
+    env: { ANTIGRAVITY_USER_DATA_DIR: app, HOME: home, USERPROFILE: home },
+    safetyNotify: payload => alerts.push(payload),
+    safetyNotifyNow: () => clock,
+    safetyNotifyCooldownMs: 60_000
+  });
+
+  const first = await rpc('safetyMonitor.status');
+  assert.equal(first.risk.level, 'warn');
+  assert.equal(first.risk.code, 'rate_limited');
+  assert.equal(alerts.length, 1);
+  assert.ok(alerts[0].body.includes('限流'));
+  await rpc('safetyMonitor.status');
+  assert.equal(alerts.length, 1, 'same risk must not repeat inside the cooldown');
+  clock += 60_000;
+  await rpc('safetyMonitor.status');
+  assert.equal(alerts.length, 2);
+
+  settingsState.safetyMonitorAlertNotify = false;
+  clock += 60_000;
+  await rpc('safetyMonitor.status');
+  assert.equal(alerts.length, 2, 'notifications stay off when the setting is off');
 });
 
 test('host RPC cacheGuard.state/override/reset share session state without HTTP handler', async t => {

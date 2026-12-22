@@ -226,6 +226,7 @@ test('features cache guard group renders all five global settings after telemetr
   assert.equal(threshold.props.max, 86400);
   assert.equal(ui.find(tree, 'agy-setting-daemonAutoPromote').props.checked, true);
   assert.equal(ui.find(tree, 'agy-setting-safetyMonitorEnabled').props.checked, true);
+  assert.equal(ui.find(tree, 'agy-setting-safetyMonitorAlertNotify').props.checked, false);
   assert.equal(ui.find(tree, 'agy-setting-cacheAutoKeepalive').props.checked, false);
   assert.equal(ui.find(tree, 'agy-setting-idleWakeupNotify').props.checked, false);
 });
@@ -280,8 +281,12 @@ test('cache guard sub-items expand, accept valid values, and reset to defaults',
   assert.equal(ui.changes.length, beforeInvalidThreshold);
   thresholdInput.props.onChange({ target: { value: '1200' } });
   assert.deepEqual(ui.changes.at(-1), { daemonAutoPromoteMinTimeoutSec: 1200 });
+  ui.find(tree, 'agy-setting-safetyMonitorAlertNotify').props.onCheckedChange(true);
+  assert.deepEqual(ui.changes.at(-1), { safetyMonitorAlertNotify: true });
   ui.find(tree, 'agy-setting-safetyMonitorEnabled').props.onCheckedChange(false);
   assert.deepEqual(ui.changes.at(-1), { safetyMonitorEnabled: false });
+  tree = ui.renderSettings();
+  assert.equal(ui.find(tree, 'agy-setting-row-safetyMonitorAlertNotify'), null);
 
   tree = ui.renderSettings();
   const reset = ui.find(tree, 'agy-section-reset-features-cache-guard');
@@ -297,7 +302,8 @@ test('cache guard sub-items expand, accept valid values, and reset to defaults',
     idleWakeupNotify: false,
     daemonAutoPromote: true,
     daemonAutoPromoteMinTimeoutSec: 1800,
-    safetyMonitorEnabled: true
+    safetyMonitorEnabled: true,
+    safetyMonitorAlertNotify: false
   });
 });
 
@@ -345,9 +351,18 @@ test('safety monitor panel shows disabled copy, status labels, stats, and sorted
         ok: true,
         enabled: true,
         parseStatus: 'ok',
-        sources: { filesScanned: 4, logFound: true, mainLogFound: true, recognizedLines: 12, unmatchedLines: 0, incomplete: false },
+        sources: { filesScanned: 4, logFound: true, mainLogFound: true, recognizedLines: 12, unmatchedLines: 0, oversizedLines: 0, truncated: false, clearedCount: 0, incomplete: false },
         recentEvents: recent,
         lastEventAt: now,
+        clearedCount: 0,
+        metrics: {
+          windowHours: 5,
+          regularChecks: { used: 8, limit: 4400, warnCount: 3500, percent: 0.2, status: 'safe' },
+          heavyReview: { calls: 3, falseAlarmRatePct: 33.3, avgChars: 180000 },
+          hiddenRequests: { sharePct: 62.5, hiddenTotal: 5, total: 8 },
+          wait: { seconds: 14.5, estimatedTokensLow: 1200, estimatedTokensHigh: 1600 }
+        },
+        streamRequests: { total: 8, mainOrOther: 3, hiddenPrecheck: 3, hiddenHeavy: 2, hiddenTotal: 5, hiddenSharePct: 62.5 },
         rolling5h: {
           status: 'ok',
           stage2: { calls: 8, rateLimited: 1, skipped: 0 },
@@ -373,11 +388,23 @@ test('safety monitor panel shows disabled copy, status labels, stats, and sorted
   assert.ok(ui.collectText(ui.find(tree, 'agy-safety-monitor-status')).includes('运行正常'));
   assert.ok(ui.collectText(ui.find(tree, 'agy-safety-monitor-expand')).includes('收起检测状态'));
   const stats = ui.collectText(ui.find(tree, 'agy-safety-monitor-stats'));
-  for (const part of ['已扫描文件 4', '识别记录 12', '近 5 小时快速检查 8', '深度审核 3', '限流次数 2']) {
-    assert.ok(stats.includes(part), `missing stat ${part}`);
+  for (const part of [
+    '近 5 小时常规安检', '8 / 4,400', '0.2%，安全',
+    '大模型白审', '3 次', '误判率 33.3%', '平均 180,000 字符',
+    '后台隐藏请求占比', '62.5%', '5 / 8 次流式请求',
+    '白等时间与估算消耗', '14.5 秒', '约消耗 1,200–1,600 tok'
+  ]) {
+    assert.ok(stats.includes(part), `missing metric ${part}`);
   }
-  assert.equal(ui.find(tree, 'agy-safety-monitor-stat-rate').props['data-warning'], 'true');
-  assert.equal(ui.find(tree, 'agy-safety-monitor-stat-rate').props.style.color, 'var(--warning)');
+  assert.ok(ui.find(tree, 'agy-safety-monitor-metric-regular'));
+  assert.ok(ui.find(tree, 'agy-safety-monitor-metric-heavy'));
+  assert.ok(ui.find(tree, 'agy-safety-monitor-metric-hidden'));
+  assert.ok(ui.find(tree, 'agy-safety-monitor-metric-wait'));
+  assert.ok(ui.find(tree, 'agy-safety-monitor-copy'));
+  const sourceText = ui.collectText(ui.find(tree, 'agy-safety-monitor-sources'));
+  assert.ok(sourceText.includes('已扫描文件 4'));
+  assert.ok(sourceText.includes('未识别行 0'));
+  assert.ok(sourceText.includes('超长行 0'));
   const items = ui.findAll(tree, 'agy-safety-monitor-recent-item');
   assert.equal(items.length, 10, 'recent checks are capped at 10');
   assert.equal(items[0].props['data-phase'], 'deep');
@@ -552,6 +579,94 @@ test('safety monitor panel shows warning risk instead of running normally and ke
   assert.equal(normalUi.find(normalTree, 'agy-safety-monitor-incomplete'), null);
 });
 
+test('safety monitor panel shows restart-clear notice, normal summary, and preserves ordinary 429 counts', async () => {
+  const ui = createSettingsUi({}, {
+    request: () => Promise.resolve({
+      ok: true,
+      enabled: true,
+      parseStatus: 'ok',
+      risk: { level: 'normal', code: 'normal', params: { windowHours: 5, stage2Calls: 4, stage3Calls: 1 }, actions: [] },
+      clearedCount: 2,
+      sources: { filesScanned: 1, logFound: true, mainLogFound: true, recognizedLines: 5, unmatchedLines: 0, oversizedLines: 0, truncated: false, clearedCount: 2, incomplete: false },
+      recentEvents: [],
+      metrics: {
+        windowHours: 5,
+        regularChecks: { used: 4, limit: 4400, warnCount: 3500, percent: 0.1, status: 'safe' },
+        heavyReview: { calls: 1, falseAlarmRatePct: 0, avgChars: 2000 },
+        hiddenRequests: { sharePct: 50, hiddenTotal: 1, total: 2 },
+        wait: { seconds: 1.2, estimatedTokensLow: 10, estimatedTokensHigh: 14 }
+      },
+      rolling5h: { status: 'ok', stage2: { calls: 4 }, stage3: { calls: 1 } }
+    })
+  });
+  let tree = ui.renderSettings();
+  ui.find(tree, 'agy-settings-cat-features').props.onClick();
+  tree = ui.renderSettings();
+  ui.find(tree, 'agy-safety-monitor-expand').props.onClick();
+  await new Promise(resolve => setTimeout(resolve, 0));
+  tree = ui.renderSettings();
+  assert.ok(ui.collectText(ui.find(tree, 'agy-safety-monitor-summary')).includes('运行正常'));
+  assert.equal(ui.find(tree, 'agy-safety-monitor-risk'), null);
+  assert.ok(ui.collectText(ui.find(tree, 'agy-safety-monitor-cleared')).includes('桌面端重启曾清空过 2 次日志'));
+  assert.ok(ui.collectText(ui.find(tree, 'agy-safety-monitor-cleared')).includes('已自动留底未丢失'));
+
+  const sanitizeUi = createSettingsUi({}, {
+    request: () => Promise.resolve({
+      ok: true,
+      enabled: true,
+      parseStatus: 'ok',
+      risk: { level: 'warn', code: 'legacy', summary: '检查了 429 次，HTTP 429 RESOURCE_EXHAUSTED', params: {}, actions: [] },
+      sources: { filesScanned: 1, logFound: true, mainLogFound: true, recognizedLines: 1, unmatchedLines: 0, incomplete: false },
+      recentEvents: []
+    })
+  });
+  let sanitizeTree = sanitizeUi.renderSettings();
+  sanitizeUi.find(sanitizeTree, 'agy-settings-cat-features').props.onClick();
+  sanitizeTree = sanitizeUi.renderSettings();
+  sanitizeUi.find(sanitizeTree, 'agy-safety-monitor-expand').props.onClick();
+  await new Promise(resolve => setTimeout(resolve, 0));
+  sanitizeTree = sanitizeUi.renderSettings();
+  const riskText = sanitizeUi.collectText(sanitizeUi.find(sanitizeTree, 'agy-safety-monitor-risk'));
+  assert.ok(riskText.includes('429 次'));
+  assert.ok(riskText.includes('HTTP 限流'));
+  assert.ok(riskText.includes('额度受限'));
+  assert.equal(riskText.includes('限流 次'), false);
+});
+
+test('safety monitor copy button copies the redacted report and reports success or failure', async () => {
+  const calls = [];
+  const ui = createSettingsUi({}, {
+    request: method => {
+      calls.push(method);
+      if (method === 'safetyMonitor.report') return Promise.resolve({ ok: true, markdown: '# 后台安检排查报告 - 常规安检：1 / 4,400' });
+      return Promise.resolve({ ok: true, enabled: true, parseStatus: 'ok', sources: { filesScanned: 1 }, recentEvents: [], risk: { level: 'none', code: 'none', params: {}, actions: [] } });
+    }
+  });
+  let tree = ui.renderSettings();
+  ui.find(tree, 'agy-settings-cat-features').props.onClick();
+  tree = ui.renderSettings();
+  ui.find(tree, 'agy-safety-monitor-copy').props.onClick();
+  await new Promise(resolve => setTimeout(resolve, 0));
+  tree = ui.renderSettings();
+  assert.ok(calls.includes('safetyMonitor.report'));
+  assert.equal(ui.find(tree, 'agy-safety-monitor-copy-feedback').props['data-status'], 'done');
+  assert.ok(ui.collectText(ui.find(tree, 'agy-safety-monitor-copy-feedback')).includes('已复制'));
+
+  const failUi = createSettingsUi({}, {
+    request: method => method === 'safetyMonitor.report'
+      ? Promise.reject(new Error('no'))
+      : Promise.resolve({ ok: true, enabled: true, parseStatus: 'ok', sources: {}, recentEvents: [] })
+  });
+  let failTree = failUi.renderSettings();
+  failUi.find(failTree, 'agy-settings-cat-features').props.onClick();
+  failTree = failUi.renderSettings();
+  failUi.find(failTree, 'agy-safety-monitor-copy').props.onClick();
+  await new Promise(resolve => setTimeout(resolve, 0));
+  failTree = failUi.renderSettings();
+  assert.equal(failUi.find(failTree, 'agy-safety-monitor-copy-feedback').props['data-status'], 'error');
+  assert.ok(failUi.collectText(failUi.find(failTree, 'agy-safety-monitor-copy-feedback')).includes('复制失败'));
+});
+
 test('safety monitor disabled state and cache guard copy render in English without internal terms', () => {
   const disabledUi = createSettingsUi({ language: 'en', safetyMonitorEnabled: false });
   let tree = disabledUi.renderSettings();
@@ -571,6 +686,49 @@ test('safety monitor disabled state and cache guard copy render in English witho
   for (const term of ['language_server', 'sir_flash_lite', 'severe_internal_risks_agy', 'RESOURCE_EXHAUSTED']) {
     assert.equal(visible.includes(term), false, term);
   }
+});
+
+test('safety monitor risk copy stays localized in English and never leaks backend Chinese', async () => {
+  const ui = createSettingsUi({ language: 'en' }, {
+    request: () => Promise.resolve({
+      ok: true,
+      enabled: true,
+      parseStatus: 'ok',
+      risk: { level: 'warn', code: 'rate_limited', params: { windowHours: 5, rateLimited: 2, stage2Calls: 2, stage3Calls: 0 }, actions: [{ code: 'reduce_concurrent_tasks' }] },
+      sources: { filesScanned: 1, logFound: true, mainLogFound: true, recognizedLines: 2, unmatchedLines: 0, incomplete: false },
+      recentEvents: []
+    })
+  });
+  let tree = ui.renderSettings();
+  ui.find(tree, 'agy-settings-cat-features').props.onClick();
+  tree = ui.renderSettings();
+  ui.find(tree, 'agy-safety-monitor-expand').props.onClick();
+  await new Promise(resolve => setTimeout(resolve, 0));
+  tree = ui.renderSettings();
+  const riskText = ui.collectText(ui.find(tree, 'agy-safety-monitor-risk'));
+  assert.ok(riskText.includes('rate-limited'));
+  assert.ok(riskText.includes('Reduce concurrent chats'));
+  assert.equal(/[一-鿿]/.test(riskText), false);
+
+  const legacyUi = createSettingsUi({ language: 'en' }, {
+    request: () => Promise.resolve({
+      ok: true,
+      enabled: true,
+      parseStatus: 'ok',
+      risk: { level: 'warn', code: 'legacy', summary: '后台审查出现中文风险说明', params: {}, actions: [] },
+      sources: { filesScanned: 1, logFound: true, mainLogFound: true, recognizedLines: 1, unmatchedLines: 0, incomplete: false },
+      recentEvents: []
+    })
+  });
+  let legacyTree = legacyUi.renderSettings();
+  legacyUi.find(legacyTree, 'agy-settings-cat-features').props.onClick();
+  legacyTree = legacyUi.renderSettings();
+  legacyUi.find(legacyTree, 'agy-safety-monitor-expand').props.onClick();
+  await new Promise(resolve => setTimeout(resolve, 0));
+  legacyTree = legacyUi.renderSettings();
+  const legacyText = legacyUi.collectText(legacyUi.find(legacyTree, 'agy-safety-monitor-risk'));
+  assert.equal(legacyText.includes('后台审查出现中文风险说明'), false);
+  assert.ok(legacyText.includes('Background check status is unknown.'));
 });
 
 test('includeSafetyMonitor copy explains independent control and avoids internal terms', () => {
