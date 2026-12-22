@@ -4336,7 +4336,7 @@ test('v2.18.0 UI: 4-protocol Providers, minimal 3-control Subagents Settings, na
   assert.ok(ui.collectText(permPop).includes('工作区权限'));
   assert.deepEqual(
     ui.findAll(permPop, n => n.props?.role === 'option').map(n => n.props['data-value']),
-    ['default', 'read-only', 'workspace-write', 'workspace-exec', 'full-access']
+    ['default', 'read-only', 'workspace-write', 'workspace-exec']
   );
   for (const [val, ico, title, sub] of [
     ['default', 'settings', '跟随默认', '不传权限参数，使用外部工具本地默认配置'],
@@ -4363,9 +4363,10 @@ test('v2.18.0 UI: 4-protocol Providers, minimal 3-control Subagents Settings, na
   assert.equal(ui.find(tree, 'agy-setting-externalPermission-warning'), null);
   updatedTrigger.props.onClick();
   tree = ui.renderSettings();
-  ui.find(tree, 'agy-setting-externalPermission-full-access').props.onClick();
+  assert.equal(ui.find(tree, 'agy-setting-externalPermission-full-access'), null, 'Custom API targets must not offer full access');
+  assert.equal(ui.find(tree, 'agy-setting-externalPermission-warning'), null);
+  updatedTrigger.props.onClick();
   tree = ui.renderSettings();
-  assert.match(ui.collectText(ui.find(tree, 'agy-setting-externalPermission-warning')), /明确请求.*关闭沙箱/);
 
   ui.find(tree, 'agy-setting-externalProfile-name-input').props.onChange({ target: { value: '代码审查' } });
   ui.find(tree, 'agy-setting-externalProfile-description-input').props.onChange({ target: { value: '处理只读审查任务' } });
@@ -4379,7 +4380,7 @@ test('v2.18.0 UI: 4-protocol Providers, minimal 3-control Subagents Settings, na
     description: '处理只读审查任务',
     target: 'prov-2::claude-sonnet-4.5',
     effort: '',
-    permission: 'full-access',
+    permission: 'workspace-exec',
     serviceTier: ''
   });
   assert.ok(String(savedPatch.externalDefaultProfileId).startsWith('profile_'));
@@ -4392,7 +4393,7 @@ test('v2.18.0 UI: 4-protocol Providers, minimal 3-control Subagents Settings, na
   assert.ok(ui.collectText(savedCard).includes('代码审查'));
   assert.ok(ui.collectText(savedCard).includes('处理只读审查任务'));
   assert.ok(ui.collectText(savedCard).includes('Claude Proxy / claude-sonnet-4.5'));
-  assert.ok(ui.collectText(savedCard).includes('完全访问'));
+  assert.ok(ui.collectText(savedCard).includes('编辑与命令'));
   assert.equal(/[\u00b7\u2022\u2027\u30fb]/.test(ui.collectText(tree)), false);
 
   // 3. Native-style 32px OverviewExternalWorkers list
@@ -5058,11 +5059,24 @@ test('Powertools Subagents Context Ring, Context/Speed popovers, Codex terminal 
   assert.equal(ui.find(settingsTree, 'agy-ext-picker-rail-codex'), null, 'Codex rail icon hidden when codex.available is false and target is not codex');
   assert.ok(ui.find(settingsTree, 'agy-ext-picker-section-providers'));
   assert.equal(/[\u00b7\u2022\u2027\u30fb]/.test(ui.collectText(settingsTree)), false);
+
+  const changesBeforeEmptySave = changes.length;
+  ui.find(settingsTree, 'agy-setting-externalProfile-save').props.onClick();
+  settingsTree = ui.renderSettings();
+  assert.equal(changes.length, changesBeforeEmptySave, 'Empty target must not submit');
+  assert.ok(ui.find(settingsTree, 'agy-setting-externalProfile-error'), 'Empty target shows a required error');
+  assert.ok(ui.find(settingsTree, 'agy-setting-externalProfile-target-required'), 'Required marker is present');
+  const triggerAfterError = ui.find(settingsTree, 'agy-setting-externalWorkerTarget');
+  if (triggerAfterError) triggerAfterError.props.onClick();
+  settingsTree = ui.renderSettings();
+  const providerOption = ui.find(settingsTree, 'agy-setting-externalWorkerTarget-option-prov-relay::gpt-6.2-astra');
+  assert.ok(providerOption, 'Provider model option is available after clearing target');
+  providerOption.props.onClick();
+  settingsTree = ui.renderSettings();
   ui.find(settingsTree, 'agy-setting-externalProfile-save').props.onClick();
   const saved = changes.at(-1).externalProfiles[0];
   assert.equal(saved.id, 'profile_a');
-  assert.equal(saved.target, '');
-  assert.equal(saved.effort, '');
+  assert.equal(saved.target, 'prov-relay::gpt-6.2-astra');
   assert.equal(saved.serviceTier, '');
 });
 
@@ -5365,7 +5379,8 @@ test('Issue #479: Subagent permission selection is immediate, scoped to the sess
   let failSend = true;
   const status = () => ({ ok: true, active: [], recent: [sessionA, sessionB] });
   const detail = id => [sessionA, sessionB].find(session => session.sessionId === id);
-  const ui = createPanelHarness(null, { externalSubagents: true, externalPermission: 'workspace-write' }, {
+  const permProfile = permission => ({ id: 'profile_default', name: 'Default', description: '', target: 'codex::default', effort: '', permission, serviceTier: '' });
+  const ui = createPanelHarness(null, { externalSubagents: true, externalProfiles: [permProfile('workspace-write')], externalDefaultProfileId: 'profile_default' }, {
     onChange: patch => changes.push(patch),
     externalWorkers: status,
     externalWorkerDetail: detail,
@@ -5402,7 +5417,7 @@ test('Issue #479: Subagent permission selection is immediate, scoped to the sess
   ui.find(picker, 'agy-subws-perm').props.onClick();
 
   selectedId = sessionB.sessionId;
-  ui.setOptions({ externalPermission: 'full-access' });
+  ui.setOptions({ externalProfiles: [permProfile('full-access')] });
   assert.equal(badge(render()), '编辑与命令');
   picker = openPicker();
   assert.equal(option(picker, 'full-access'), null);
@@ -5418,13 +5433,13 @@ test('Issue #479: Subagent permission selection is immediate, scoped to the sess
   assert.equal(sessionA.permission, 'read-only');
 
   failSend = false;
-  ui.setOptions({ externalPermission: 'read-only' });
+  ui.setOptions({ externalProfiles: [permProfile('read-only')] });
   assert.equal(badge(render()), '只读');
   ui.find(render(), 'agy-ext-subagent-send').props.onClick();
   await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(sends.at(-1), { id: 'perm_a', prompt: 'Follow up', permission: 'read-only' });
   assert.equal(sessionA.permission, 'read-only');
-  ui.setOptions({ externalPermission: 'full-access' });
+  ui.setOptions({ externalProfiles: [permProfile('full-access')] });
   assert.equal(badge(render()), '只读');
   assert.deepEqual(changes, []);
 });
@@ -5510,7 +5525,7 @@ test('Docked Subagent Pane, Native Markdown/ErrorBoundary fallback, Native k0 Co
   const runEffects = [];
   const ui = createPanelHarness(
     null,
-    { enabled: true, language: 'zh-CN', externalSubagents: true, externalPermission: 'workspace-exec' },
+    { enabled: true, language: 'zh-CN', externalSubagents: true, externalProfiles: [{ id: 'profile_default', name: 'Default', description: '', target: 'codex::default', effort: '', permission: 'workspace-exec', serviceTier: '' }], externalDefaultProfileId: 'profile_default' },
     {
       window: mockWindow,
       document: mockDocument,
@@ -5638,7 +5653,7 @@ test('Docked Subagent Pane, Native Markdown/ErrorBoundary fallback, Native k0 Co
   const ThrowingNativeMd = () => { throw new Error('Simulated native c4 crash'); };
   const errUi = createPanelHarness(
     null,
-    { enabled: true, language: 'zh-CN', externalSubagents: true },
+    { enabled: true, language: 'zh-CN', externalSubagents: true, externalProfiles: [{ id: 'profile_default', name: 'Default', description: '', target: 'codex::default', effort: '', permission: 'read-only', serviceTier: '' }], externalDefaultProfileId: 'profile_default' },
     {
       bindings: { markdown: ThrowingNativeMd },
       externalWorkers: () => ({ active: [], recent: [sessionA] }),
@@ -5745,7 +5760,7 @@ test('Issues #173 & #174 + PR #162: >3 account popover flex-shrink:0, opt-in bea
   assert.doesNotMatch(panelsSrc, /\.pt-qp-tab\[aria-current=page\][^{]*\{[^}]*var\(--primary\)/);
 
   // 6 standard top nav tabs & QuickPopover tabs even with externalSubagents + multiAccount enabled; agy-pill restored on Tabs & Settings categories
-  const tabUi = createPanelHarness(null, { enabled: true, language: 'zh-CN', multiAccount: true, externalSubagents: true, titlebarQuickPanel: true });
+  const tabUi = createPanelHarness(null, { enabled: true, language: 'zh-CN', multiAccount: true, externalSubagents: true, externalProfiles: [{ id: 'profile_default', name: 'Default', description: '', target: 'codex::default', effort: '', permission: 'read-only', serviceTier: '' }], externalDefaultProfileId: 'profile_default', titlebarQuickPanel: true });
   const tabPageTree = tabUi.renderPage();
   const topNav = tabUi.find(tabPageTree, 'agy-page-tabs');
   assert.equal(topNav.props.className, 'agy-pill pt-tabs');
@@ -5779,7 +5794,7 @@ test('Issues #173 & #174 + PR #162: >3 account popover flex-shrink:0, opt-in bea
 
   // Legacy openManagementTab('subagents') gracefully opens SubagentWorkspaceView when enabled, or falls back to overview when disabled
   let legacyReq = 'subagents';
-  const legacyEnabledUi = createPanelHarness(null, { enabled: true, language: 'zh-CN', externalSubagents: true }, {
+  const legacyEnabledUi = createPanelHarness(null, { enabled: true, language: 'zh-CN', externalSubagents: true, externalProfiles: [{ id: 'profile_default', name: 'Default', description: '', target: 'codex::default', effort: '', permission: 'read-only', serviceTier: '' }], externalDefaultProfileId: 'profile_default' }, {
     consumeRequestedTab: () => { const v = legacyReq; legacyReq = ''; return v; }
   });
   let legacyTree = legacyEnabledUi.renderPage();
@@ -6175,7 +6190,7 @@ test('OverviewExternalWorkers, DockedSubagentPane, and Settings isolate subagent
 
   const ui = createPanelHarness(
     null,
-    { enabled: true, language: 'zh-CN', externalSubagents: true },
+    { enabled: true, language: 'zh-CN', externalSubagents: true, externalProfiles: [{ id: 'profile_default', name: 'Default', description: '', target: 'codex::default', effort: '', permission: 'read-only', serviceTier: '' }], externalDefaultProfileId: 'profile_default' },
     {
       state: () => ({ conversationId: currentConvId, contextWindow: { maxTokens: 200000 } }),
       useEffect: fn => runEffects.push(fn),
@@ -6495,7 +6510,7 @@ test('Overview and workspace share clear state, preserve the running selection, 
   let nextClear = Promise.withResolvers();
   let clearCalls = 0;
   const effects = [];
-  const ui = createPanelHarness(null, { externalSubagents: true }, {
+  const ui = createPanelHarness(null, { externalSubagents: true, externalProfiles: [{ id: 'profile_default', name: 'Default', description: '', target: 'codex::default', effort: '', permission: 'read-only', serviceTier: '' }], externalDefaultProfileId: 'profile_default' }, {
     useEffect: effect => { effects.push(effect); },
     externalWorkers: () => old,
     getExternalWorkerStatus: () => late.promise,
@@ -6543,7 +6558,7 @@ test('Overview and workspace share clear state, preserve the running selection, 
     assert.ok(ui.find(workspace(), 'agy-ext-subagent-stop'));
   } finally { cleanups.forEach(fn => fn()); }
 
-  const staleUi = createPanelHarness(null, { externalSubagents: true }, {
+  const staleUi = createPanelHarness(null, { externalSubagents: true, externalProfiles: [{ id: 'profile_default', name: 'Default', description: '', target: 'codex::default', effort: '', permission: 'read-only', serviceTier: '' }], externalDefaultProfileId: 'profile_default' }, {
     externalWorkers: () => ({ active: [], recent: [stale] }),
     clearExternalWorkers: async () => ({ ok: true, active: [] }),
     externalWorkerDetail: () => ({ ...stale, status: 'running', turns: [{ status: 'running', prompt: 'Saved prompt' }] })
@@ -6564,7 +6579,7 @@ test('clearing history retains the selected stale session and accepts its pendin
   const effects = [];
   let queued = [];
   let requests = 0;
-  const ui = createPanelHarness(null, { enabled: true, externalSubagents: true }, {
+  const ui = createPanelHarness(null, { enabled: true, externalSubagents: true, externalProfiles: [{ id: 'profile_default', name: 'Default', description: '', target: 'codex::default', effort: '', permission: 'read-only', serviceTier: '' }], externalDefaultProfileId: 'profile_default' }, {
     useEffect: (effect, deps) => queued.push({ effect, deps }),
     externalWorkers: () => ({ active: [], recent: [stale, done] }),
     getExternalWorkerDetail: () => { requests++; return pending.promise; },
@@ -6607,7 +6622,7 @@ test('opening a new session from Overview does not replay an earlier clear', asy
   let openedId;
   const effects = [];
   const cleanups = [];
-  const ui = createPanelHarness(null, { enabled: true, externalSubagents: true }, {
+  const ui = createPanelHarness(null, { enabled: true, externalSubagents: true, externalProfiles: [{ id: 'profile_default', name: 'Default', description: '', target: 'codex::default', effort: '', permission: 'read-only', serviceTier: '' }], externalDefaultProfileId: 'profile_default' }, {
     useEffect: effect => effects.push(effect),
     externalWorkers: () => status,
     getExternalWorkerStatus: async () => status,
@@ -6709,7 +6724,7 @@ test('per-session Overview clear and LRU detail cache isolate conversations clea
   let clearResult = { ok: false, error: 'Disk locked' };
   const effects = [];
   let queued = [];
-  const ui = createPanelHarness(null, { enabled: true, language: 'zh-CN', externalSubagents: true }, {
+  const ui = createPanelHarness(null, { enabled: true, language: 'zh-CN', externalSubagents: true, externalProfiles: [{ id: 'profile_default', name: 'Default', description: '', target: 'codex::default', effort: '', permission: 'read-only', serviceTier: '' }], externalDefaultProfileId: 'profile_default' }, {
     state: () => ({ conversationId: currentConvId }),
     useEffect: (effect, deps) => queued.push({ effect, deps }),
     externalWorkers: () => ({
@@ -6786,7 +6801,7 @@ test('Scoped panels open unattributed session details and all-conversation histo
   let legacyCleared = false;
   const runEffects = [];
 
-  const ui = createPanelHarness(null, { enabled: true, language: 'zh-CN', externalSubagents: true }, {
+  const ui = createPanelHarness(null, { enabled: true, language: 'zh-CN', externalSubagents: true, externalProfiles: [{ id: 'profile_default', name: 'Default', description: '', target: 'codex::default', effort: '', permission: 'read-only', serviceTier: '' }], externalDefaultProfileId: 'profile_default' }, {
     state: () => ({ conversationId: 'conv-a', contextWindow: { maxTokens: 200000 } }),
     useEffect: fn => runEffects.push(fn),
     // Simulate a server-scoped seed whose conversationId matches 'conv-a' yet contains an unscoped legacy record
@@ -9522,8 +9537,11 @@ test('Settings exposes profile presets and allow-switch toggle, supports profile
     externalDefaultProfileId: '',
     externalAllowProfileSwitch: false
   };
+  const providers = [{ id: 'prov_test', name: 'Test Provider', protocol: 'openai', baseUrl: 'https://api.example.com/v1', hasKey: true, models: ['model-a'] }];
   const ui = createPanelHarness(null, { ...defaults, externalSubagents: false }, {
     defaults,
+    betaProviders: () => providers,
+    betaProvidersList: async () => ({ ok: true, providers }),
     onChange: patch => changes.push(patch)
   });
 
@@ -9576,6 +9594,15 @@ test('Settings exposes profile presets and allow-switch toggle, supports profile
   ui.find(form, 'agy-setting-externalProfile-name-input').props.onChange({ target: { value: '代码审查' } });
   ui.find(form, 'agy-setting-externalProfile-description-input').props.onChange({ target: { value: '只读审查任务' } });
   tree = ui.renderSettings();
+  assert.ok(ui.find(tree, 'agy-setting-externalProfile-target-required'));
+  ui.find(tree, 'agy-setting-externalProfile-save').props.onClick();
+  tree = ui.renderSettings();
+  assert.equal(changes.length, 0, 'Empty target must not submit');
+  assert.ok(ui.find(tree, 'agy-setting-externalProfile-error'));
+  ui.find(tree, 'agy-setting-externalWorkerTarget').props.onClick();
+  tree = ui.renderSettings();
+  ui.find(tree, 'agy-setting-externalWorkerTarget-option-prov_test::model-a').props.onClick();
+  tree = ui.renderSettings();
   ui.find(tree, 'agy-setting-externalProfile-save').props.onClick();
   const firstPatch = changes.at(-1);
   assert.equal(firstPatch.externalProfiles.length, 1);
@@ -9585,7 +9612,7 @@ test('Settings exposes profile presets and allow-switch toggle, supports profile
     id: firstId,
     name: '代码审查',
     description: '只读审查任务',
-    target: '',
+    target: 'prov_test::model-a',
     effort: '',
     permission: 'default',
     serviceTier: ''
@@ -9605,6 +9632,9 @@ test('Settings exposes profile presets and allow-switch toggle, supports profile
   ui.find(tree, 'agy-setting-externalProfile-add').props.onClick();
   tree = ui.renderSettings();
   ui.find(tree, 'agy-setting-externalProfile-name-input').props.onChange({ target: { value: '测试修复' } });
+  ui.find(tree, 'agy-setting-externalWorkerTarget').props.onClick();
+  tree = ui.renderSettings();
+  ui.find(tree, 'agy-setting-externalWorkerTarget-option-prov_test::model-a').props.onClick();
   tree = ui.renderSettings();
   ui.find(tree, 'agy-setting-externalProfile-save').props.onClick();
   const secondPatch = changes.at(-1);
@@ -9848,7 +9878,7 @@ test('Issue #496: Overview and SubagentWorkspace demote non-running entries from
     startedAt: Date.now() - 60_000,
     durationMs: 4000
   };
-  const ui = createPanelHarness(null, { enabled: true, externalSubagents: true }, {
+  const ui = createPanelHarness(null, { enabled: true, externalSubagents: true, externalProfiles: [{ id: 'profile_default', name: 'Default', description: '', target: 'codex::default', effort: '', permission: 'read-only', serviceTier: '' }], externalDefaultProfileId: 'profile_default' }, {
     externalWorkers: () => ({ ok: true, active: [staleActive], recent: [] }),
     externalWorkerDetail: () => ({
       ...staleActive,

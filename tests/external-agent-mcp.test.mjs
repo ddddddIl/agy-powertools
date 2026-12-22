@@ -169,8 +169,7 @@ test('agent_list exposes only the default profile when switching is locked and a
   });
   assert.equal('target' in locked.payload.profiles[0], false);
   assert.deepEqual(locked.payload.sessions, [
-    { sessionId: 'ext_active_1', role: 'Active Worker', status: 'running', profileName: 'Default' },
-    { sessionId: 'ext_recent_1', role: 'Recent Worker', status: 'completed', profileName: 'Review' }
+    { sessionId: 'ext_active_1', role: 'Active Worker', status: 'running', profileName: 'Default' }
   ]);
 
   writeSettings(dataDir, baseSettings(profiles, { externalAllowProfileSwitch: true }));
@@ -191,8 +190,9 @@ test('agent_list exposes only the default profile when switching is locked and a
 
   writeSettings(dataDir, baseSettings([], { externalDefaultProfileId: '' }));
   const empty = await callMcpTool(mcp, 'agent_list', {});
-  assert.equal(empty.payload.enabled, true);
+  assert.equal(empty.payload.enabled, false);
   assert.deepEqual(empty.payload.profiles, []);
+  assert.deepEqual(empty.payload.sessions, []);
 });
 
 test('agent_list reports failed recent sessions that omit status instead of running', async t => {
@@ -204,8 +204,8 @@ test('agent_list reports failed recent sessions that omit status instead of runn
       ok: true,
       active: [],
       recent: [
-        { sessionId: 'ext_recent_fail_1', role: 'Recent Worker', ok: false, error: 'boom', code: 'E_X' },
-        { sessionId: 'ext_recent_done_1', role: 'Recent Worker', ok: true }
+        { sessionId: 'ext_recent_fail_1', role: 'Recent Worker', ok: false, error: 'boom', code: 'E_X', target: DEFAULT_PROFILE.target, profileId: DEFAULT_PROFILE.id },
+        { sessionId: 'ext_recent_done_1', role: 'Recent Worker', ok: true, target: DEFAULT_PROFILE.target, profileId: DEFAULT_PROFILE.id }
       ]
     })
   };
@@ -350,6 +350,7 @@ test('agent_run passes initialRunId on launch and resume and keeps wake, query, 
   assert.equal(launch.isError, false);
   const firstJob = mcp.backgroundJobs.get(sessionId);
   assert.ok(firstJob);
+  assert.equal(launch.payload.runId, firstJob.runId);
   assert.equal(pending[0].opts.initialSessionId, sessionId);
   assert.equal(pending[0].opts.initialRunId, firstJob.runId);
   pending[0].resolve({
@@ -373,6 +374,7 @@ test('agent_run passes initialRunId on launch and resume and keeps wake, query, 
   assert.equal(resume.payload.status, 'running');
   const secondJob = mcp.backgroundJobs.get(sessionId);
   assert.ok(secondJob);
+  assert.equal(resume.payload.runId, secondJob.runId);
   assert.notEqual(secondJob.runId, firstJob.runId);
   assert.equal(pending[1].opts.initialRunId, secondJob.runId);
   pending[1].resolve({
@@ -658,7 +660,7 @@ test('agent_run locks the default profile when switching is off, honors switchin
   writeSettings(dataDir, baseSettings([], { externalDefaultProfileId: '' }));
   const noProfile = await callMcpTool(mcp, 'agent_run', { prompt: 'No profiles', cwd });
   assert.equal(noProfile.isError, true);
-  assert.equal(noProfile.payload.code, 'no-profile-configured');
+  assert.equal(noProfile.payload.code, 'disabled');
 
   writeSettings(dataDir, baseSettings(profiles, { externalDefaultProfileId: 'p-def', externalSubagents: false }));
   const disabledList = await callMcpTool(mcp, 'agent_list', {});
@@ -731,6 +733,16 @@ test('agent_run resumes a session with its original profile and sessionId', asyn
   };
   const mcp = createExternalAgentMcpServer({ service, dataDir, env: {}, pluginRoot: PLUGIN_ROOT });
 
+  const lockedResume = await callMcpTool(mcp, 'agent_run', { sessionId: 'ext_resume_1', prompt: 'Follow up' });
+  assert.equal(lockedResume.isError, true);
+  assert.equal(lockedResume.payload.code, 'profile-locked');
+  assert.equal(lockedResume.payload.error.includes('Claude'), false);
+  assert.equal(calls.length, 0);
+
+  writeSettings(dataDir, baseSettings(profiles, {
+    externalDefaultProfileId: 'p-def',
+    externalAllowProfileSwitch: true
+  }));
   const resume = await callMcpTool(mcp, 'agent_run', { sessionId: 'ext_resume_1', prompt: 'Follow up' });
   assert.equal(resume.isError, false);
   assert.equal(resume.payload.ok, true);
@@ -973,6 +985,7 @@ test('Issue #496: agent_run query and agent_list report dead-host sessions as st
     record: {
       sessionId: deadSid,
       runId: 'run_mcp_dead_496',
+      profileId: 'profile_default',
       pid: 999_991,
       backend: 'codex',
       role: 'Dead MCP Worker',
@@ -993,6 +1006,7 @@ test('Issue #496: agent_run query and agent_list report dead-host sessions as st
     backend: 'codex',
     sessionId: deadSid,
     runId: 'run_mcp_dead_496',
+    profileId: 'profile_default',
     role: 'Dead MCP Worker',
     target: 'codex::gpt-test',
     cwd: dataDir,
@@ -1038,6 +1052,8 @@ test('agent_run query reports the dead second run without using the first run re
   const oldResult = {
     sessionId,
     runId: 'run_completed_first',
+    profileId: 'profile_default',
+    target: DEFAULT_PROFILE.target,
     status: 'completed',
     backend: 'codex',
     startedAt,
@@ -1050,6 +1066,8 @@ test('agent_run query reports the dead second run without using the first run re
     record: {
       sessionId,
       runId: 'run_crashed_second',
+      profileId: 'profile_default',
+      target: DEFAULT_PROFILE.target,
       status: 'running',
       backend: 'codex',
       pid: process.pid,
@@ -1095,7 +1113,7 @@ test('agent_run resume preserves original permission and profile identity and ig
   ];
   writeSettings(dataDir, baseSettings(profiles, {
     externalDefaultProfileId: 'p-def',
-    externalAllowProfileSwitch: false
+    externalAllowProfileSwitch: true
   }));
   const sessionRecord = {
     sessionId: 'claude_full_resume',
@@ -1151,7 +1169,7 @@ test('agent_run resume preserves original permission and profile identity and ig
   assert.equal(calls.length, 1);
   assert.equal(calls[0].sessionId, sessionRecord.sessionId);
   assert.equal(calls[0].prompt, 'Continue');
-  assert.equal(calls[0].permission, 'full-access');
+  assert.equal(calls[0].permission, 'workspace-write');
   assert.equal('target' in calls[0], false);
   assert.equal('reasoningEffort' in calls[0], false);
   assert.equal('serviceTier' in calls[0], false);
@@ -1211,6 +1229,26 @@ test('agent_run resume keeps the original session identity instead of falling ba
   };
   const mcp = createExternalAgentMcpServer({ service, dataDir, env: {}, pluginRoot: PLUGIN_ROOT });
 
+  const lockedRes = await callMcpTool(mcp, 'agent_run', {
+    sessionId: sessionRecord.sessionId,
+    prompt: 'Continue anyway'
+  });
+  assert.equal(lockedRes.isError, true);
+  assert.equal(lockedRes.payload.code, 'profile-locked');
+  assert.equal(lockedRes.payload.error.includes('Retired'), false);
+  assert.equal(calls.length, 0);
+
+  writeSettings(dataDir, baseSettings([{
+    id: 'p-def',
+    name: 'Default',
+    target: 'codex::default',
+    effort: 'high',
+    permission: 'default',
+    serviceTier: ''
+  }], {
+    externalDefaultProfileId: 'p-def',
+    externalAllowProfileSwitch: true
+  }));
   const res = await callMcpTool(mcp, 'agent_run', {
     sessionId: sessionRecord.sessionId,
     prompt: 'Continue anyway'
@@ -1253,6 +1291,7 @@ test('agent_run returns immediate completed and failed results with their real s
   assert.equal(completed.payload.text, 'immediate ok');
   assert.equal(completed.payload.durationMs, 9);
   assert.equal(completed.payload.note, undefined);
+  assert.equal(completed.payload.runId, mcp.backgroundJobs.get('ext_immediate_1').runId);
 
   const failed = await callMcpTool(mcp, 'agent_run', { prompt: 'Fast fail', cwd });
   assert.equal(failed.isError, true);
@@ -1261,6 +1300,7 @@ test('agent_run returns immediate completed and failed results with their real s
   assert.equal(failed.payload.sessionId, 'ext_immediate_2');
   assert.equal(failed.payload.code, 'E_PROVIDER');
   assert.equal(failed.payload.error, 'Provider rejected the request');
+  assert.equal(failed.payload.runId, mcp.backgroundJobs.get('ext_immediate_2').runId);
 
   const rejected = await callMcpTool(mcp, 'agent_run', { prompt: 'Fast reject', cwd });
   assert.equal(rejected.isError, true);
@@ -1268,6 +1308,7 @@ test('agent_run returns immediate completed and failed results with their real s
   assert.equal(rejected.payload.status, 'failed');
   assert.equal(rejected.payload.code, 'E_SPAWN');
   assert.equal(rejected.payload.error, 'spawn failed');
+  assert.equal(rejected.payload.runId, mcp.backgroundJobs.get('ext_immediate_3').runId);
 });
 
 test('agent_run query reports ok:false without status as failed and preserves code and error', async t => {
@@ -1317,7 +1358,9 @@ test('agent_run query reports ok:false without status as failed and preserves co
               role: 'Crashing Worker',
               ok: false,
               error: 'Worker crashed',
-              code: 'E_CRASH'
+              code: 'E_CRASH',
+              target: DEFAULT_PROFILE.target,
+              profileId: DEFAULT_PROFILE.id
             }
           })
         : ({ ok: false, found: false })
@@ -1416,4 +1459,61 @@ test('agent_run matches profile names case-insensitively in the fallback resolve
   assert.equal(byId.isError, false);
   assert.deepEqual(byId.payload.profile, { id: 'p-def', name: 'Default' });
   assert.equal(calls[1].target, 'codex::default');
+});
+
+test('empty profiles disable query and resume branches while locked queries reject other-profile sessions without leaking names', async t => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'agy-mcp-visibility-'));
+  const cwd = join(dataDir, 'ws');
+  mkdirSync(cwd, { recursive: true });
+  t.after(() => rmSync(dataDir, { recursive: true, force: true }));
+
+  writeSettings(dataDir, baseSettings([], { externalDefaultProfileId: '' }));
+  let runCalls = 0;
+  const service = {
+    runWorker() { runCalls += 1; return new Promise(() => {}); },
+    getWorkerStatus: () => ({ ok: false, found: false }),
+    getSessionDetail: () => ({ ok: false, code: 'session-not-found' })
+  };
+  const mcp = createExternalAgentMcpServer({ service, dataDir, env: {}, pluginRoot: PLUGIN_ROOT });
+
+  for (const args of [
+    { sessionId: 'ext_query_disabled' },
+    { sessionId: 'ext_resume_disabled', prompt: 'Continue' },
+    { prompt: 'Launch', cwd }
+  ]) {
+    const res = await callMcpTool(mcp, 'agent_run', args);
+    assert.equal(res.isError, true);
+    assert.equal(res.payload.code, 'disabled');
+  }
+  assert.equal(runCalls, 0);
+
+  const profiles = [
+    { id: 'p-def', name: 'Default', target: 'codex::default', effort: '', permission: 'read-only', serviceTier: '' },
+    { id: 'p-other', name: 'Secret Profile', target: 'claude::sonnet', effort: '', permission: 'read-only', serviceTier: '' }
+  ];
+  writeSettings(dataDir, baseSettings(profiles, { externalDefaultProfileId: 'p-def', externalAllowProfileSwitch: false }));
+  const otherSession = {
+    sessionId: 'ext_other_profile_session',
+    role: 'Other Worker',
+    target: 'claude::sonnet',
+    profileId: 'p-other',
+    profileName: 'Secret Profile',
+    status: 'completed',
+    cwd
+  };
+  const visibleService = {
+    runWorker() { runCalls += 1; return new Promise(() => {}); },
+    getWorkerStatus: () => ({ ok: true, found: true, worker: otherSession, active: [], recent: [] }),
+    getSessionDetail: () => ({ ok: true, session: otherSession })
+  };
+  const lockedMcp = createExternalAgentMcpServer({ service: visibleService, dataDir, env: {}, pluginRoot: PLUGIN_ROOT });
+  const lockedQuery = await callMcpTool(lockedMcp, 'agent_run', { sessionId: otherSession.sessionId });
+  assert.equal(lockedQuery.isError, true);
+  assert.equal(lockedQuery.payload.code, 'profile-locked');
+  assert.equal(JSON.stringify(lockedQuery.payload).includes('Secret Profile'), false);
+  assert.equal(runCalls, 0);
+
+  const list = await callMcpTool(lockedMcp, 'agent_list', {});
+  assert.deepEqual(list.payload.sessions, []);
+  assert.equal(JSON.stringify(list.payload).includes('Secret Profile'), false);
 });

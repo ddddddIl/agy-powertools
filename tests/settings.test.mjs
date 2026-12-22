@@ -21,6 +21,7 @@ import {
   isExternalSubagentsEffectivelyEnabled,
   isValidPromptEnhanceHotkey,
   matchPromptEnhanceHotkey,
+  normalizeSettings,
   NON_PORTABLE_SETTING_KEYS,
   normalizePromptEnhanceHotkey,
   resolveHostUiLanguage,
@@ -1059,120 +1060,52 @@ test('PR #155 native-host proxy.detect RPC returns detected proxies locally and 
   assert.equal(/[\u4e00-\u9fff]/.test(JSON.stringify(sshRes.reply)), false);
 });
 
-test('External subagent settings default safely, validate externalCodexEffort and externalCodexServiceTier, strip legacy collab/effort/review keys, and stay non-portable', () => {
+test('External subagent settings use profile fields, drop legacy fields, and reject invalid legacy writes', () => {
   assert.deepEqual([...EXTERNAL_PERMISSIONS], ['read-only', 'workspace-write', 'workspace-exec', 'full-access']);
   assert.equal(DEFAULT_SETTINGS.externalSubagents, false);
-  assert.equal(DEFAULT_SETTINGS.externalWorkerTarget, '');
-  assert.equal(DEFAULT_SETTINGS.externalPermission, 'read-only');
-  assert.equal(DEFAULT_SETTINGS.externalCodexEffort, '');
-  assert.equal(DEFAULT_SETTINGS.externalCodexServiceTier, '');
-  assert.equal(Object.hasOwn(DEFAULT_SETTINGS, 'externalCollabMode'), false);
-  assert.equal(Object.hasOwn(DEFAULT_SETTINGS, 'externalReasoningEffort'), false);
-  assert.equal(Object.hasOwn(DEFAULT_SETTINGS, 'externalReviewTargets'), false);
-
-  for (const key of ['externalSubagents', 'externalWorkerTarget', 'externalPermission', 'externalCodexEffort', 'externalCodexServiceTier']) {
-    assert.equal(NON_PORTABLE_SETTING_KEYS.has(key), true, `${key} must be non-portable`);
+  assert.deepEqual(DEFAULT_SETTINGS.externalProfiles, []);
+  assert.equal(DEFAULT_SETTINGS.externalDefaultProfileId, '');
+  assert.equal(DEFAULT_SETTINGS.externalAllowProfileSwitch, false);
+  assert.equal(DEFAULT_SETTINGS.externalWorkerTimeoutMinutes, 0);
+  assert.equal(DEFAULT_SETTINGS.externalWorkerIdleTimeoutMinutes, 0);
+  for (const legacyKey of ['externalWorkerTarget', 'externalPermission', 'externalAllowModelOverride', 'externalWorkerEffort', 'externalCodexEffort', 'externalClaudeEffort', 'externalCodexServiceTier', 'externalCollabMode', 'externalReasoningEffort', 'externalReviewTargets']) {
+    assert.equal(Object.hasOwn(DEFAULT_SETTINGS, legacyKey), false, `${legacyKey} must not remain in DEFAULT_SETTINGS`);
+    assert.equal(NON_PORTABLE_SETTING_KEYS.has(legacyKey), false, `${legacyKey} must not remain in NON_PORTABLE_SETTING_KEYS`);
   }
-  for (const legacyKey of ['externalCollabMode', 'externalReasoningEffort', 'externalReviewTargets']) {
-    assert.equal(NON_PORTABLE_SETTING_KEYS.has(legacyKey), false, `legacy ${legacyKey} must not remain in NON_PORTABLE_SETTING_KEYS`);
+  for (const key of ['externalSubagents', 'trustedCompanionAdapters', 'externalProfiles', 'externalDefaultProfileId', 'externalAllowProfileSwitch', 'externalWorkerTimeoutMinutes', 'externalWorkerIdleTimeoutMinutes']) {
+    assert.equal(NON_PORTABLE_SETTING_KEYS.has(key), true, `${key} must be non-portable`);
   }
 
   const dir = mkdtempSync(join(tmpdir(), 'agy-ext-settings-'));
   try {
     const store = createSettingsStore(dir);
     assert.equal(store.get().externalSubagents, false);
-    assert.equal(store.get().externalWorkerTarget, '');
-    assert.equal(store.get().externalPermission, 'read-only');
-    assert.equal(store.get().externalCodexEffort, '');
-    assert.equal(store.get().externalCodexServiceTier, '');
-
-    const maxTarget = `prov_${'a'.repeat(195)}`;
-    assert.equal(maxTarget.length, 200);
-    const updated = store.set({
-      externalSubagents: true,
-      externalWorkerTarget: `  ${maxTarget}  `,
-      externalPermission: 'workspace-write',
-      externalCodexEffort: '  xhigh  ',
-      externalCodexServiceTier: '  priority  '
-    });
-    assert.equal(updated.externalSubagents, true);
-    assert.equal(updated.externalWorkerTarget, maxTarget);
-    assert.equal(updated.externalPermission, 'workspace-write');
-    assert.equal(updated.externalCodexEffort, 'xhigh');
-    assert.equal(updated.externalCodexServiceTier, 'priority');
-
-    for (const effort of ['', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']) {
-      assert.equal(store.set({ externalCodexEffort: effort }).externalCodexEffort, effort);
-    }
-    for (const tier of ['', 'default', 'priority', 'fast', 'flex', 'ultrafast']) {
-      assert.equal(store.set({ externalCodexServiceTier: tier }).externalCodexServiceTier, tier);
-    }
-
-    store.set({
-      externalSubagents: true,
-      externalWorkerTarget: 'codex::cpa/GPT-6.2-Astra',
-      externalPermission: 'workspace-exec',
-      externalCodexEffort: 'ultra',
-      externalCodexServiceTier: 'ultrafast'
-    });
-    const reloaded = createSettingsStore(dir).get();
-    assert.equal(reloaded.externalSubagents, true);
-    assert.equal(reloaded.externalWorkerTarget, 'codex::cpa/GPT-6.2-Astra');
-    assert.equal(reloaded.externalPermission, 'workspace-exec');
-    assert.equal(reloaded.externalCodexEffort, 'ultra');
-    assert.equal(reloaded.externalCodexServiceTier, 'ultrafast');
-
-    // Legacy settings.json containing externalCollabMode / externalReasoningEffort / externalReviewTargets loads cleanly and strips removed keys
-    writeFileSync(
-      join(dir, 'settings.json'),
-      JSON.stringify({
-        ...reloaded,
-        externalCollabMode: 'prefer_external',
-        externalReasoningEffort: 'xhigh',
-        externalReviewTargets: ['cli::codex', 'cli::claude']
-      }, null, 2)
-    );
-    const legacyLoaded = createSettingsStore(dir).get();
-    assert.equal(Object.hasOwn(legacyLoaded, 'externalCollabMode'), false);
-    assert.equal(Object.hasOwn(legacyLoaded, 'externalReasoningEffort'), false);
-    assert.equal(Object.hasOwn(legacyLoaded, 'externalReviewTargets'), false);
-    assert.equal(legacyLoaded.externalSubagents, true);
-    assert.equal(legacyLoaded.externalWorkerTarget, 'codex::cpa/GPT-6.2-Astra');
-    assert.equal(legacyLoaded.externalPermission, 'workspace-exec');
-    assert.equal(legacyLoaded.externalCodexEffort, 'ultra');
-    assert.equal(legacyLoaded.externalCodexServiceTier, 'ultrafast');
+    assert.deepEqual(store.get().externalProfiles, []);
+    store.set({ compact: false });
 
     const before = readFileSync(join(dir, 'settings.json'), 'utf8');
     for (const bad of [
       { externalSubagents: 'yes' },
       { externalSubagents: 1 },
-      { externalPermission: 'root' },
-      { externalPermission: 2 },
-      { externalWorkerTarget: 'x'.repeat(201) },
-      { externalWorkerTarget: 'prov_1::model\nrm' },
-      { externalWorkerTarget: 123 },
-      { externalCodexEffort: 'a'.repeat(33) },
-      { externalCodexEffort: 'high;rm' },
-      { externalCodexEffort: 'low medium' },
-      { externalCodexEffort: 'high\n' },
-      { externalCodexEffort: 42 },
-      { externalCodexServiceTier: 'a'.repeat(33) },
-      { externalCodexServiceTier: 'fast;rm' },
-      { externalCodexServiceTier: 'fast tier' },
-      { externalCodexServiceTier: 'fast\n' },
-      { externalCodexServiceTier: 42 },
-      { externalCodexServiceTier: {} },
-      { externalCollabMode: 'on_demand' },
-      { externalReasoningEffort: 'high' },
-      { externalReviewTargets: ['cli::codex'] }
+      { externalPermission: 'read-only' },
+      { externalWorkerTarget: 'codex::default' },
+      { externalAllowModelOverride: true },
+      { externalWorkerEffort: 'high' },
+      { externalCodexEffort: 'high' },
+      { externalClaudeEffort: 'high' },
+      { externalCodexServiceTier: 'priority' },
+      { externalCollabMode: 'on_demand' }
     ]) {
       assert.throws(() => store.set(bad), /设置/, `expected rejection for ${JSON.stringify(bad)}`);
     }
     assert.equal(readFileSync(join(dir, 'settings.json'), 'utf8'), before);
 
-    // Non-portable exclusion on export & import prevents imported settings from silently enabling subagents/permissions
-    const exported = exportSettingsPayload(store.get());
-    for (const key of ['externalSubagents', 'externalWorkerTarget', 'externalPermission', 'externalCodexEffort', 'externalCodexServiceTier', 'externalCollabMode', 'externalReasoningEffort', 'externalReviewTargets']) {
+    const exported = exportSettingsPayload(normalizeSettings({
+      externalSubagents: true,
+      externalWorkerTarget: 'codex::cpa/GPT-6.2-Astra',
+      externalPermission: 'workspace-exec'
+    }));
+    for (const key of ['externalSubagents', 'externalProfiles', 'externalDefaultProfileId', 'externalAllowProfileSwitch', 'externalWorkerTarget', 'externalPermission', 'externalAllowModelOverride', 'externalWorkerEffort', 'externalCodexEffort', 'externalClaudeEffort', 'externalCodexServiceTier']) {
       assert.equal(Object.hasOwn(exported.settings, key), false, `exported settings must exclude ${key}`);
     }
     const sanitized = sanitizeImportedSettings({
@@ -1182,19 +1115,123 @@ test('External subagent settings default safely, validate externalCodexEffort an
         externalSubagents: true,
         externalWorkerTarget: 'codex::cpa/GPT-6.2-Astra',
         externalPermission: 'workspace-exec',
+        externalAllowModelOverride: true,
+        externalWorkerEffort: 'high',
         externalCodexEffort: 'ultra',
+        externalClaudeEffort: 'high',
         externalCodexServiceTier: 'ultrafast',
         externalCollabMode: 'prefer_external',
-        externalReasoningEffort: 'high',
-        externalReviewTargets: ['cli::codex'],
         compact: false
       }
     });
     assert.deepEqual(sanitized.patch, { compact: false });
-    assert.deepEqual(
-      sanitized.skippedKeys.sort(),
-      ['externalCodexEffort', 'externalCodexServiceTier', 'externalCollabMode', 'externalPermission', 'externalReasoningEffort', 'externalReviewTargets', 'externalSubagents', 'externalWorkerTarget']
-    );
+    for (const key of ['externalSubagents', 'externalWorkerTarget', 'externalPermission', 'externalAllowModelOverride', 'externalWorkerEffort', 'externalCodexEffort', 'externalClaudeEffort', 'externalCodexServiceTier', 'externalCollabMode']) {
+      assert.ok(sanitized.skippedKeys.includes(key), `${key} must be skipped`);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('legacy externalWorkerTarget migrates once to profile_default, persists cleaned settings, and never revives after deletion', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-ext-migrate-'));
+  try {
+    const settingsPath = join(dir, 'settings.json');
+    const legacy = {
+      externalSubagents: true,
+      externalWorkerTarget: 'codex::default',
+      externalPermission: 'workspace-exec',
+      externalWorkerEffort: 'high',
+      externalCodexServiceTier: 'priority',
+      externalAllowModelOverride: true,
+      externalAllowProfileSwitch: true
+    };
+    writeFileSync(settingsPath, JSON.stringify(legacy), 'utf8');
+    const store = createSettingsStore(dir);
+    const migrated = store.get();
+    assert.deepEqual(migrated.externalProfiles, [{
+      id: 'profile_default',
+      name: '默认配置',
+      description: '',
+      target: 'codex::default',
+      effort: 'high',
+      permission: 'workspace-exec',
+      serviceTier: 'priority'
+    }]);
+    assert.equal(migrated.externalDefaultProfileId, 'profile_default');
+    assert.equal(migrated.externalAllowProfileSwitch, false);
+    for (const legacyKey of ['externalWorkerTarget', 'externalPermission', 'externalAllowModelOverride', 'externalWorkerEffort', 'externalCodexEffort', 'externalClaudeEffort', 'externalCodexServiceTier']) {
+      assert.equal(Object.hasOwn(migrated, legacyKey), false, `${legacyKey} stripped from normalized output`);
+      assert.equal(Object.hasOwn(JSON.parse(readFileSync(settingsPath, 'utf8')), legacyKey), false, `${legacyKey} stripped from settings.json`);
+      assert.equal(Object.hasOwn(JSON.parse(readFileSync(`${settingsPath}.bak`, 'utf8')), legacyKey), false, `${legacyKey} stripped from backup`);
+    }
+    assert.deepEqual(JSON.parse(readFileSync(settingsPath, 'utf8')).externalProfiles, migrated.externalProfiles);
+
+    store.set({ externalProfiles: [], externalDefaultProfileId: '' });
+    const afterDelete = createSettingsStore(dir).get();
+    assert.deepEqual(afterDelete.externalProfiles, []);
+    assert.equal(afterDelete.externalDefaultProfileId, '');
+    assert.deepEqual(createSettingsStore(dir).get().externalProfiles, []);
+
+    const noTarget = normalizeSettings({ externalSubagents: true, externalWorkerTarget: '   ' });
+    assert.deepEqual(noTarget.externalProfiles, []);
+    const preferred = normalizeSettings({
+      externalSubagents: true,
+      externalWorkerTarget: 'codex::legacy',
+      externalProfiles: [{ id: 'kept', name: 'Kept', target: 'claude::sonnet' }],
+      externalDefaultProfileId: 'kept',
+      externalAllowProfileSwitch: true
+    });
+    assert.deepEqual(preferred.externalProfiles.map(item => item.id), ['kept']);
+    assert.equal(preferred.externalDefaultProfileId, 'kept');
+    assert.equal(preferred.externalAllowProfileSwitch, true);
+    assert.equal(Object.hasOwn(preferred, 'externalWorkerTarget'), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('external profile validation enforces required target, name/description limits, unique ids, and custom API permission policy', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-ext-profile-validate-'));
+  try {
+    const store = createSettingsStore(dir);
+    const base = { id: 'p1', name: '默认配置', target: 'codex::default' };
+    store.set({ compact: false });
+    const before = readFileSync(join(dir, 'settings.json'), 'utf8');
+    for (const profile of [
+      { id: 'p1', name: '缺少目标' },
+      { id: 'p1', name: '空目标', target: '' },
+      { id: 'p1', name: '空白目标', target: '   ' },
+      { id: 'p1', name: 'x'.repeat(61), target: 'codex::default' },
+      { id: 'p1', name: '标题', description: 'x'.repeat(201), target: 'codex::default' },
+      { id: 'p1', name: '自定义完全访问', target: 'prov_a::model-a', permission: 'full-access' }
+    ]) {
+      assert.throws(() => store.set({ externalProfiles: [profile] }), /设置/, `expected rejection for ${JSON.stringify(profile).slice(0, 80)}`);
+    }
+    assert.equal(readFileSync(join(dir, 'settings.json'), 'utf8'), before);
+    assert.throws(() => store.set({
+      externalProfiles: [
+        { ...base },
+        { id: 'p1', name: '重复编号', target: 'claude::sonnet' }
+      ]
+    }), /设置/);
+
+    const maxProfile = {
+      id: 'p_max',
+      name: 'n'.repeat(60),
+      description: 'd'.repeat(200),
+      target: 'claude::sonnet',
+      effort: 'high',
+      permission: 'full-access',
+      serviceTier: 'priority'
+    };
+    const saved = store.set({
+      externalProfiles: [maxProfile, { id: 'p_api', name: '自定义接口', target: 'prov_a::model-a', permission: 'default' }],
+      externalDefaultProfileId: 'p_max',
+      externalAllowProfileSwitch: true
+    });
+    assert.deepEqual(saved.externalProfiles[0], maxProfile);
+    assert.equal(createSettingsStore(dir).get().externalProfiles[1].permission, 'default');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -1821,81 +1858,6 @@ test('Animation frame rate persists and rejects values outside the menu', () => 
   }
 });
 
-test('Issue #228: externalWorkerEffort defaults safely, stays portable, syncs externalCodexEffort, migrates legacy settings, and rejects invalid values', () => {
-  assert.deepEqual([...EXTERNAL_WORKER_EFFORTS], ['', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent']);
-  assert.equal(DEFAULT_SETTINGS.externalWorkerEffort, '');
-  assert.equal(NON_PORTABLE_SETTING_KEYS.has('externalWorkerEffort'), false, 'externalWorkerEffort must be portable');
-  assert.equal(NON_PORTABLE_SETTING_KEYS.has('externalCodexEffort'), true, 'externalCodexEffort remains non-portable');
-
-  const dir = mkdtempSync(join(tmpdir(), 'agy-worker-effort-'));
-  try {
-    const store = createSettingsStore(dir);
-    assert.equal(store.get().externalWorkerEffort, '');
-
-    // Legacy settings.json containing only externalCodexEffort migrates externalWorkerEffort cleanly
-    writeFileSync(join(dir, 'settings.json'), JSON.stringify({
-      externalSubagents: true,
-      externalWorkerTarget: 'codex::cpa/GPT-6.2-Astra',
-      externalCodexEffort: 'xhigh'
-    }));
-    const migrated = store.get();
-    assert.equal(migrated.externalWorkerEffort, 'xhigh');
-    assert.equal(migrated.externalCodexEffort, 'xhigh');
-
-    // Setting externalWorkerEffort accepts all superset values, trims whitespace, and syncs externalCodexEffort
-    for (const level of ['', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent']) {
-      const updated = store.set({ externalWorkerEffort: `  ${level}  ` });
-      assert.equal(updated.externalWorkerEffort, level);
-      assert.equal(updated.externalCodexEffort, level);
-    }
-
-    // Setting externalWorkerEffort to '' clears stale externalCodexEffort too
-    store.set({ externalCodexEffort: 'ultra' });
-    assert.equal(store.get().externalWorkerEffort, 'ultra');
-    const cleared = store.set({ externalWorkerEffort: '' });
-    assert.equal(cleared.externalWorkerEffort, '');
-    assert.equal(cleared.externalCodexEffort, '');
-
-    // Rejects invalid externalWorkerEffort values without modifying disk
-    store.set({ externalWorkerEffort: 'high' });
-    const before = readFileSync(join(dir, 'settings.json'), 'utf8');
-    for (const bad of ['super', 'HIGH', 'invalid', 'high;rm', 'low medium', 'high\n', 'a'.repeat(33), 42, null, true]) {
-      assert.throws(() => store.set({ externalWorkerEffort: bad }), /设置/, `expected rejection for ${JSON.stringify(bad)}`);
-    }
-    assert.equal(readFileSync(join(dir, 'settings.json'), 'utf8'), before);
-
-    // Export includes portable externalWorkerEffort and excludes non-portable externalCodexEffort
-    const exported = exportSettingsPayload(store.get());
-    assert.equal(exported.settings.externalWorkerEffort, 'high');
-    assert.equal(Object.hasOwn(exported.settings, 'externalCodexEffort'), false);
-
-    // Import applies valid externalWorkerEffort and skips invalid values
-    const imported = sanitizeImportedSettings({
-      format: SETTINGS_EXPORT_FORMAT,
-      schemaVersion: SETTINGS_EXPORT_SCHEMA_VERSION,
-      settings: {
-        externalWorkerEffort: 'xhigh',
-        externalCodexEffort: 'ultra'
-      }
-    });
-    assert.deepEqual(imported.patch, { externalWorkerEffort: 'xhigh' });
-    assert.deepEqual(imported.skippedKeys, ['externalCodexEffort']);
-
-    const badImport = sanitizeImportedSettings({
-      format: SETTINGS_EXPORT_FORMAT,
-      schemaVersion: SETTINGS_EXPORT_SCHEMA_VERSION,
-      settings: {
-        compact: false,
-        externalWorkerEffort: 'not-a-level'
-      }
-    });
-    assert.deepEqual(badImport.patch, { compact: false });
-    assert.deepEqual(badImport.skippedKeys, ['externalWorkerEffort']);
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
 test('Issue #250: autoSwitchQuotaGroup defaults to any, validates any|active|gemini|claude, and stays non-portable alongside autoSwitchAccount', () => {
   const dir = mkdtempSync(join(tmpdir(), 'agy-autoswitch-quota-group-'));
   try {
@@ -2177,45 +2139,27 @@ test('AI feature effort settings validate separately and reset to auto', t => {
   for (const key of ['betaAiTranslateEffort', 'betaAiPredictEffort', 'betaAiEnhanceEffort']) assert.equal(reset[key], '');
 });
 
-test('Issue #422: externalAllowModelOverride defaults false, validates booleans, and stays portable across export/import', t => {
-  assert.equal(DEFAULT_SETTINGS.externalAllowModelOverride, false);
-  assert.equal(NON_PORTABLE_SETTING_KEYS.has('externalAllowModelOverride'), false, 'externalAllowModelOverride must be portable');
-
-  const dir = mkdtempSync(join(tmpdir(), 'agy-ext-model-override-'));
+test('legacy external override and effort/model fields are dropped during normalization', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-ext-legacy-drop-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-
   const store = createSettingsStore(dir);
-  assert.equal(store.get().externalAllowModelOverride, false);
-
-  assert.equal(store.set({ externalAllowModelOverride: true }).externalAllowModelOverride, true);
-  assert.equal(createSettingsStore(dir).get().externalAllowModelOverride, true);
-
-  const before = readFileSync(join(dir, 'settings.json'), 'utf8');
-  for (const bad of ['true', 'false', 1, 0, null, {}]) {
-    assert.throws(() => store.set({ externalAllowModelOverride: bad }), /设置/, `expected rejection for ${JSON.stringify(bad)}`);
+  const normalized = normalizeSettings({
+    externalSubagents: true,
+    externalAllowModelOverride: true,
+    externalWorkerEffort: 'high',
+    externalCodexEffort: 'high',
+    externalClaudeEffort: 'low',
+    externalCodexServiceTier: 'priority',
+    externalPermission: 'read-only',
+    externalWorkerTarget: ''
+  });
+  for (const key of ['externalAllowModelOverride', 'externalWorkerEffort', 'externalCodexEffort', 'externalClaudeEffort', 'externalCodexServiceTier', 'externalPermission', 'externalWorkerTarget']) {
+    assert.equal(Object.hasOwn(normalized, key), false);
   }
-  assert.equal(readFileSync(join(dir, 'settings.json'), 'utf8'), before);
-
-  const exported = exportSettingsPayload(store.get(), { pluginVersion: '2.38.0' });
-  assert.equal(exported.settings.externalAllowModelOverride, true);
-
-  const importedGood = sanitizeImportedSettings({
-    format: SETTINGS_EXPORT_FORMAT,
-    schemaVersion: SETTINGS_EXPORT_SCHEMA_VERSION,
-    settings: { externalAllowModelOverride: true }
-  });
-  assert.deepEqual(importedGood.patch, { externalAllowModelOverride: true });
-
-  const importedBad = sanitizeImportedSettings({
-    format: SETTINGS_EXPORT_FORMAT,
-    schemaVersion: SETTINGS_EXPORT_SCHEMA_VERSION,
-    settings: { externalAllowModelOverride: 'yes', compact: false }
-  });
-  assert.deepEqual(importedBad.patch, { compact: false });
-  assert.deepEqual(importedBad.skippedKeys, ['externalAllowModelOverride']);
-
-  assert.equal(store.reset().externalAllowModelOverride, false);
-  assert.equal(createSettingsStore(dir).get().externalAllowModelOverride, false);
+  assert.deepEqual(normalized.externalProfiles, []);
+  for (const key of ['externalAllowModelOverride', 'externalWorkerEffort', 'externalCodexEffort', 'externalClaudeEffort', 'externalCodexServiceTier']) {
+    assert.throws(() => store.set({ [key]: 'x' }), /设置/);
+  }
 });
 
 test('Issue #447: composerHideVoiceButton defaults false, validates booleans, and stays portable across export/import', t => {
@@ -2470,10 +2414,10 @@ test('cache and background protection settings use updated defaults, ranges, and
   assert.equal(store.set({ daemonAutoPromoteMinTimeoutSec: 1800 }).daemonAutoPromoteMinTimeoutSec, 1800);
 
   for (const key of ['externalWorkerTimeoutMinutes', 'externalWorkerIdleTimeoutMinutes']) {
-    for (const value of [0, 30, 120, 100000, 525600]) {
+    for (const value of [0, 30, 120, 1440]) {
       assert.equal(store.set({ [key]: value })[key], value);
     }
-    for (const value of [-1, 525601, 1.5, '30', null]) {
+    for (const value of [-1, 1441, 525600, 1.5, '30', null]) {
       assert.throws(() => store.set({ [key]: value }), /设置/);
     }
     assert.equal(store.set({ [key]: 0 })[key], 0);

@@ -96,6 +96,27 @@ test('OpenCode Go sends an opaque session ID on text generation across supported
   }
 });
 
+test('oversized direct API timeouts clamp to the Node timer limit instead of aborting immediately', async () => {
+  const huge = 525600 * 60_000;
+  let seenTimeoutMs;
+  const fetcher = async (_url, init) => {
+    seenTimeoutMs = init.timeoutMs;
+    await new Promise(resolve => setTimeout(resolve, 20));
+    return makeJsonResponse({ choices: [{ message: { content: 'OK' } }] });
+  };
+  const text = await completeText({
+    protocol: 'openai',
+    baseUrl: 'https://relay.example/v1',
+    model: 'gpt-test',
+    apiKey: 'test-key',
+    prompt: 'Hi',
+    timeoutMs: huge,
+    fetcher
+  });
+  assert.equal(text, 'OK');
+  assert.equal(seenTimeoutMs, 2_147_483_647);
+});
+
 test('OpenCode Go separates conversations and preserves the session across stream and temperature retries', async () => {
   const sessionIds = [];
   const request = {
@@ -4117,7 +4138,11 @@ test('native-host Beta AI RPCs manage providers, model discovery, tests, transla
     });
     assert.equal(updated.ok, true, updated.error);
     assert.equal(store.resolveModel(modelRef).modelMeta.outputTokenLimit, 96_000);
-    createSettingsStore(dataDir).set({ externalSubagents: true });
+    createSettingsStore(dataDir).set({
+      externalSubagents: true,
+      externalProfiles: [{ id: 'profile_catalog', name: 'Catalog', description: '', target: modelRef, effort: '', permission: 'read-only', serviceTier: '' }],
+      externalDefaultProfileId: 'profile_catalog'
+    });
     const service = createExternalAgentService({
       dataDir,
       providerStore: store,

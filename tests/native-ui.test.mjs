@@ -9769,6 +9769,11 @@ test('v2.18.0 native-host RPCs wire 4-protocol providers and full External Subag
   const dir = mkdtempSync(join(tmpdir(), 'agy-subagent-rpc-'));
   const portFile = join(dir, 'DevToolsActivePort');
   writeFileSync(portFile, '19222\n/devtools/browser/test\n');
+  writeFileSync(join(dir, 'settings.json'), JSON.stringify({
+    enabled: true,
+    externalSubagents: true,
+    externalProfiles: [{ id: 'profile_default', name: 'Default', description: '', target: 'codex::default', effort: '', permission: 'read-only', serviceTier: '' }], externalDefaultProfileId: 'profile_default'
+  }), 'utf8');
   const fetchBefore = globalThis.fetch;
   globalThis.fetch = async url => {
     if (String(url).includes('/json/list')) {
@@ -9940,11 +9945,16 @@ test('v2.18.0 native-host RPCs wire 4-protocol providers and full External Subag
       ['listWorkers', 'listWorkers', 'getWorkerStatus', 'getSessionDetail', 'continueWorker', 'continueWorker', 'continueWorker', 'abortWorker', 'clearRecentWorkers', 'deleteSession']
     );
 
-    // 4. Deleting provider clears dangling externalWorkerTarget
-    await rpc('settings.set', { settings: { externalWorkerTarget: `${pid}::gpt-6.2-astra` } });
+    // 4. Deleting provider removes profiles that reference the deleted provider
+    await rpc('settings.set', { settings: {
+      externalProfiles: [{ id: 'profile_provider', name: 'Provider', description: '', target: `${pid}::gpt-6.2-astra`, effort: '', permission: 'read-only', serviceTier: '' }],
+      externalDefaultProfileId: 'profile_provider',
+      externalAllowProfileSwitch: false
+    } });
     const delRes = await rpc('beta.providerDelete', { providerId: pid });
     assert.equal(delRes.ok, true);
-    assert.equal(delRes.settings.externalWorkerTarget, '');
+    assert.deepEqual(delRes.settings.externalProfiles, []);
+    assert.equal(delRes.settings.externalDefaultProfileId, '');
     assert.equal(/[\u00b7\u2022\u2027\u30fb]/.test(JSON.stringify({ workersList, workerDetail, workerSendFast, workerAbort, workerClear, workerDelete })), false);
   } finally {
     await stop?.();
@@ -9987,15 +9997,28 @@ test('v2.18.0 native-ui env exposes External Subagents RPC & navigation helpers 
   await new Promise(r => setImmediate(r));
 
   assert.equal(env.options().externalSubagents, false);
-  assert.equal(env.options().externalWorkerTarget, '');
-  assert.equal(env.options().externalWorkerEffort, '');
-  assert.equal(env.options().externalCodexEffort, '');
-  assert.equal(env.options().externalPermission, 'read-only');
+  assert.equal(Object.hasOwn(env.options(), 'externalWorkerTarget'), false);
+  assert.equal(Object.hasOwn(env.options(), 'externalWorkerEffort'), false);
+  assert.equal(Object.hasOwn(env.options(), 'externalCodexEffort'), false);
+  assert.equal(Object.hasOwn(env.options(), 'externalPermission'), false);
+  assert.equal(env.options().externalProfiles.length, 0);
+  assert.equal(env.options().externalDefaultProfileId, '');
+  assert.equal(env.options().externalAllowProfileSwitch, false);
+  assert.equal(env.options().externalWorkerTimeoutMinutes, 0);
+  assert.equal(env.options().externalWorkerIdleTimeoutMinutes, 0);
   assert.equal(env.startSiwcLogin, undefined);
   assert.equal(env.pollSiwcLogin, undefined);
   assert.equal(env.cancelSiwcLogin, undefined);
   assert.equal(env.logoutSiwc, undefined);
 
+  const disabledStart = hostCalls.length;
+  const disabledStatus = await env.getExternalWorkerStatus({ sessionId: 'sub_0' });
+  assert.equal(disabledStatus.code, 'disabled');
+  assert.equal(hostCalls.length, disabledStart, 'Disabled external subagents must not request worker status');
+
+  await env.change({ externalProfiles: [{ id: 'profile_default', name: 'Default', description: '', target: 'codex::default', effort: '', permission: 'read-only', serviceTier: '' }], externalDefaultProfileId: 'profile_default', externalSubagents: true });
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
   const startIdx = hostCalls.length;
   timeouts.length = 0;
   await env.listExternalWorkers();
@@ -10034,7 +10057,6 @@ test('v2.18.0 native-ui env exposes External Subagents RPC & navigation helpers 
   assert.equal(env.bindings?.k0, fakeNativeK0);
 
   // Default openExternalSubagent opens in docked aux pane WITHOUT navigating away from /c/conv-origin-42
-  await env.change({ externalSubagents: true });
   env.openExternalSubagent('sub_99');
   assert.equal(navigated.length, 0, 'Default openExternalSubagent must stay on current conversation');
   assert.equal(env.activeAuxSubagent(), 'sub_99');
@@ -10128,7 +10150,7 @@ test('overview mounts OverviewExternalWorkers between progress and overviewQuota
     env = value;
     return { Page: () => null, Sidebar: () => null, Progress: () => null, OverviewQuota: () => null, OverviewExternalWorkers: () => null, dispose() {} };
   };
-  let currentSettings = { enabled: true, progress: true, overviewQuota: true, externalSubagents: true };
+  let currentSettings = { enabled: true, progress: true, overviewQuota: true, externalSubagents: true, externalProfiles: [{ id: 'profile_default', name: 'Default', description: '', target: 'codex::default', effort: '', permission: 'read-only', serviceTier: '' }], externalDefaultProfileId: 'profile_default' };
   p.context.__agyPowertoolsHost = raw => {
     const req = JSON.parse(raw);
     if (req.method === 'settings.get') {
@@ -10312,7 +10334,7 @@ test('docked aux pane split mounts inside aux-pane-split, respects width persist
     };
   };
 
-  let currentSettings = { enabled: true, externalSubagents: true };
+  let currentSettings = { enabled: true, externalSubagents: true, externalProfiles: [{ id: 'profile_default', name: 'Default', description: '', target: 'codex::default', effort: '', permission: 'read-only', serviceTier: '' }], externalDefaultProfileId: 'profile_default' };
   p.context.__agyInitialSettings = currentSettings;
   p.context.__agyPowertoolsHost = raw => {
     const req = JSON.parse(raw);
@@ -10510,7 +10532,7 @@ test('native aux-pane tab integration mounts tab pill in native tab bar, switche
     };
   };
 
-  const currentSettings = { enabled: true, externalSubagents: true };
+  const currentSettings = { enabled: true, externalSubagents: true, externalProfiles: [{ id: 'profile_default', name: 'Default', description: '', target: 'codex::default', effort: '', permission: 'read-only', serviceTier: '' }], externalDefaultProfileId: 'profile_default' };
   p.context.__agyInitialSettings = currentSettings;
   p.context.__agyPowertoolsHost = raw => {
     const req = JSON.parse(raw);
@@ -11561,7 +11583,7 @@ test('per-session external subagents: docked aux pane hides on empty session B, 
     }
   };
 
-  const currentSettings = { enabled: true, externalSubagents: true };
+  const currentSettings = { enabled: true, externalSubagents: true, externalProfiles: [{ id: 'profile_default', name: 'Default', description: '', target: 'codex::default', effort: '', permission: 'read-only', serviceTier: '' }], externalDefaultProfileId: 'profile_default' };
   p.context.__agyInitialSettings = currentSettings;
   p.context.__agyPowertoolsHost = raw => {
     const req = JSON.parse(raw);
@@ -11668,7 +11690,7 @@ test('native-host writes active-context.json on state updates when externalSubag
   const dir = mkdtempSync(join(tmpdir(), 'agy-host-ext-ctx-'));
   const portFile = join(dir, 'DevToolsActivePort');
   writeFileSync(portFile, '19223\n/devtools/browser/test\n');
-  writeFileSync(join(dir, 'settings.json'), JSON.stringify({ enabled: true, externalSubagents: true }), 'utf8');
+  writeFileSync(join(dir, 'settings.json'), JSON.stringify({ enabled: true, externalSubagents: true, externalProfiles: [{ id: 'profile_default', name: 'Default', description: '', target: 'codex::default', effort: '', permission: 'read-only', serviceTier: '' }], externalDefaultProfileId: 'profile_default' }), 'utf8');
 
   const fetchBefore = globalThis.fetch;
   globalThis.fetch = async url => {
@@ -12017,7 +12039,7 @@ test('SubagentWorkspaceView selection quote renders clamped floating pill, attac
 
   const panels = ctx.__agyPanels({
     t: s => (s === 'Quote' ? (language === 'en' ? 'Quote' : '引用') : s),
-    options: () => ({ enabled: true, language, externalSubagents: true }),
+    options: () => ({ enabled: true, language, externalSubagents: true, externalProfiles: [{ id: 'profile_default', name: 'Default', description: '', target: 'codex::default', effort: '', permission: 'read-only', serviceTier: '' }], externalDefaultProfileId: 'profile_default' }),
     state: () => ({ conversationId: 'conv-q' }),
     capabilities: () => ({}),
     externalWorkers: () => ({ active: [], recent: [sessionA, sessionB], totalActiveCount: 0, totalRecentCount: 2 }),
@@ -13617,7 +13639,7 @@ test('Issue #248: active built-in browser tab switches to sibling non-browser na
     };
   };
 
-  const currentSettings = { enabled: true, externalSubagents: true };
+  const currentSettings = { enabled: true, externalSubagents: true, externalProfiles: [{ id: 'profile_default', name: 'Default', description: '', target: 'codex::default', effort: '', permission: 'read-only', serviceTier: '' }], externalDefaultProfileId: 'profile_default' };
   p.context.__agyInitialSettings = currentSettings;
   p.context.__agyPowertoolsHost = raw => {
     const req = JSON.parse(raw);
@@ -13816,7 +13838,7 @@ test('Issue #248: sole built-in browser tab falls back to fullscreen on explicit
     },
     'conv-b': { ok: true, conversationId: 'conv-b', active: [], recent: [] }
   };
-  const currentSettings = { enabled: true, externalSubagents: true };
+  const currentSettings = { enabled: true, externalSubagents: true, externalProfiles: [{ id: 'profile_default', name: 'Default', description: '', target: 'codex::default', effort: '', permission: 'read-only', serviceTier: '' }], externalDefaultProfileId: 'profile_default' };
   p.context.__agyInitialSettings = currentSettings;
   p.context.__agyPowertoolsHost = raw => {
     const req = JSON.parse(raw);
@@ -14016,7 +14038,7 @@ test('Issue #248: non-browser active native aux tab preserves unchanged docked b
     };
   };
 
-  const currentSettings = { enabled: true, externalSubagents: true };
+  const currentSettings = { enabled: true, externalSubagents: true, externalProfiles: [{ id: 'profile_default', name: 'Default', description: '', target: 'codex::default', effort: '', permission: 'read-only', serviceTier: '' }], externalDefaultProfileId: 'profile_default' };
   p.context.__agyInitialSettings = currentSettings;
   p.context.__agyPowertoolsHost = raw => {
     const req = JSON.parse(raw);
@@ -14192,7 +14214,7 @@ function createNativeAuxSidecarHarness(options = {}) {
     },
     'conv-sidecar-b': { ok: true, conversationId: 'conv-sidecar-b', active: [], recent: [] }
   };
-  const currentSettings = { enabled: true, externalSubagents: true };
+  const currentSettings = { enabled: true, externalSubagents: true, externalProfiles: [{ id: 'profile_default', name: 'Default', description: '', target: 'codex::default', effort: '', permission: 'read-only', serviceTier: '' }], externalDefaultProfileId: 'profile_default' };
   p.context.__agyInitialSettings = currentSettings;
   p.context.__agyPowertoolsHost = raw => {
     const req = JSON.parse(raw);
@@ -19369,9 +19391,14 @@ test('PR #433 polish: defaults include accountPrivacyMode & externalAllowModelOv
   vm.runInContext(source, p.context);
   await flush();
 
-  // 1. Defaults include accountPrivacyMode and externalAllowModelOverride
+  // 1. Defaults include accountPrivacyMode and the profile settings shape
   assert.equal(env.defaults.accountPrivacyMode, false);
-  assert.equal(env.defaults.externalAllowModelOverride, false);
+  assert.equal(env.defaults.externalProfiles.length, 0);
+  assert.equal(env.defaults.externalDefaultProfileId, '');
+  assert.equal(env.defaults.externalAllowProfileSwitch, false);
+  assert.equal(env.defaults.externalWorkerTimeoutMinutes, 0);
+  assert.equal(env.defaults.externalWorkerIdleTimeoutMinutes, 0);
+  assert.equal(Object.hasOwn(env.defaults, 'externalAllowModelOverride'), false);
 
   // 2. Failed settings.set must NOT write agy-powertools-account-privacy to localStorage
   storageWrites.length = 0;
@@ -21015,6 +21042,7 @@ test('Issue #772/#778: ComposerExternalWorkersPill and ComposerWorkingBeam surfa
     enabled: true,
     language: 'zh-CN',
     externalSubagents: true,
+    externalProfiles: [{ id: 'profile_default', name: 'Default', description: '', target: 'codex::default', effort: '', permission: 'read-only', serviceTier: '' }], externalDefaultProfileId: 'profile_default',
     composerWorkingBeam: true,
     composerWorkingBeamPalette: 'gemini',
     composerGitBar: true,
