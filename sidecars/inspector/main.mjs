@@ -8,7 +8,7 @@ import { serveRuntime } from '../../lib/runtime-control.mjs';
 import { handleSidecarExternalWake, isAgentApiWakeAvailable, reconcileDeadWorkerBatches } from '../../lib/external-wakeup.mjs';
 import { sendKeepaliveMessage } from '../../lib/cache-keepalive.mjs';
 import { installationPaths, repairInstalledWakeupHook, markHostManagedSidecar, inspectPendingInstallRecovery } from '../../lib/lifecycle.mjs';
-import { createSettingsStore, DEFAULT_SETTINGS } from '../../lib/settings.mjs';
+import { createSettingsStore, DEFAULT_SETTINGS, isExternalSubagentsEffectivelyEnabled } from '../../lib/settings.mjs';
 import { createExchangeRateStore } from '../../lib/pricing.mjs';
 import { configureLaunchers, createColdStartRelaunchCoordinator, isRemoteSshEnvironment, manualLaunchCommand, maybePromptPostUpdateRelaunch, recordDebugPortReady, recordProxyReady, resetProxyAutoRelaunchCircuit, scheduleRelaunchWithDebugPort, verifyRelaunchStarted } from '../../lib/launcher.mjs';
 import { checkProxyPortOpen, destroyProxyPools, inspectProxyRuntime } from '../../lib/proxy.mjs';
@@ -317,7 +317,7 @@ if (isDirectRun) {
   const deadWorkerReconcileTimer = remoteSsh ? null : setInterval(() => {
     if (shuttingDown || reconcilingBatches) return;
     const current = settings.get();
-    if (current.enabled === false || current.externalSubagents !== true) return;
+    if (!isExternalSubagentsEffectivelyEnabled(current)) return;
     reconcilingBatches = true;
     Promise.resolve()
       .then(() => reconcileDeadWorkerBatches({

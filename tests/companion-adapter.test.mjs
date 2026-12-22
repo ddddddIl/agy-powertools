@@ -871,6 +871,7 @@ test('UI renders companion adapter trust toggle, picker rail, and 13-language lo
     globalThis.__agyQuota = { weeklyPaceSummary };
   })();`, context);
   vm.runInContext(i18nCode, context);
+  vm.runInContext(readFileSync(new URL('../lib/native-external-effective.js', import.meta.url), 'utf8'), context);
   vm.runInContext(panelsCode, context);
 
   const env = {

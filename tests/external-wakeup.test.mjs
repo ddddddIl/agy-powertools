@@ -42,6 +42,26 @@ function makeTempDir(prefix = 'agy-wakeup-test-') {
   };
 }
 
+function writeExternalEnabledSettings(dataDir, extra = {}) {
+  mkdirSync(dataDir, { recursive: true });
+  writeFileSync(join(dataDir, 'settings.json'), JSON.stringify({
+    enabled: true,
+    externalSubagents: true,
+    externalProfiles: [{
+      id: 'profile_default',
+      name: 'Default',
+      description: '',
+      target: 'codex::default',
+      effort: '',
+      permission: 'read-only',
+      serviceTier: ''
+    }],
+    externalDefaultProfileId: 'profile_default',
+    externalAllowProfileSwitch: false,
+    ...extra
+  }), 'utf8');
+}
+
 function runHookProcess(payload, dataDir) {
   return spawnSync(process.execPath, [HOOK_SCRIPT], {
     input: typeof payload === 'string' ? payload : JSON.stringify(payload),
@@ -201,6 +221,52 @@ test('Issue #479: PreToolUse allows tools and records owners for Antigravity MCP
     assert.equal(consumed2.verified, true);
     assert.equal(consumed2.conversationId, 'conv-real-owner-2');
     assert.equal(consumed2.source, 'pre-tool-hook');
+  } finally {
+    tmp.clean();
+  }
+});
+
+test('external-worker-hook skips owner claims until an external profile is configured', () => {
+  const tmp = makeTempDir('agy-wakeup-hook-disabled-');
+  try {
+    const dataDir = join(tmp.dir, 'data');
+    mkdirSync(dataDir, { recursive: true });
+    const claimPath = join(dataDir, 'external-wakeup', 'owner-claims.json');
+    const emptySettings = {
+      enabled: true,
+      externalSubagents: true,
+      externalProfiles: [],
+      externalDefaultProfileId: '',
+      externalAllowProfileSwitch: false
+    };
+    writeFileSync(join(dataDir, 'settings.json'), JSON.stringify(emptySettings), 'utf8');
+    const payload = conversationId => ({
+      conversationId,
+      toolCall: {
+        id: `tc_${conversationId}`,
+        name: 'mcp__agy-powertools_external__agent_run',
+        args: { prompt: 'Check owner claim', cwd: tmp.dir }
+      }
+    });
+
+    const skipped = runHookProcess(payload('conv-empty-profiles'), dataDir);
+    assert.equal(skipped.status, 0, skipped.stderr);
+    assert.equal(skipped.stdout, '{"decision":"allow"}\n');
+    assert.equal(existsSync(claimPath), false);
+
+    writeExternalEnabledSettings(dataDir);
+    const recorded = runHookProcess(payload('conv-enabled-profiles'), dataDir);
+    assert.equal(recorded.status, 0, recorded.stderr);
+    assert.equal(recorded.stdout, '{"decision":"allow"}\n');
+    const claims = JSON.parse(readFileSync(claimPath, 'utf8')).claims;
+    assert.equal(claims.length, 1);
+    assert.equal(claims[0].conversationId, 'conv-enabled-profiles');
+    const snapshot = readFileSync(claimPath, 'utf8');
+
+    writeFileSync(join(dataDir, 'settings.json'), JSON.stringify(emptySettings), 'utf8');
+    const ignored = runHookProcess(payload('conv-empty-again'), dataDir);
+    assert.equal(ignored.status, 0, ignored.stderr);
+    assert.equal(readFileSync(claimPath, 'utf8'), snapshot);
   } finally {
     tmp.clean();
   }
@@ -727,6 +793,7 @@ async function dispatchThroughTwoRuntimes(t, { execFileFn, fetchFn = fetch }) {
   t.after(() => tmp.clean());
   const dataDir = tmp.dir;
   const runtimeDir = join(dataDir, 'runtime');
+  writeExternalEnabledSettings(dataDir);
   const env = {
     ANTIGRAVITY_AGENTAPI_EXE: process.execPath,
     ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:41238'
@@ -893,6 +960,7 @@ test('Sidecar /external-worker/wake security: rejects bad bearer, unknown batch,
   const dataDir = join(tmp.dir, 'data');
   const runtimeDir = join(dataDir, 'runtime');
   mkdirSync(runtimeDir, { recursive: true });
+  writeExternalEnabledSettings(dataDir);
 
   const sidecarEnv = {
     ANTIGRAVITY_AGENTAPI_EXE: '/mock/bin/antigravity',
@@ -1044,6 +1112,7 @@ test('reconcileDeadWorkerBatches records a dead host as stale and fires exactly 
   t.after(() => tmp.clean());
   const dataDir = join(tmp.dir, 'data');
   mkdirSync(dataDir, { recursive: true });
+  writeExternalEnabledSettings(dataDir);
 
   const deadPid = 999_993;
   const sessionId = 'ext_dead_host';
@@ -1139,6 +1208,7 @@ test('reconcileDeadWorkerBatches skips live and unverifiable hosts', async t => 
   t.after(() => tmp.clean());
   const dataDir = join(tmp.dir, 'data');
   mkdirSync(dataDir, { recursive: true });
+  writeExternalEnabledSettings(dataDir);
 
   const liveSessionId = 'ext_live_host';
   writeLiveStatusFixture(dataDir, liveSessionId, {
@@ -1263,6 +1333,7 @@ test('reconcileDeadWorkerBatches does not treat a newer run as the pinned batch 
   t.after(clean);
   const dataDir = join(root, 'data');
   mkdirSync(dataDir, { recursive: true });
+  writeExternalEnabledSettings(dataDir);
   const sessionId = 'ext_reused';
   writeLiveStatusFixture(dataDir, sessionId, { sessionId, runId: 'run_new', status: 'completed' });
   createOrUpdateBatch({
@@ -1289,6 +1360,7 @@ test('reconcileDeadWorkerBatches does not treat a newer run as the pinned batch 
 test('watchdog skips a replacement run and retries only a wake that could not start', async t => {
   const { dir: dataDir, clean } = makeTempDir();
   t.after(clean);
+  writeExternalEnabledSettings(dataDir);
   const sessionId = 'ext_replace';
   const first = { sessionId, runId: 'run_first', pid: 123, status: 'running' };
   const second = { ...first, runId: 'run_second', pid: process.pid };
@@ -1391,10 +1463,11 @@ test('batch member results and dispatch claims preserve the stale status', t => 
 test('the Sidecar watchdog wires a non-blocking 15s dead-worker batch sweep that stops on shutdown', () => {
   const mainSrc = readFileSync(new URL('../sidecars/inspector/main.mjs', import.meta.url), 'utf8');
   assert.match(mainSrc, /import \{ handleSidecarExternalWake, isAgentApiWakeAvailable, reconcileDeadWorkerBatches \} from '\.\.\/\.\.\/lib\/external-wakeup\.mjs';/);
+  assert.match(mainSrc, /import \{ createSettingsStore, DEFAULT_SETTINGS, isExternalSubagentsEffectivelyEnabled \} from '\.\.\/\.\.\/lib\/settings\.mjs';/);
   assert.match(mainSrc, /let reconcilingBatches = false;/);
   assert.match(mainSrc, /deadWorkerReconcileTimer = remoteSsh \? null : setInterval\(\(\) => \{[\s\S]*?\}, 15_000\);/);
   assert.match(mainSrc, /if \(shuttingDown \|\| reconcilingBatches\) return;/);
-  assert.match(mainSrc, /current\.enabled === false \|\| current\.externalSubagents !== true/);
+  assert.match(mainSrc, /if \(!isExternalSubagentsEffectivelyEnabled\(current\)\) return;/);
   assert.match(mainSrc, /canContinue: \(\) => !shuttingDown/);
   assert.match(mainSrc, /reconcileDeadWorkerBatches\(\{[\s\S]*?dataDir: paths\.data/);
   // The watchdog must never hold the process open or crash the Sidecar.
@@ -1403,6 +1476,80 @@ test('the Sidecar watchdog wires a non-blocking 15s dead-worker batch sweep that
   assert.match(mainSrc, /if \(deadWorkerReconcileTimer\) clearInterval\(deadWorkerReconcileTimer\);/);
   // Shutdown stops the watchdog before draining so no batch is touched mid-flush.
   assert.match(mainSrc, /const stopWithFlush = async opts => \{[\s\S]*?shuttingDown = true;[\s\S]*?stopWatchdog\(\);/);
+});
+
+test('reconcile and Sidecar wake refuse to dispatch when external profiles are empty', async t => {
+  const tmp = makeTempDir('agy-wakeup-effective-disabled-');
+  t.after(() => tmp.clean());
+  const dataDir = join(tmp.dir, 'data');
+  mkdirSync(dataDir, { recursive: true });
+  writeFileSync(join(dataDir, 'settings.json'), JSON.stringify({
+    enabled: true,
+    externalSubagents: true,
+    externalProfiles: [],
+    externalDefaultProfileId: '',
+    externalAllowProfileSwitch: false
+  }), 'utf8');
+  const env = { ANTIGRAVITY_AGENTAPI_EXE: process.execPath, ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:41510' };
+  const sends = [];
+  const execFileFn = async (_exe, args) => {
+    sends.push(args);
+    return { stdout: '', stderr: '' };
+  };
+
+  const reconcileBatch = createOrUpdateBatch({
+    dataDir,
+    batchId: 'batch_empty_profiles_reconcile',
+    members: [{ sessionId: 'ext_empty_reconcile', runId: 'run_empty_reconcile' }],
+    ownerConversationId: 'conv-empty-reconcile',
+    ownerVerified: true,
+    notifyOnComplete: true
+  });
+  const skipped = await reconcileDeadWorkerBatches({ dataDir, env, execFileFn, isPidAlive: () => false });
+  assert.equal(skipped.skipped, true);
+  assert.equal(skipped.reason, 'external-disabled');
+  assert.deepEqual(skipped.dispatchedBatchIds, []);
+  assert.equal(readBatch({ dataDir, batchId: reconcileBatch.batchId }).state, 'armed');
+  assert.equal(sends.length, 0);
+
+  const wakeBatch = createOrUpdateBatch({
+    dataDir,
+    batchId: 'batch_empty_profiles_wake',
+    members: [{ sessionId: 'ext_empty_wake', runId: 'run_empty_wake' }],
+    ownerConversationId: 'conv-empty-wake',
+    ownerVerified: true,
+    notifyOnComplete: true
+  });
+  const evaluated = evaluateBatchWakeup({
+    dataDir,
+    batchId: wakeBatch.batchId,
+    memberStatuses: { ext_empty_wake: { status: 'completed', runId: 'run_empty_wake' } }
+  });
+  assert.equal(evaluated.shouldDispatch, true);
+  const blocked = await handleSidecarExternalWake({
+    dataDir,
+    batchId: wakeBatch.batchId,
+    generation: evaluated.generation,
+    wakeToken: evaluated.wakeToken,
+    env,
+    execFileFn
+  });
+  assert.equal(blocked.status, 503);
+  assert.equal(blocked.code, 'external-disabled');
+  assert.equal(readBatch({ dataDir, batchId: wakeBatch.batchId }).state, 'dispatching');
+  assert.equal(sends.length, 0);
+
+  writeExternalEnabledSettings(dataDir);
+  const allowed = await handleSidecarExternalWake({
+    dataDir,
+    batchId: wakeBatch.batchId,
+    generation: evaluated.generation,
+    wakeToken: evaluated.wakeToken,
+    env,
+    execFileFn
+  });
+  assert.equal(allowed.ok, true);
+  assert.equal(sends.length, 1);
 });
 
 test('Graceful fallback note when push wakeup cannot be armed and local agentapi fallback when Sidecar is absent', async t => {
@@ -1674,6 +1821,7 @@ test('Reconcile wake payload includes the error for a failed dead worker', async
   t.after(() => tmp.clean());
   const dataDir = join(tmp.dir, 'data');
   mkdirSync(dataDir, { recursive: true });
+  writeExternalEnabledSettings(dataDir);
   const deadPid = 999_994;
   const sessionId = 'ext_failed_dead';
   writeLiveStatusFixture(dataDir, sessionId, {

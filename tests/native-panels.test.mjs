@@ -71,6 +71,7 @@ function createSettingsUi(optionOverrides = {}, envOverrides = {}) {
     mT: 'select-menu',
     nT: 'select-item'
   });
+  vm.runInContext(readFileSync(new URL('../lib/native-external-effective.js', import.meta.url), 'utf8'), context);
   vm.runInContext(readFileSync(new URL('../lib/native-panels.js', import.meta.url), 'utf8'), context);
   const defaults = { ...DEFAULT_SETTINGS };
   const currentOpts = { ...DEFAULT_SETTINGS, enabled: true, language: 'zh-CN', ...optionOverrides };

@@ -42,6 +42,7 @@ test('Issue #138: repository sidecars/inspector/sidecar.json stays untouched wit
 test('collectPackage includes non-VBS Windows relaunch/launcher runtime files, custom-css-themes module, and zero .vbs scripts', () => {
   const paths = new Set(bundle.files.map(f => f.path));
   assert.equal(paths.has('lib/custom-css-themes.mjs'), true);
+  assert.equal(paths.has('lib/native-external-effective.js'), true);
   assert.equal(paths.has('lib/relaunch-worker.mjs'), true);
   assert.equal(paths.has('scripts/relaunch-worker.mjs'), true);
   assert.equal(paths.has('scripts/relaunch-antigravity.cmd'), true);
@@ -715,7 +716,7 @@ test('legacy optional hooks.json restore adds a managed cache-guard group when m
       const nodePath = process.execPath;
       const quote = value => process.platform === 'win32' ? `"${value}"` : `'${value.replaceAll("'", "'\\''")}'`;
       assert.equal(guard.PreInvocation?.[0]?.command, `${quote(nodePath)} ${quote(scriptPath)} PreInvocation`);
-      assert.equal(guard.PreToolUse?.[0]?.matcher, '^(run_command|(.*[_:/. -])?run_command|call_mcp_tool|mcp_tool)$');
+      assert.equal(guard.PreToolUse?.[0]?.matcher, '^(run_command|(.*[_:/. -])?run_command|(.*[_:/. -])?call_mcp_tool|(.*[_:/. -])?mcp_tool)$');
       assert.equal(guard.PreToolUse?.[0]?.hooks?.[0]?.command, `${quote(nodePath)} ${quote(scriptPath)} PreToolUse`);
       assert.equal(restored['agy-powertools/external-wakeup']?.enabled, true);
       const migrated = JSON.parse(readFileSync(receiptPath, 'utf8'));
@@ -728,10 +729,18 @@ test('legacy optional hooks.json restore adds a managed cache-guard group when m
 test('cache-guard PreToolUse matcher matches every tool form handled by the hook script', () => {
   const hooks = JSON.parse(readFileSync(join(repoRoot, 'hooks.json'), 'utf8'));
   const matcher = new RegExp(`^(?:${hooks['agy-powertools/cache-guard'].PreToolUse[0].matcher})$`);
-  for (const name of ['run_command', 'default__run_command', 'mcp__agy-powertools__run_command', 'tool.run_command', 'call_mcp_tool', 'mcp_tool']) {
+  for (const name of [
+    'run_command', 'default__run_command', 'mcp__agy-powertools__run_command', 'tool.run_command',
+    'agy/run_command', 'host:run_command', 'tool run_command', 'tool-run_command',
+    'call_mcp_tool', 'mcp_tool', 'tool/call_mcp_tool', 'host:mcp_tool', 'ns/call_mcp_tool',
+    'default__mcp_tool', 'mcp__x__mcp_tool', 'tool mcp_tool', 'tool-mcp_tool', 'mcp.call_mcp_tool'
+  ]) {
     assert.match(name, matcher, name);
   }
-  for (const name of ['agent_run', 'run_command_backup', 'other_tool']) {
+  for (const name of [
+    'agent_run', 'run_command_backup', 'other_tool', 'xcallmcp_tool', 'call_mcp_tool_backup',
+    'xmcp_tool', 'mcp_tool2'
+  ]) {
     assert.doesNotMatch(name, matcher, name);
   }
 });
@@ -834,7 +843,7 @@ test('cache-guard hooks are rewritten and self-healed with empty PATH, Electron 
       let guards = readGuards();
       assert.equal(guards.preInvocation, expectedGuard(scenario.installExe, 'PreInvocation'));
       assert.equal(guards.preToolUse, expectedGuard(scenario.installExe, 'PreToolUse'));
-      assert.equal(guards.matcher, '^(run_command|(.*[_:/. -])?run_command|call_mcp_tool|mcp_tool)$');
+      assert.equal(guards.matcher, '^(run_command|(.*[_:/. -])?run_command|(.*[_:/. -])?call_mcp_tool|(.*[_:/. -])?mcp_tool)$');
       assert.equal(guards.external, scenario.command(scenario.installExe, workerScript, ''));
       assertReceiptHash();
       assert.deepEqual(scenario.repair(s), { repaired: false, reason: 'already-valid' });

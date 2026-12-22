@@ -11,7 +11,11 @@ import { findComposerPasteTarget } from '../lib/native-composer-drop.mjs';
 import { createMotionController } from '../lib/native-motion.mjs';
 import { nativeSource, sendHostReply } from '../lib/native-host.mjs';
 
-const source = readFileSync(new URL('../lib/native-ui.js', import.meta.url), 'utf8');
+const externalEffectiveSource = readFileSync(new URL('../lib/native-external-effective.js', import.meta.url), 'utf8');
+const withExternalEffective = code => `${externalEffectiveSource}
+${code}`;
+
+const source = withExternalEffective(readFileSync(new URL('../lib/native-ui.js', import.meta.url), 'utf8'));
 
 function page(ready = false) {
   const callbacks = new Map();
@@ -1708,7 +1712,7 @@ test('userBubbleStrength updates CSS variables and readable foreground contrast,
   assert.equal(findTooltipOnly(renderedCompletions.at(-1)), true);
 
   // Verify Issue #25 CSS prevents OverviewQuota wrapping
-  const panelsSrc = readFileSync(new URL('../lib/native-panels.js', import.meta.url), 'utf8');
+  const panelsSrc = withExternalEffective(readFileSync(new URL('../lib/native-panels.js', import.meta.url), 'utf8'));
   assert.ok(panelsSrc.includes('grid-auto-columns:72px'));
   assert.ok(panelsSrc.includes('width:72px;height:21px;padding:0 6px;border-radius:6px;font-size:11px;white-space:nowrap'));
 
@@ -2312,8 +2316,8 @@ test('theme-adaptive delegated tooltip lazily mounts, adapts to light/dark CSS, 
 });
 
 test('native-panels and native-ui replace raw HTML/SVG title tooltips with theme-adaptive data-pt-tip attributes', () => {
-  const panelsSrc = readFileSync(new URL('../lib/native-panels.js', import.meta.url), 'utf8');
-  const uiSrc = readFileSync(new URL('../lib/native-ui.js', import.meta.url), 'utf8');
+  const panelsSrc = withExternalEffective(readFileSync(new URL('../lib/native-panels.js', import.meta.url), 'utf8'));
+  const uiSrc = withExternalEffective(readFileSync(new URL('../lib/native-ui.js', import.meta.url), 'utf8'));
   assert.equal(panelsSrc.includes("h('title'"), false);
   assert.match(panelsSrc, /pt-trail-node'[^\n]*'data-pt-tip':call\.detail\|\|call\.label,'data-pt-tip-mono':call\.detail\?'true':undefined,'data-pt-tip-place':'left'/);
   assert.match(panelsSrc, /pt-donut-segment[^\n]*'data-pt-tip':segTip,'aria-label':segTip/);
@@ -2652,7 +2656,7 @@ test('auto-switch waits for background running tabs and interactive banner suppo
 });
 
 test('native-ui auto-switch resets switchingInProgress when relaunching is false without manualRestartRequired and preserves depletedGroupKey on deferral', async () => {
-  const source = readFileSync(new URL('../lib/native-ui.js', import.meta.url), 'utf8');
+  const source = withExternalEffective(readFileSync(new URL('../lib/native-ui.js', import.meta.url), 'utf8'));
   const intervals = [];
   const candidateGroupKeys = [];
   const switchedCalls = [];
@@ -3379,7 +3383,7 @@ test('auto-check update banner shows one-click update/dismiss and optional autoI
 });
 
 test('native-ui retries applyOptions after transient boot failure and re-applies adapter options on remote settingsChanged (Issue #66)', async () => {
-  const source = readFileSync(new URL('../lib/native-ui.js', import.meta.url), 'utf8');
+  const source = withExternalEffective(readFileSync(new URL('../lib/native-ui.js', import.meta.url), 'utf8'));
   const intervals = [];
   let failSetEnabledCount = 3; // Fail initial boot applyOptions + mount() refresh + queued startup refresh
   const applied = { enabled: null, stageUpdates: null, efficientIO: null, contextLimit: null, sidebarProjectLimit: null };
@@ -3487,7 +3491,7 @@ test('native-ui retries applyOptions after transient boot failure and re-applies
 });
 
 test('management Page scrolls within its tab viewport, keeps its header fixed, and resets scroll on tab switch', () => {
-  const panelsCode = readFileSync(new URL('../lib/native-panels.js', import.meta.url), 'utf8');
+  const panelsCode = withExternalEffective(readFileSync(new URL('../lib/native-panels.js', import.meta.url), 'utf8'));
   const styles = [];
   const states = [];
   const refs = [];
@@ -4234,7 +4238,7 @@ test('Issue #88: exportSettings/importSettings handle downloads, size guards, cr
   p.context.__agyPowertools.dispose();
 
   // Part B: native-panels Settings renders export/import controls and inline feedback without middle dots
-  const panelsCode = readFileSync(new URL('../lib/native-panels.js', import.meta.url), 'utf8');
+  const panelsCode = withExternalEffective(readFileSync(new URL('../lib/native-panels.js', import.meta.url), 'utf8'));
   const states = [];
   const refs = [];
   let stateIdx = 0, refIdx = 0;
@@ -4604,7 +4608,7 @@ test('import validation error codes localize across zh-TW, en, fr, and ja withou
   ];
   const simplifiedOnly = /[万与个为义于产仅从仓们价优会传体余侧关内写准减凑凭击划则刚创删务动区协单占却历压参发变号后听启周响唤围图圆场声处备头夹实审对导将尝尽层带帮并广库应开异强归当录径忆态总战执扩扬抢护报担拦择挂换据数断无旧时昵显暂机权条来栏树样档检汇没洁浅测浏滚满点热状独环现电监盘码确碍离积称稳筛签简类紧级线组细织终结给络绝统继续缓编缩网联脑范营补装观规视览触计订认让议记许设访证识诊试话询该详语误说请读调败账费资转轮软载较辅辑输边过运这进远违连迟适选遥邮采钟钥钮链销错键长闭问闲间阅队阶际险随隐静页顶项顺顿预频题额风馈驻验骤麦标彻]/;
   const i18nSrc = readFileSync(new URL('../lib/native-i18n.js', import.meta.url), 'utf8');
-  const panelsSrc = readFileSync(new URL('../lib/native-panels.js', import.meta.url), 'utf8');
+  const panelsSrc = withExternalEffective(readFileSync(new URL('../lib/native-panels.js', import.meta.url), 'utf8'));
 
   for (const lang of ['zh-TW', 'en', 'fr', 'ja']) {
     // A. Test native-ui importSettings localization with simulated Simplified Chinese host error + errorCode
@@ -5158,7 +5162,7 @@ test('accounts.syncActive switchMismatch surfaces a clear error toast without mi
 });
 
 test('About panel surfaces update.install error message when request rejects (Issue #96)', async () => {
-  const panelsSrc = readFileSync(new URL('../lib/native-panels.js', import.meta.url), 'utf8');
+  const panelsSrc = withExternalEffective(readFileSync(new URL('../lib/native-panels.js', import.meta.url), 'utf8'));
   const head = { append() {} };
   const states = [];
   let idx = 0;
@@ -5752,7 +5756,7 @@ test('PR #102 & macOS direct-launch RPCs: native-host guards quota attribution a
 });
 
 test('Settings macDirectLauncher row renders only on macOS, toggles Create vs Reveal+Delete, copies CLI, handles errors, and has zero middle dots', async () => {
-  const panelsSrc = readFileSync(new URL('../lib/native-panels.js', import.meta.url), 'utf8');
+  const panelsSrc = withExternalEffective(readFileSync(new URL('../lib/native-panels.js', import.meta.url), 'utf8'));
   const i18nSrc = readFileSync(new URL('../lib/native-i18n.js', import.meta.url), 'utf8');
   const expand = node => {
     if (!node || typeof node !== 'object') return node;
@@ -6193,7 +6197,7 @@ test('duration carries >= 1h, tokens carry >= 1e9 to B and format zh 万/亿/萬
 });
 
 test('QuickPopover tracks available width and preserves its content and width during dismissal', () => {
-  const panelsCode = readFileSync(new URL('../lib/native-panels.js', import.meta.url), 'utf8');
+  const panelsCode = withExternalEffective(readFileSync(new URL('../lib/native-panels.js', import.meta.url), 'utf8'));
   const styles = [];
   const states = [];
   const effects = [];
@@ -7336,7 +7340,7 @@ test('Issue #114: pinOverview keeps Overview docked in narrow windows, mounts in
 });
 
 test('Issue #114: Settings panel places pinOverview below keepOverviewOpen under Sidebar & layout with bilingual search', () => {
-  const panelsCode = readFileSync(new URL('../lib/native-panels.js', import.meta.url), 'utf8');
+  const panelsCode = withExternalEffective(readFileSync(new URL('../lib/native-panels.js', import.meta.url), 'utf8'));
   const hookStore = new Map();
   let curHooks = [];
   let stateIdx = 0;
@@ -7941,7 +7945,7 @@ test('mountBetaAi scopes isTurnRunning to the current conversation so background
 });
 
 test('Settings Advanced 6th category tab renders inline Beta tags, dropdowns, custom provider modal, unified model assignment, and bilingual search with zero middle dots', async () => {
-  const panelsCode = readFileSync(new URL('../lib/native-panels.js', import.meta.url), 'utf8');
+  const panelsCode = withExternalEffective(readFileSync(new URL('../lib/native-panels.js', import.meta.url), 'utf8'));
   const i18nCode = readFileSync(new URL('../lib/native-i18n.js', import.meta.url), 'utf8');
   const hookStore = new Map();
   let curHooks = [];
@@ -8313,7 +8317,7 @@ test('Settings Advanced 6th category tab renders inline Beta tags, dropdowns, cu
 test('MultiDeviceSyncSection skips loadSyncStatus while disabled, loads on demand when enabled, runs sync, and Overview/EventTable filter by device', async t => {
   const i18nSrc = readFileSync('lib/native-i18n.js', 'utf8');
   const dashboardSrc = readFileSync('lib/dashboard.mjs', 'utf8').replaceAll('export function', 'function');
-  const panelsSrc = readFileSync('lib/native-panels.js', 'utf8');
+  const panelsSrc = withExternalEffective(readFileSync('lib/native-panels.js', 'utf8'));
 
   const findByTestId = (node, tid) => {
     if (!node || typeof node !== 'object') return null;
@@ -10412,7 +10416,7 @@ test('docked aux pane split mounts inside aux-pane-split, respects width persist
 });
 
 test('native aux-pane tab integration mounts tab pill in native tab bar, switches cleanly with native tabs, and auto-closes on main conversation switch', async () => {
-  const source = readFileSync(new URL('../lib/native-ui.js', import.meta.url), 'utf8');
+  const source = withExternalEffective(readFileSync(new URL('../lib/native-ui.js', import.meta.url), 'utf8'));
   const p = page(true);
   p.context.location.pathname = '/c/conv-tab-a';
   p.context.innerWidth = 1440;
@@ -11818,7 +11822,7 @@ test('Requests table formats timestamps as 19-char YYYY-MM-DD HH:mm:ss across lo
     Uy: props => ({ type: 'button', props, children: props.children || [] }),
     dq: props => ({ type: 'icon', props, children: [] })
   });
-  vm.runInContext(readFileSync('lib/native-panels.js', 'utf8'), ctx);
+  vm.runInContext(withExternalEffective(readFileSync('lib/native-panels.js', 'utf8')), ctx);
 
   const expand = node => !node || typeof node !== 'object' ? node : Array.isArray(node) ? node.map(expand) : typeof node.type === 'function' ? expand(node.type({ ...(node.props || {}), children: node.children })) : { ...node, children: Array.isArray(node.children) ? node.children.map(expand) : node.children };
   const findByTestId = (node, id) => !node || typeof node !== 'object' ? null : Array.isArray(node) ? node.reduce((hit, n) => hit || findByTestId(n, id), null) : node.props?.['data-testid'] === id ? node : findByTestId(node.children, id);
@@ -11845,7 +11849,7 @@ test('Requests table formats timestamps as 19-char YYYY-MM-DD HH:mm:ss across lo
 });
 
 test('SubagentWorkspaceView user prompt bubble uses crisp self-contained rounded border with parent containment and breathing room (no corner clipping)', () => {
-  const panelsSrc = readFileSync('lib/native-panels.js', 'utf8');
+  const panelsSrc = withExternalEffective(readFileSync('lib/native-panels.js', 'utf8'));
 
   // 1. Scroll host, column, turn, and bubble row prevent horizontal overflow and provide edge breathing room in docked & fullscreen modes
   assert.match(panelsSrc, /\.pt-subws-scroll\{[^}]*overflow-y:auto;overflow-x:hidden;[^}]*box-sizing:border-box/);
@@ -11882,7 +11886,7 @@ test('SubagentWorkspaceView user prompt bubble uses crisp self-contained rounded
 });
 
 test('SubagentWorkspaceView selection quote renders clamped floating pill, attaches/removes composer chips, serializes blockquotes on send, and clears on session switch', async () => {
-  const panelsSrc = readFileSync('lib/native-panels.js', 'utf8');
+  const panelsSrc = withExternalEffective(readFileSync('lib/native-panels.js', 'utf8'));
   assert.match(panelsSrc, /\.pt-subws-page\{[^}]*position:relative;/);
   assert.match(panelsSrc, /\.pt-subws-quote-pop\{[^}]*position:absolute;[^}]*border-radius:9999px/);
   assert.match(panelsSrc, /\.pt-subws-quote-chip-text\{[^}]*overflow:hidden;text-overflow:ellipsis;white-space:nowrap/);
@@ -12271,7 +12275,7 @@ test('SubagentWorkspaceView selection quote renders clamped floating pill, attac
 });
 
 test('QuickPopover and Page Settings panels prevent flex-shrink clipping on direct children', () => {
-  const panelsSrc = readFileSync('lib/native-panels.js', 'utf8');
+  const panelsSrc = withExternalEffective(readFileSync('lib/native-panels.js', 'utf8'));
   // Unconditional .pt-settings-panel>* flex:none ensures TP cards inside QuickPopover (.pt-qp) never shrink-clip bottom rows
   assert.match(panelsSrc, /(?:^|\n)\s*\.pt-settings-panel>\*\{box-sizing:border-box;flex:none;width:100%\}/);
   assert.match(panelsSrc, /\.pt-page \.pt-settings-panel>\*\{max-width:var\(--pt-page-width\);margin-inline:auto\}/);
@@ -12281,8 +12285,8 @@ test('QuickPopover and Page Settings panels prevent flex-shrink clipping on dire
 });
 
 test('Issue #205: progressOrb sub-toggle nests under Task Progress in Settings and cleanly unmounts ProgressOrb canvas/rAF with zero layout gap when off', () => {
-  const panelsSrc = readFileSync('lib/native-panels.js', 'utf8');
-  const uiSrc = readFileSync('lib/native-ui.js', 'utf8');
+  const panelsSrc = withExternalEffective(readFileSync('lib/native-panels.js', 'utf8'));
+  const uiSrc = withExternalEffective(readFileSync('lib/native-ui.js', 'utf8'));
   assert.match(uiSrc, /progress:\s*true,\s*progressOrb:\s*true/);
   assert.match(panelsSrc, /\.pt-progress-header\[data-no-orb=true\]\{gap:8px\}/);
 
@@ -12472,7 +12476,7 @@ test('Issue #205: progressOrb sub-toggle nests under Task Progress in Settings a
 });
 
 test('Issue #215 & PR #162: ProgressOrb keeps animating under prefers-reduced-motion:reduce while pausing on blur/hidden and stopping cleanly on unmount', () => {
-  const panelsSrc = readFileSync('lib/native-panels.js', 'utf8');
+  const panelsSrc = withExternalEffective(readFileSync('lib/native-panels.js', 'utf8'));
   const docListeners = new Map();
   const winListeners = new Map();
   const addTo = (map, type, fn) => { if (!map.has(type)) map.set(type, new Set()); map.get(type).add(fn); };
@@ -13221,7 +13225,7 @@ test('PR #164 Office Preview lazy-loads only when enabled, guards in-flight ensu
 });
 
 test('Overview model statistics table displays Avg TTFT column after Cost with buffered-tail filtering, en/zh-CN headers, and dash for missing samples', () => {
-  const panelsSrc = readFileSync(new URL('../lib/native-panels.js', import.meta.url), 'utf8');
+  const panelsSrc = withExternalEffective(readFileSync(new URL('../lib/native-panels.js', import.meta.url), 'utf8'));
   const dashboardSrc = readFileSync(new URL('../lib/dashboard.mjs', import.meta.url), 'utf8').replace(/\bexport\s+/g, '');
   const i18nSrc = readFileSync(new URL('../lib/native-i18n.js', import.meta.url), 'utf8');
   const now = Date.now();
@@ -18157,7 +18161,7 @@ test('Overview renders the Codex row only with both options and keeps the collap
     setTimeout: () => 1, clearTimeout() {}, dq: 'icon',
     __agyAccounts: { formatResetCountdown: () => 'Resets in 1h' }
   });
-  vm.runInContext(readFileSync(new URL('../lib/native-panels.js', import.meta.url), 'utf8'), ctx);
+  vm.runInContext(withExternalEffective(readFileSync(new URL('../lib/native-panels.js', import.meta.url), 'utf8')), ctx);
   const panels = ctx.__agyPanels({
     options: () => options, account: () => ({ groups }), codexQuota: () => quota,
     refreshCodexQuota: () => { refreshes++; }, t: s => s
