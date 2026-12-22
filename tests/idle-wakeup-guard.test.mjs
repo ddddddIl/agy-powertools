@@ -260,6 +260,37 @@ test('rejects unreadable or malformed transcript tails and preserves unknown sta
   assert.equal(inspect(malformed), false);
 });
 
+test('rejects missing or malformed step indexes and non-idle system traffic after the planner', () => {
+  for (const steps of [
+    [user, planner, { ...idle, step_index: undefined }],
+    [user, planner, { ...idle, step_index: null }],
+    [user, planner, { ...idle, step_index: 'abc' }],
+    [user, planner, { ...idle, step_index: -1 }],
+    [user, { ...planner, step_index: undefined }, idle],
+    [user, planner, {
+      type: 'SYSTEM_MESSAGE',
+      source: 'SYSTEM',
+      step_index: 2,
+      content: `${header}Server restarted`,
+      created_at: '2026-12-05T06:39:40Z'
+    }],
+    [user, planner, { ...idle, source: 'TOOL' }],
+    [user, planner, { ...idle, type: 'PLANNER_RESPONSE' }],
+    [user, planner, { ...idle, source: 'SYSTEM', step_index: 2, content: `${wire}\n${done.content}` }]
+  ]) {
+    assert.equal(inspect(steps), false);
+  }
+  const checked = recheckTranscriptAfterFlushGap(
+    [user, planner, { ...idle, step_index: undefined }],
+    3,
+    () => [user, planner, { ...idle, step_index: undefined }],
+    () => {},
+    { delays: [] }
+  );
+  assert.equal(checked.matched, false);
+  assert.equal(matchesIdleWakeupAtEntry(checked, 3, '/tmp/conv/.system_generated/logs/transcript.jsonl', 'conv'), false);
+});
+
 test('tail reader expands past small entry windows until the trailing planner response is found', t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-idle-tail-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));

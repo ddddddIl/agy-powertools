@@ -3,7 +3,8 @@ import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { normalizeSettings } from '../lib/settings.mjs';
+import { atomicWriteJson } from '../lib/atomic-fs.mjs';
+import { detectSystemLanguage, normalizeSettings } from '../lib/settings.mjs';
 import {
   DEFAULT_FLUSH_GAP_DELAYS,
   matchesIdleWakeupAtEntry,
@@ -12,7 +13,31 @@ import {
 } from '../lib/idle-wakeup-guard.mjs';
 
 const DAEMON_ARG_KEYS = ['IsDaemon', 'isDaemon', 'run_in_background', 'runInBackground'];
+const DAEMON_AUTO_PROMOTE_MIN_SEC = 1;
+const DAEMON_AUTO_PROMOTE_MAX_SEC = 86400;
+const STDIN_TIMEOUT_MS = 1200;
+const DEFAULT_NOTIFY_COOLDOWN_MS = 60000;
+const MAX_NOTIFY_RECORDS = 128;
+const SUPPORTED_LANGUAGES = Object.freeze([
+  'zh-CN', 'zh-TW', 'en', 'fr', 'ja', 'ko', 'de', 'es', 'ru', 'vi', 'pt-BR', 'tr', 'th'
+]);
+const IDLE_WAKEUP_NOTIFY_BODIES = Object.freeze({
+  'zh-CN': '已拦截后台空闲唤醒',
+  'zh-TW': '已攔截背景閒置喚醒',
+  en: 'Blocked an idle background wake-up',
+  fr: 'Réveil en arrière-plan pendant l’inactivité bloqué',
+  ja: 'バックグラウンドのアイドル復帰をブロックしました',
+  ko: '백그라운드 유휴 깨우기를 차단했습니다',
+  de: 'Leerlauf-Aufwecken im Hintergrund blockiert',
+  es: 'Se bloqueó una activación en segundo plano por inactividad',
+  ru: 'Фоновое пробуждение после простоя заблокировано',
+  vi: 'Đã chặn đánh thức chạy nền khi không hoạt động',
+  'pt-BR': 'Ativação em segundo plano por inatividade bloqueada',
+  tr: 'Arka planda boşta uyandırma engellendi',
+  th: 'บล็อกการปลุกทำงานเบื้องหลังขณะไม่ได้ใช้งานแล้ว'
+});
 const DEFAULT_GUARD_SETTINGS = Object.freeze({
+  enabled: true,
   idleWakeupGuard: 'block',
   idleWakeupNotify: false,
   daemonAutoPromote: true,
@@ -74,9 +99,52 @@ function normalizeBoolean(raw, fallback) {
   return fallback;
 }
 
+function normalizeEnabled(raw) {
+  if (raw === false) return false;
+  if (typeof raw === 'string') {
+    const value = raw.trim().toLowerCase();
+    if (['false', '0', 'no', 'off'].includes(value)) return false;
+  }
+  return true;
+}
+
+function normalizeLanguage(raw, env = process.env) {
+  if (typeof raw === 'string' && raw.trim()) {
+    const tag = raw.trim().replaceAll('_', '-').toLowerCase();
+    if (/^zh(?:-|$)/.test(tag)) return /^zh-(?:hant|tw|hk|mo)(?:-|$)/.test(tag) ? 'zh-TW' : 'zh-CN';
+    if (tag === 'pt' || tag.startsWith('pt-')) return 'pt-BR';
+    const base = tag.split('-')[0];
+    const matched = SUPPORTED_LANGUAGES.find(code => code.toLowerCase() === tag || code.toLowerCase() === base);
+    return matched || 'en';
+  }
+  return detectSystemLanguage({ env });
+}
+
+function normalizeDaemonAutoPromoteMinTimeoutSec(raw) {
+  const fallback = DEFAULT_GUARD_SETTINGS.daemonAutoPromoteMinTimeoutSec;
+  if (raw === undefined || raw === null || raw === '' || typeof raw === 'boolean') return fallback;
+  const value = typeof raw === 'number'
+    ? raw
+    : (typeof raw === 'string' && raw.trim() !== '' ? Number(raw) : Number.NaN);
+  if (!Number.isInteger(value) || value < DAEMON_AUTO_PROMOTE_MIN_SEC || value > DAEMON_AUTO_PROMOTE_MAX_SEC) {
+    return fallback;
+  }
+  return value;
+}
+
 function normalizeGuardSettings(raw = {}, env = process.env) {
   const source = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
   const environment = env && typeof env === 'object' ? env : process.env;
+  let rawEnabled = source.enabled;
+  if (rawEnabled === undefined || rawEnabled === null || rawEnabled === '') {
+    rawEnabled = environment.AGY_POWERTOOLS_ENABLED;
+  }
+  const enabled = normalizeEnabled(rawEnabled);
+  let rawLanguage = source.language;
+  if (rawLanguage === undefined || rawLanguage === null || rawLanguage === '') {
+    rawLanguage = environment.AGY_POWERTOOLS_LANGUAGE;
+  }
+  const language = normalizeLanguage(rawLanguage, environment);
   let rawMode = source.idleWakeupGuard;
   if (rawMode === undefined || rawMode === null || rawMode === '') rawMode = environment.AGY_POWERTOOLS_IDLE_WAKEUP_GUARD;
   let idleWakeupGuard = DEFAULT_GUARD_SETTINGS.idleWakeupGuard;
@@ -98,14 +166,9 @@ function normalizeGuardSettings(raw = {}, env = process.env) {
   let rawThreshold = source.daemonAutoPromoteMinTimeoutSec;
   if (rawThreshold === undefined) rawThreshold = source.daemonAutoPromoteMinTimeoutSeconds;
   if (rawThreshold === undefined) rawThreshold = environment.AGY_POWERTOOLS_DAEMON_AUTO_PROMOTE_MIN_TIMEOUT_SEC;
-  let daemonAutoPromoteMinTimeoutSec = DEFAULT_GUARD_SETTINGS.daemonAutoPromoteMinTimeoutSec;
-  if (typeof rawThreshold === 'number' && Number.isFinite(rawThreshold)) {
-    daemonAutoPromoteMinTimeoutSec = rawThreshold;
-  } else if (typeof rawThreshold === 'string' && rawThreshold.trim() !== '' && Number.isFinite(Number(rawThreshold))) {
-    daemonAutoPromoteMinTimeoutSec = Number(rawThreshold);
-  }
+  const daemonAutoPromoteMinTimeoutSec = normalizeDaemonAutoPromoteMinTimeoutSec(rawThreshold);
 
-  return { idleWakeupGuard, idleWakeupNotify, daemonAutoPromote, daemonAutoPromoteMinTimeoutSec };
+  return { enabled, language, idleWakeupGuard, idleWakeupNotify, daemonAutoPromote, daemonAutoPromoteMinTimeoutSec };
 }
 
 function isPresentSetting(source, key) {
@@ -117,6 +180,8 @@ function isPresentSetting(source, key) {
 function validateFileSettings(raw) {
   const source = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
   const candidate = {};
+  if (isPresentSetting(source, 'enabled')) candidate.enabled = source.enabled;
+  if (isPresentSetting(source, 'language')) candidate.language = source.language;
   if (isPresentSetting(source, 'idleWakeupGuard')) candidate.idleWakeupGuard = source.idleWakeupGuard;
   if (isPresentSetting(source, 'idleWakeupNotify')) candidate.idleWakeupNotify = source.idleWakeupNotify;
   else if (isPresentSetting(source, 'idleWakeupDesktopNotify')) candidate.idleWakeupNotify = source.idleWakeupDesktopNotify;
@@ -135,6 +200,8 @@ function validateFileSettings(raw) {
 
 function readSettingsSync(options = {}) {
   const directKeys = [
+    'enabled',
+    'language',
     'idleWakeupGuard',
     'idleWakeupNotify',
     'idleWakeupDesktopNotify',
@@ -355,14 +422,15 @@ function estimateStepContextTokens(step) {
   return Math.round(cacheRead + cacheCreate);
 }
 
-async function recordIdleWakeupBlockedSafe(conversationId, savedTokens, ts, options = {}) {
+async function recordSessionState(kind, conversationId, info, options = {}) {
   try {
     const injected = options.cacheSessionState || options.sessionStateModule;
     const mod = injected || await import('../lib/cache-session-state.mjs');
-    if (!mod || typeof mod.recordIdleWakeupBlocked !== 'function') return;
+    const recorder = mod && mod[kind];
+    if (typeof recorder !== 'function') return;
     const statePath = options.sessionStatePath ||
       (typeof mod.defaultSessionStatePath === 'function' ? mod.defaultSessionStatePath() : undefined);
-    const result = mod.recordIdleWakeupBlocked(statePath, conversationId, { savedTokens, ts });
+    const result = recorder.call(mod, statePath, conversationId, info);
     if (result && typeof result.then === 'function') await result;
   } catch {}
 }
@@ -371,16 +439,88 @@ function sanitizeNotificationText(value) {
   return String(value ?? '').replace(/[\r\n]+/g, ' ').trim();
 }
 
-function notifyIdleWakeup(conversationId, options = {}) {
-  const title = 'agy-powertools';
-  const body = '已拦截后台空闲唤醒';
+function idleWakeupNotifyMessage(language) {
+  return {
+    title: 'agy-powertools',
+    body: IDLE_WAKEUP_NOTIFY_BODIES[language] ?? IDLE_WAKEUP_NOTIFY_BODIES.en
+  };
+}
+
+function resolveNotifyStatePath(options = {}) {
+  return options.notifyStatePath ||
+    options.notifyRecordPath ||
+    options.notifyPath ||
+    join(resolvePluginDataDir(options), 'idle-wakeup-notify.json');
+}
+
+function resolveNotifyNow(options = {}) {
+  const raw = options.now;
+  if (typeof raw === 'function') {
+    const value = Number(raw());
+    if (Number.isFinite(value)) return value;
+  }
+  if (typeof raw === 'number' && Number.isFinite(raw)) return raw;
+  if (typeof raw === 'string' && raw.trim() !== '' && Number.isFinite(Number(raw))) return Number(raw);
+  return Date.now();
+}
+
+function resolveNotifyCooldownMs(options = {}) {
+  const raw = options.cooldownMs ?? options.notifyCooldownMs ?? DEFAULT_NOTIFY_COOLDOWN_MS;
+  const value = Number(raw);
+  return Number.isFinite(value) && value >= 0 ? value : DEFAULT_NOTIFY_COOLDOWN_MS;
+}
+
+function readNotifyRecords(filePath) {
+  try {
+    const parsed = JSON.parse(readFileSync(filePath, 'utf8'));
+    const source = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed.conversations && typeof parsed.conversations === 'object' && !Array.isArray(parsed.conversations)
+        ? parsed.conversations
+        : parsed)
+      : {};
+    const records = {};
+    for (const [key, value] of Object.entries(source)) {
+      if (!key || key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
+      const ts = Number(value);
+      if (Number.isFinite(ts)) records[key] = ts;
+    }
+    return records;
+  } catch {
+    return {};
+  }
+}
+
+function writeNotifyRecords(filePath, records, now) {
+  try {
+    const entries = Object.entries(records)
+      .filter(([, ts]) => Number.isFinite(ts))
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, MAX_NOTIFY_RECORDS);
+    atomicWriteJson(filePath, {
+      version: 1,
+      updatedAt: now,
+      conversations: Object.fromEntries(entries)
+    });
+  } catch {}
+}
+
+function notifyIdleWakeup(conversationId, language, options = {}) {
+  const now = resolveNotifyNow(options);
+  const cooldownMs = resolveNotifyCooldownMs(options);
+  const statePath = resolveNotifyStatePath(options);
+  const records = readNotifyRecords(statePath);
+  const last = records[conversationId];
+  if (cooldownMs > 0 && Number.isFinite(last) && now >= last && now - last < cooldownMs) return false;
+  records[conversationId] = now;
+  writeNotifyRecords(statePath, records, now);
+  const { title, body } = idleWakeupNotifyMessage(language);
   const payload = { title, body, conversationId };
   if (typeof options.notify === 'function') {
     try {
       const result = options.notify(payload);
       if (result && typeof result.catch === 'function') result.catch(() => {});
     } catch {}
-    return;
+    return true;
   }
   try {
     const platform = options.platform || process.platform;
@@ -406,6 +546,7 @@ function notifyIdleWakeup(conversationId, options = {}) {
     if (child && typeof child.on === 'function') child.on('error', () => {});
     if (child && typeof child.unref === 'function') child.unref();
   } catch {}
+  return true;
 }
 
 function resolveTimestamp(options = {}) {
@@ -420,6 +561,7 @@ export async function handlePreInvocation(input, options = {}) {
     const payload = parsePayload(input);
     if (!payload) return {};
     const settings = readSettingsSync(options);
+    if (settings.enabled === false) return {};
     if (settings.idleWakeupGuard === 'off') return {};
     if (!isEntryInvocation(payload)) return {};
     const env = options.env || process.env;
@@ -449,11 +591,12 @@ export async function handlePreInvocation(input, options = {}) {
     const lastPlanner = checked.steps.findLast(step => step?.type === 'PLANNER_RESPONSE');
     const savedTokens = estimateStepContextTokens(lastPlanner);
     const ts = resolveTimestamp(options);
-    await recordIdleWakeupBlockedSafe(conversationId, savedTokens, ts, options);
     if (settings.idleWakeupGuard === 'block') {
-      if (settings.idleWakeupNotify) notifyIdleWakeup(conversationId, options);
+      await recordSessionState('recordIdleWakeupBlocked', conversationId, { savedTokens, ts }, options);
+      if (settings.idleWakeupNotify) notifyIdleWakeup(conversationId, settings.language, options);
       return { terminationBehavior: 'terminate' };
     }
+    await recordSessionState('recordIdleWakeupDetected', conversationId, { ts }, options);
     return {};
   } catch {
     return {};
@@ -475,6 +618,13 @@ function canonicalRunCommand(name) {
   return '';
 }
 
+function isMcpToolName(name) {
+  const lower = typeof name === 'string' ? name.trim().toLowerCase() : '';
+  if (!lower) return false;
+  if (lower === 'call_mcp_tool' || lower === 'mcp_tool') return true;
+  return /(?:^|[_:/. -])(?:call_mcp_tool|mcp_tool)$/.test(lower);
+}
+
 function extractToolCall(payload) {
   if (!payload || typeof payload !== 'object') return null;
   const call = payload.toolCall ?? payload.tool_call ?? payload;
@@ -487,8 +637,7 @@ function extractToolCall(payload) {
   if (!args) return null;
   const direct = canonicalRunCommand(rawName);
   if (direct) return { toolName: direct, args };
-  const lowerName = typeof rawName === 'string' ? rawName.trim().toLowerCase() : '';
-  if (lowerName !== 'call_mcp_tool' && lowerName !== 'mcp_tool') return { toolName: '', args };
+  if (!isMcpToolName(rawName)) return { toolName: '', args };
   const nestedName = args.ToolName ?? args.toolName ?? args.tool_name ?? args.name ?? args.mcpToolName ?? args.tool;
   if (canonicalRunCommand(nestedName) !== 'run_command') return { toolName: '', args };
   const nestedInput = args.Arguments ?? args.arguments ?? args.args ?? args.input;
@@ -501,7 +650,7 @@ export function handlePreToolUse(input, options = {}) {
     const payload = parsePayload(input);
     if (!payload) return { decision: 'allow' };
     const settings = readSettingsSync(options);
-    if (!settings.daemonAutoPromote || !(settings.daemonAutoPromoteMinTimeoutSec > 0)) {
+    if (settings.enabled === false || !settings.daemonAutoPromote) {
       return { decision: 'allow' };
     }
     const matched = extractToolCall(payload);
@@ -529,12 +678,50 @@ function isDirectRun() {
   }
 }
 
-async function readStdinText() {
-  if (process.stdin.isTTY) return '';
-  let raw = '';
-  process.stdin.setEncoding('utf8');
-  for await (const chunk of process.stdin) raw += chunk;
-  return raw;
+export function readStdinText(options = {}) {
+  const stdin = options.stdin || process.stdin;
+  if (!stdin || stdin.isTTY) return Promise.resolve('');
+  const timeoutMs = Number.isFinite(Number(options.timeoutMs)) && Number(options.timeoutMs) > 0
+    ? Math.max(1, Math.floor(Number(options.timeoutMs)))
+    : STDIN_TIMEOUT_MS;
+  return new Promise(resolve => {
+    let raw = '';
+    let settled = false;
+    let timer = null;
+    const remove = (event, handler) => {
+      if (typeof stdin.off === 'function') stdin.off(event, handler);
+      else if (typeof stdin.removeListener === 'function') stdin.removeListener(event, handler);
+    };
+    const onData = chunk => {
+      raw += typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8');
+    };
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      remove('data', onData);
+      remove('end', finish);
+      remove('close', finish);
+      remove('error', finish);
+      try { stdin.pause?.(); } catch {}
+      try { stdin.unref?.(); } catch {}
+      try { if (!stdin.destroyed) stdin.destroy?.(); } catch {}
+      resolve(raw);
+    };
+    if (stdin.readableEnded) {
+      finish();
+      return;
+    }
+    if (typeof stdin.setEncoding === 'function') stdin.setEncoding('utf8');
+    stdin.on('data', onData);
+    stdin.on('end', finish);
+    stdin.on('close', finish);
+    stdin.on('error', finish);
+    timer = setTimeout(finish, timeoutMs);
+  });
 }
 
 async function main() {
