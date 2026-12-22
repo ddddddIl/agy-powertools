@@ -42,7 +42,7 @@
     ],
     "PreToolUse": [
       {
-        "matcher": "^run_command$",
+        "matcher": "^(run_command|(.*[_:/. -])?run_command|call_mcp_tool|mcp_tool)$",
         "hooks": [
           {
             "type": "command",
