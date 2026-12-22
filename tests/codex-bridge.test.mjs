@@ -1854,7 +1854,74 @@ function makeIdleCodexChild() {
   return child;
 }
 
-test('the default Codex watchdog detects a newly discovered rollout, size growth, and mtime-only changes', async t => {
+test('runCodexExec disables hidden default timeouts, keeps idle watchdog opt-in, and rejects invalid timeout values', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const finishChild = (child, text) => {
+    child.stdout.write(`${JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text } })}\n`);
+    child.stdout.write(`${JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 1, output_tokens: 1 } })}\n`);
+    child.stdout.end();
+    child.emit('close', 0);
+  };
+  const baseOpts = { binPath: 'fake-codex', prompt: 'wait for completion' };
+
+  for (const timeouts of [{}, { timeoutMs: 0, idleTimeoutMs: 0 }]) {
+    const child = makeIdleCodexChild();
+    const pending = runCodexExec({ ...baseOpts, ...timeouts, spawnFn: () => child });
+    t.mock.timers.tick(2_000_000);
+    assert.equal(child.killed, false, 'no hidden timeout may terminate the codex task');
+    finishChild(child, 'OK');
+    const res = await pending;
+    assert.equal(res.ok, true);
+    assert.equal(res.text, 'OK');
+  }
+
+  const idleChild = makeIdleCodexChild();
+  const idlePending = runCodexExec({
+    ...baseOpts,
+    timeoutMs: 0,
+    idleTimeoutMs: 60,
+    spawnFn: () => idleChild
+  });
+  const stalled = assert.rejects(idlePending, { code: 'TIMEOUT', message: 'Codex stalled with no activity for 60ms' });
+  t.mock.timers.tick(60);
+  await stalled;
+  assert.equal(idleChild.killed, true);
+
+  const longChild = makeIdleCodexChild();
+  const longPending = runCodexExec({
+    ...baseOpts,
+    timeoutMs: 7_200_000,
+    idleTimeoutMs: 0,
+    spawnFn: () => longChild
+  });
+  t.mock.timers.tick(3_600_000);
+  assert.equal(longChild.killed, false, 'positive timeoutMs must not be capped to one hour');
+  finishChild(longChild, 'LONG');
+  const longRes = await longPending;
+  assert.equal(longRes.text, 'LONG');
+
+  let spawnCount = 0;
+  const noSpawn = () => {
+    spawnCount += 1;
+    throw new Error('invalid timeout must not spawn');
+  };
+  for (const invalid of [
+    { timeoutMs: -1 },
+    { timeoutMs: Number.NaN },
+    { timeoutMs: Number.POSITIVE_INFINITY },
+    { idleTimeoutMs: -1 },
+    { idleTimeoutMs: Number.NaN },
+    { idleTimeoutMs: Number.POSITIVE_INFINITY }
+  ]) {
+    await assert.rejects(
+      () => runCodexExec({ ...baseOpts, ...invalid, spawnFn: noSpawn }),
+      err => err.code === 'invalid-timeout'
+    );
+  }
+  assert.equal(spawnCount, 0);
+});
+
+test('the explicit Codex watchdog detects a newly discovered rollout, size growth, and mtime-only changes', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const tmp = makeTempDir('agy-rollout-heartbeat-');
   t.after(tmp.clean);
@@ -1868,6 +1935,7 @@ test('the default Codex watchdog detects a newly discovered rollout, size growth
     prompt: 'stream without JSONL stdout',
     codexHome: tmp.dir,
     timeoutMs: 3_600_001,
+    idleTimeoutMs: 900_000,
     spawnFn: () => child
   });
   child.stdout.write(JSON.stringify({ type: 'thread.started', thread_id: threadId }) + '\n');
