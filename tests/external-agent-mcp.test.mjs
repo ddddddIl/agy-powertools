@@ -19,6 +19,7 @@ import {
   TOOLS,
   createExternalAgentMcpServer
 } from '../scripts/external-agent-mcp.mjs';
+import { isolatedHostEnv } from './external-env-helpers.mjs';
 
 const PLUGIN_ROOT = fileURLToPath(new URL('../', import.meta.url));
 
@@ -117,7 +118,7 @@ test('MCP exposes only agent_list and agent_run with 5 parameters under 1200 sch
       assert.equal(serialized.includes(forbidden), false, `unexpected schema token: ${forbidden}`);
     }
 
-    const mcp = createExternalAgentMcpServer({ service: {}, dataDir });
+    const mcp = createExternalAgentMcpServer({ service: {}, dataDir, env: isolatedHostEnv() });
     assert.deepEqual(mcp.tools.map(tool => tool.name), ['agent_list', 'agent_run']);
   } finally {
     rmSync(dataDir, { recursive: true, force: true });
@@ -154,7 +155,7 @@ test('agent_list exposes only the default profile when switching is locked and a
     })
   };
   writeSettings(dataDir, baseSettings(profiles));
-  const mcp = createExternalAgentMcpServer({ service, dataDir });
+  const mcp = createExternalAgentMcpServer({ service, dataDir, env: isolatedHostEnv() });
 
   const locked = await callMcpTool(mcp, 'agent_list', {});
   assert.equal(locked.isError, false);
@@ -209,7 +210,7 @@ test('agent_list reports failed recent sessions that omit status instead of runn
       ]
     })
   };
-  const mcp = createExternalAgentMcpServer({ service, dataDir });
+  const mcp = createExternalAgentMcpServer({ service, dataDir, env: isolatedHostEnv() });
 
   const res = await callMcpTool(mcp, 'agent_list', {});
   assert.equal(res.isError, false);
@@ -1022,7 +1023,7 @@ test('Issue #496: agent_run query and agent_list report dead-host sessions as st
   }));
 
   const service = createExternalAgentService({ dataDir });
-  const mcp = createExternalAgentMcpServer({ service, dataDir });
+  const mcp = createExternalAgentMcpServer({ service, dataDir, env: isolatedHostEnv() });
 
   const queryRes = await callMcpTool(mcp, 'agent_run', { sessionId: deadSid });
   assert.equal(queryRes.isError, true);
@@ -1076,7 +1077,7 @@ test('agent_run query reports the dead second run without using the first run re
     }
   }));
   const service = createExternalAgentService({ dataDir });
-  const mcp = createExternalAgentMcpServer({ service, dataDir });
+  const mcp = createExternalAgentMcpServer({ service, dataDir, env: isolatedHostEnv() });
   const queryRes = await callMcpTool(mcp, 'agent_run', { sessionId });
   const result = queryRes.payload;
   assert.equal(queryRes.isError, true);

@@ -44,6 +44,7 @@ import {
   createExternalAgentMcpServer,
   TOOLS as EXTERNAL_MCP_TOOLS
 } from '../scripts/external-agent-mcp.mjs';
+import { isolatedHostEnv } from './external-env-helpers.mjs';
 
 function makeTempDir(prefix = 'agy-ext-test-') {
   const dir = mkdtempSync(join(tmpdir(), prefix));
@@ -126,6 +127,95 @@ async function waitForMcpSession(mcp, sessionId, { timeoutMs = 8000, intervalMs 
   }
   return result;
 }
+
+test('in-process MCP server with isolated env does not wake the host session through agentapi', async t => {
+  const tmp = makeTempDir('agy-mcp-host-env-');
+  t.after(tmp.clean);
+  const dataDir = join(tmp.dir, 'data');
+  const cwd = join(tmp.dir, 'ws');
+  mkdirSync(dataDir, { recursive: true });
+  mkdirSync(cwd, { recursive: true });
+  const profile = {
+    id: 'profile_default',
+    name: 'Default',
+    description: '',
+    target: 'prov_mock::gpt-test',
+    effort: '',
+    permission: 'read-only',
+    serviceTier: ''
+  };
+  writeFileSync(join(dataDir, 'settings.json'), JSON.stringify({
+    enabled: true,
+    externalSubagents: true,
+    externalProfiles: [profile],
+    externalDefaultProfileId: profile.id,
+    externalAllowProfileSwitch: false
+  }), 'utf8');
+
+  const injectedHostEnv = {
+    ANTIGRAVITY_CONVERSATION_ID: 'conv-real-session',
+    ANTIGRAVITY_AGENTAPI_EXE: 'fake-agentapi.exe',
+    ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:19999'
+  };
+  const savedEnv = Object.fromEntries(Object.keys(injectedHostEnv).map(key => [
+    key,
+    { present: Object.hasOwn(process.env, key), value: process.env[key] }
+  ]));
+  const agentApiCalls = [];
+  let finishWorker;
+  try {
+    for (const [key, value] of Object.entries(injectedHostEnv)) process.env[key] = value;
+    const isolatedEnv = isolatedHostEnv();
+    for (const key of Object.keys(injectedHostEnv)) {
+      assert.equal(Object.hasOwn(isolatedEnv, key), false, `${key} must not leak into isolated env`);
+    }
+    const mcp = createExternalAgentMcpServer({
+      dataDir,
+      runtimeDir: join(dataDir, 'runtime'),
+      env: isolatedEnv,
+      fetchFn: async () => { throw new Error('unexpected network access'); },
+      execFileFn: async (exe, args, opts) => {
+        agentApiCalls.push({ exe, args, opts });
+        return { stdout: '', stderr: '' };
+      },
+      writeMessage: () => {},
+      service: {
+        allocateSessionId: () => 'ext_host_env_isolated_1',
+        runWorker({ initialSessionId }) {
+          return new Promise(resolve => {
+            finishWorker = () => resolve({
+              ok: true,
+              status: 'completed',
+              sessionId: initialSessionId,
+              text: 'isolated completion'
+            });
+          });
+        }
+      }
+    });
+    const launch = await callMcpTool(mcp, 'agent_run', { prompt: 'Isolation regression check', cwd });
+    assert.equal(launch.isError, false);
+    assert.equal(launch.payload.ok, true);
+    assert.equal(launch.payload.status, 'running');
+    finishWorker();
+    const done = await waitForMcpSession(mcp, launch.payload.sessionId);
+    assert.equal(done.isError, false);
+    assert.equal(done.payload.ok, true);
+    assert.equal(done.payload.status, 'completed');
+    for (let i = 0; i < 8; i += 1) {
+      await Promise.resolve();
+      if (mcp.inFlightWakes.size > 0) await Promise.allSettled([...mcp.inFlightWakes]);
+      await delay(10);
+    }
+    assert.deepEqual(agentApiCalls, []);
+    await mcp.shutdown();
+  } finally {
+    for (const [key, { present, value }] of Object.entries(savedEnv)) {
+      if (present) process.env[key] = value;
+      else delete process.env[key];
+    }
+  }
+});
 
 test('run_command timeout terminates a grandchild holding inherited stdio', { timeout: 8000 }, async t => {
   const tmp = makeTempDir();
@@ -2443,7 +2533,7 @@ test('createExternalAgentMcpServer handles background jobs, profile validation, 
     assert.equal(afterAbort.payload.status, 'aborted');
     assert.equal(afterAbort.payload.code, 'ABORT_ERR');
 
-    const mcpFresh = createExternalAgentMcpServer({ service: mcpReaderService, dataDir, writeMessage: () => {} });
+    const mcpFresh = createExternalAgentMcpServer({ service: mcpReaderService, dataDir, env: isolatedHostEnv(), writeMessage: () => {} });
     const diskAbortRes = await mcpFresh.handleToolCall({
       name: 'agent_run',
       arguments: { sessionId: abortSid }
@@ -2695,7 +2785,7 @@ test('per-session attribution resolves parentConversationId via explicit, transc
     assert.equal(detailA.session.parentConversationId, 'conv-session-a');
 
     // MCP server respects _meta.conversationId when attributing agent_run sessions
-    const mcp = createExternalAgentMcpServer({ service, dataDir });
+    const mcp = createExternalAgentMcpServer({ service, dataDir, env: isolatedHostEnv() });
     const mcpRunRes = await mcp.handleToolCall({
       name: 'agent_run',
       arguments: { prompt: 'MCP attributed task', role: 'MCP Worker', cwd: wsAlpha },
@@ -3343,7 +3433,7 @@ test('Issue #325 attributes MCP workers using bounded full transcript recovery a
     runningConversationIds: [a, b],
     windows: [{ conversationId: a, cwd, focused: true }, { conversationId: b, cwd }]
   });
-  const mcp = createExternalAgentMcpServer({ service, dataDir });
+  const mcp = createExternalAgentMcpServer({ service, dataDir, env: isolatedHostEnv() });
   const prompt = 'Inspect the shared workspace. '.repeat(500);
   const call = (text, name = 'agent_run') => ({ name, args: { prompt: text, cwd } });
   const wrapped = text => ({ name: 'call_mcp_tool', args: { ToolName: 'agent_run', Arguments: JSON.stringify({ prompt: text, cwd }) } });
@@ -3417,7 +3507,7 @@ test('MCP agent_run requires explicit cwd to start, honors attribution metadata,
   const otherId = 'conv-other-workspace';
   const otherCwd = join(cwd, 'other');
   mkdirSync(otherCwd);
-  const mcp = createExternalAgentMcpServer({ service, dataDir });
+  const mcp = createExternalAgentMcpServer({ service, dataDir, env: isolatedHostEnv() });
   const call = async (args = {}, meta) => {
     const response = await mcp.handleToolCall({
       name: 'agent_run',
@@ -4042,7 +4132,7 @@ test('Codex profiles enforce permission, effort, and serviceTier across ask, run
   assert.equal(listed.configured.serviceTier, 'priority');
   assert.equal(listed.configured.reasoningEffort, 'high');
 
-  const mcp = createExternalAgentMcpServer({ service, dataDir });
+  const mcp = createExternalAgentMcpServer({ service, dataDir, env: isolatedHostEnv() });
   const callMcp = async (name, args) => {
     const response = await mcp.handleToolCall({ name, arguments: args });
     return { isError: response.isError, payload: JSON.parse(response.content[0].text) };
