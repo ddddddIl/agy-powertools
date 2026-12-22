@@ -3,6 +3,9 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 import { DEFAULT_SETTINGS } from '../lib/settings.mjs';
+const cacheBreakevenSource = readFileSync(new URL('../lib/cache-breakeven.mjs', import.meta.url), 'utf8')
+  .replaceAll('export const', 'const')
+  .replaceAll('export function', 'function');
 
 function picker(loadLocalFonts, fontError = '', language = 'zh-CN', initialOptions = {}) {
   let states = [], index = 0, options = { ...DEFAULT_SETTINGS, language, ...initialOptions };
@@ -17,6 +20,7 @@ function picker(loadLocalFonts, fontError = '', language = 'zh-CN', initialOptio
     HC: 'popover', IC: 'trigger', JC: 'content', kT: 'select', lT: 'select-trigger', mT: 'select-menu', nT: 'select-item',
     Uy: 'button', UP: 'row', TP: 'card', VP: 'section', XP: 'switch', dq: 'icon'
   });
+  vm.runInContext(cacheBreakevenSource, context);
   vm.runInContext(readFileSync(new URL('../lib/native-panels.js', import.meta.url), 'utf8'), context);
   const panels = context.__agyPanels({
     options: () => options, t: value => value, settingsError: () => '', customFontError: () => fontError, loadLocalFonts,

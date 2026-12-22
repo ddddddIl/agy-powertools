@@ -709,6 +709,9 @@ test('ProxySettings surfaces error feedback and never wedges on green relaunchin
   const dashboardCode = readFileSync(new URL('../lib/dashboard.mjs', import.meta.url), 'utf8').replaceAll('export function', 'function');
   const helperCode = readFileSync(new URL('../lib/account-helpers.mjs', import.meta.url), 'utf8').replaceAll('export function', 'function');
   const panelsCode = readFileSync(new URL('../lib/native-panels.js', import.meta.url), 'utf8');
+  const cacheBreakevenCode = readFileSync(new URL('../lib/cache-breakeven.mjs', import.meta.url), 'utf8')
+    .replaceAll('export const', 'const')
+    .replaceAll('export function', 'function');
   const context = vm.createContext({
     React,
     Intl,
@@ -726,6 +729,7 @@ test('ProxySettings surfaces error feedback and never wedges on green relaunchin
     kT: 'select', lT: 'select-trigger', mT: 'select-menu', nT: 'select-item'
   });
   vm.runInContext(`(() => { ${dashboardCode}\n${helperCode}\nglobalThis.__agyDashboard = { modelIdentity, timestampToMs, resolveWeeklyQuotaWindow, dateRange, summarizeRequests, subscriptionIdentity, distributionModels }; globalThis.__agyAccounts = { resolveCurrentAccount, quotaGroupMeta, accountBucketStatus, summarizeAccountQuota, formatRelativeTime, formatResetCountdown, formatCompactCountdown, accountInitials, selectAutoSwitchCandidate }; })();`, context);
+  vm.runInContext(cacheBreakevenCode, context);
   vm.runInContext(panelsCode, context);
 
   const opts = {

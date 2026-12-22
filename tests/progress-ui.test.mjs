@@ -1,8 +1,11 @@
 import test from'node:test';import assert from'node:assert/strict';import{readFileSync}from'node:fs';import vm from'node:vm';
+const panelsSource=readFileSync(new URL('../lib/native-panels.js',import.meta.url),'utf8');
+const cacheBreakevenSource=readFileSync(new URL('../lib/cache-breakeven.mjs',import.meta.url),'utf8').replaceAll('export const','const').replaceAll('export function','function');
+const injectPanels=context=>{vm.runInContext(cacheBreakevenSource,context);vm.runInContext(panelsSource,context);};
 function render(status,tasks=[]){
  const R={createElement:(type,props,...children)=>({type,props:props||{},children}),useSyncExternalStore:(_,snapshot)=>snapshot()};
  const context=vm.createContext({React:R,dq:'icon',document:{createElement:()=>({dataset:{},remove(){}}),head:{append(){}}}});
- vm.runInContext(readFileSync(new URL('../lib/native-panels.js',import.meta.url),'utf8'),context);
+ injectPanels(context);
  const panels=context.__agyPanels({t:v=>v,options:()=>({progress:true,language:'en'}),state:()=>({conversationId:'test',progress:{status,tasks}}),subscribe:()=>()=>{},revision:()=>0});
  function text(node){if(typeof node==='string')return node;if(Array.isArray(node))return node.map(text).join(' ');return node&&typeof node==='object'?text(node.children):'';}
  return text(panels.Progress());
@@ -42,7 +45,7 @@ test('progress integrates live phase into header, collapses activity trail by de
       useSyncExternalStore: (_, snapshot) => snapshot()
     };
     const context = vm.createContext({ React: R, dq: 'icon', document: { createElement: () => ({ dataset: {}, remove() {} }), head: { append() {} } } });
-    vm.runInContext(readFileSync(new URL('../lib/native-panels.js', import.meta.url), 'utf8'), context);
+    injectPanels(context);
     const panels = context.__agyPanels({
       t: v => v,
       options: () => ({ progress: true, language: 'zh-CN' }),
@@ -135,7 +138,7 @@ test('progress supports native-style collapsing with compact status badge and pe
     localStorage: { getItem: k => storage.get(k) ?? null, setItem: (k, v) => storage.set(k, String(v)) },
     document: { createElement: () => ({ dataset: {}, remove() {} }), head: { append() {} } }
   });
-  vm.runInContext(readFileSync(new URL('../lib/native-panels.js', import.meta.url), 'utf8'), context);
+  injectPanels(context);
   const panels = context.__agyPanels({
     t: v => v,
     options: () => ({ progress: true, language: 'zh-CN' }),
@@ -197,7 +200,7 @@ test('progress renders subagent and background phases in expanded and collapsed 
       localStorage: { getItem: k => storage.get(k) ?? null, setItem: (k, v) => storage.set(k, String(v)) },
       document: { createElement: () => ({ dataset: {}, remove() {} }), head: { append() {} } }
     });
-    vm.runInContext(readFileSync(new URL('../lib/native-panels.js', import.meta.url), 'utf8'), context);
+    injectPanels(context);
     const panels = context.__agyPanels({
       t: v => v,
       options: () => ({ progress: true, language }),
@@ -244,7 +247,7 @@ test('ProgressOrb maps live phases cleanly without outer SVG ring, while dot-mat
     }
   };
   const context = vm.createContext({ React: R, dq: 'icon', document: { createElement: () => ({ dataset: {}, remove() {} }), head: { append() {} } } });
-  vm.runInContext(readFileSync(new URL('../lib/native-panels.js', import.meta.url), 'utf8'), context);
+  injectPanels(context);
   const panels = context.__agyPanels({
     t: v => v,
     options: () => ({ progress: true, language: 'zh-CN' }),
@@ -339,7 +342,7 @@ test('ProgressOrb maps live phases cleanly without outer SVG ring, while dot-mat
   // Verify paused/ended turn switches incomplete running task icon to pause (no frozen spinner) and 100% hides frontier edge
   const renderCustom = progress => {
     const c = vm.createContext({ React: R, dq: 'icon', document: { createElement: () => ({ dataset: {}, remove() {} }), head: { append() {} } } });
-    vm.runInContext(readFileSync(new URL('../lib/native-panels.js', import.meta.url), 'utf8'), c);
+    injectPanels(c);
     const p = c.__agyPanels({ t: v => v, options: () => ({ progress: true, language: 'zh-CN' }), state: () => ({ conversationId: 'conv-dot', progress }), subscribe: () => () => {}, revision: () => 0 });
     return expand(p.Progress());
   };
@@ -416,7 +419,7 @@ test('ProgressOrb maps live phases cleanly without outer SVG ring, while dot-mat
     cancelAnimationFrame: () => {},
     document: { documentElement: { classList: { contains: () => false } }, createElement: () => ({ dataset: {}, remove() {}, getContext: () => canvasCtx }), head: { append() {} } }
   });
-  vm.runInContext(readFileSync(new URL('../lib/native-panels.js', import.meta.url), 'utf8'), ctx2);
+  injectPanels(ctx2);
   const p2 = ctx2.__agyPanels({ t: v => v, options: () => ({ progress: true, language: 'zh-CN' }), state: () => null, subscribe: () => () => {}, revision: () => 0 });
   const doneEl = p2.ProgressOrb({ status: 'complete' });
   assert.equal(doneEl.props['data-orb-mode'], 'complete');
@@ -443,7 +446,7 @@ test('Overview Progress omits redundant tooltips on progress orb and headline un
   const renderTree = progress => {
     const R = { createElement: (type, props, ...children) => ({ type, props: props || {}, children }), useSyncExternalStore: (_, snapshot) => snapshot() };
     const context = vm.createContext({ React: R, dq: 'icon', document: { createElement: () => ({ dataset: {}, remove() {} }), head: { append() {} } } });
-    vm.runInContext(readFileSync(new URL('../lib/native-panels.js', import.meta.url), 'utf8'), context);
+    injectPanels(context);
     const panels = context.__agyPanels({
       t: v => v,
       options: () => ({ progress: true, language: 'zh-CN' }),
@@ -538,7 +541,7 @@ test('ProgressOrb resets hover tilt targets when transitioning to complete so RA
     },
     window: { addEventListener() {}, removeEventListener() {} }
   });
-  vm.runInContext(readFileSync(new URL('../lib/native-panels.js', import.meta.url), 'utf8'), ctx);
+  injectPanels(ctx);
   const panels = ctx.__agyPanels({
     t: v => v,
     options: () => ({ progress: true, language: 'zh-CN' }),
@@ -595,7 +598,7 @@ test('Overview Progress collapses recent tool trail by default even when no chec
     dq: 'icon',
     document: { createElement: () => ({ dataset: {}, remove() {} }), head: { append() {} } }
   });
-  vm.runInContext(readFileSync(new URL('../lib/native-panels.js', import.meta.url), 'utf8'), ctx);
+  injectPanels(ctx);
   const panels = ctx.__agyPanels({
     t: v => v,
     options: () => ({ progress: true, progressOrb: true, language: 'zh-CN' }),
@@ -673,7 +676,7 @@ test('Progress omits duplicate toolCount badge when expanded without checklist a
   const renderProgress = progress => {
     const R = { createElement: (type, props, ...children) => ({ type, props: props || {}, children }), useSyncExternalStore: (_, snapshot) => snapshot() };
     const ctx = vm.createContext({ React: R, dq: 'icon', document: { createElement: () => ({ dataset: {}, remove() {} }), head: { append() {} } } });
-    vm.runInContext(readFileSync(new URL('../lib/native-panels.js', import.meta.url), 'utf8'), ctx);
+    injectPanels(ctx);
     const panels = ctx.__agyPanels({
       t: v => v,
       options: () => ({ progress: true, language: 'zh-CN' }),

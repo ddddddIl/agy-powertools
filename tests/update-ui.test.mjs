@@ -2,12 +2,15 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import vm from 'node:vm';
+const panelsSource = readFileSync(new URL('../lib/native-panels.js', import.meta.url), 'utf8');
+const cacheBreakevenSource = readFileSync(new URL('../lib/cache-breakeven.mjs', import.meta.url), 'utf8').replaceAll('export const', 'const').replaceAll('export function', 'function');
+const injectPanels = context => { vm.runInContext(cacheBreakevenSource, context); vm.runInContext(panelsSource, context); };
 
 function surface(release,project={name:'Agy Powertools'}){
   const states=[],effects=[],calls=[];let index=0,status={status:'idle'};
   const React={createElement:(type,props,...children)=>({type,props:props||{},children}),Fragment:'fragment',useState:initial=>{const n=index++;if(!(n in states))states[n]=initial;return[states[n],value=>{states[n]=value;}];},useEffect:effect=>effects.push(effect)};
   const context=vm.createContext({React,document:{createElement:()=>({dataset:{},remove(){}}),head:{append(){}}},URL,setInterval:()=>1,clearInterval(){},UP:'row',TP:'card',VP:'section',Uy:'button',k0:'disclosure',dq:'icon'});
-  vm.runInContext(readFileSync(new URL('../lib/native-panels.js',import.meta.url),'utf8'),context);
+  injectPanels(context);
   const panels=context.__agyPanels({version:'2.12.0',project,t:value=>value,options:()=>({language:'en'}),request:async(method,payload)=>{calls.push({method,payload});if(method==='update.check')return release;if(method==='update.install')return{status:'preparing',version:release.version};return status;}});
   const render=()=>{index=0;return panels.About();};
   function find(node,id){if(!node||typeof node!=='object')return null;if(node.props?.['data-testid']===id)return node;for(const value of [...node.children||[],node.props?.label,node.props?.description,node.props?.rightElement]){const values=Array.isArray(value)?value:[value];for(const item of values){const found=find(item,id);if(found)return found;}}return null;}
@@ -117,7 +120,7 @@ test('About auto-recovers from VERSION_CHANGED (both latest payload & check fall
       useEffect: effect => effects.push(effect)
     };
     const context = vm.createContext({ React, document: { createElement: () => ({ dataset: {}, remove() {} }), head: { append() {} } }, URL, setInterval: () => 1, clearInterval() {}, UP: 'row', TP: 'card', VP: 'section', Uy: 'button', k0: 'disclosure', dq: 'icon' });
-    vm.runInContext(readFileSync(new URL('../lib/native-panels.js', import.meta.url), 'utf8'), context);
+    injectPanels(context);
     const panels = context.__agyPanels({
       version: '2.12.0',
       project: { name: 'Agy Powertools' },
@@ -227,7 +230,7 @@ test('About defers status polling while update.install is in flight and surfaces
     clearInterval: id => { if (intervals[id - 1]) intervals[id - 1].cleared = true; },
     UP: 'row', TP: 'card', VP: 'section', Uy: 'button', k0: 'disclosure', dq: 'icon'
   });
-  vm.runInContext(readFileSync(new URL('../lib/native-panels.js', import.meta.url), 'utf8'), context);
+  injectPanels(context);
   const panels = context.__agyPanels({
     version: '2.17.3',
     project: { name: 'Agy Powertools' },
@@ -298,7 +301,7 @@ test('About displays localized release notes, falls back to English section, and
       useEffect: effect => effects.push(effect)
     };
     const context = vm.createContext({ React, document: { createElement: () => ({ dataset: {}, remove() {} }), head: { append() {} } }, URL, setInterval: () => 1, clearInterval() {}, UP: 'row', TP: 'card', VP: 'section', Uy: 'button', k0: 'disclosure', dq: 'icon' });
-    vm.runInContext(readFileSync(new URL('../lib/native-panels.js', import.meta.url), 'utf8'), context);
+    injectPanels(context);
     const panels = context.__agyPanels({
       version: '2.17.3',
       project: { name: 'Agy Powertools' },
@@ -900,7 +903,7 @@ test('About renders updateChannel selector, displays Beta badge for prerelease u
     UP: 'row', TP: 'card', VP: 'section', Uy: 'button', XP: 'switch', k0: 'disclosure', dq: 'icon',
     kT: 'menu', lT: 'menu-trigger', mT: 'menu-content', nT: 'menu-item'
   });
-  vm.runInContext(readFileSync(new URL('../lib/native-panels.js', import.meta.url), 'utf8'), context);
+  injectPanels(context);
 
   const panels = context.__agyPanels({
     get version() { return currentVersion; },
@@ -1128,7 +1131,7 @@ test('Settings search matches updateChannel keywords without rendering empty sea
     UP: 'row', TP: 'card', VP: 'section', Uy: 'button', XP: 'switch', k0: 'disclosure', dq: 'icon',
     kT: 'menu', lT: 'menu-trigger', mT: 'menu-content', nT: 'menu-item', HC: 'pop', IC: 'pop-t', JC: 'pop-c', Sy: 'tip'
   });
-  vm.runInContext(readFileSync(new URL('../lib/native-panels.js', import.meta.url), 'utf8'), context);
+  injectPanels(context);
   const opts = { enabled: true, language: 'zh-CN', updateChannel: 'stable', autoCheckUpdates: true, autoInstallUpdates: false };
   const panels = context.__agyPanels({
     version: '2.19.1',
@@ -1305,7 +1308,7 @@ test('PreviousAccountRecovery and ModalFrame backdrop opt out of Electron window
     clearInterval() {},
     UP: 'row', TP: 'card', VP: 'section', Uy: 'button', k0: 'disclosure', dq: 'icon'
   });
-  vm.runInContext(readFileSync(new URL('../lib/native-panels.js', import.meta.url), 'utf8'), context);
+  injectPanels(context);
   const panels = context.__agyPanels({
     version: '2.19.20',
     project: { name: 'Agy Powertools' },

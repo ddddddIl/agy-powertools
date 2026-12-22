@@ -28,6 +28,9 @@ import {
 } from '../lib/native-host.mjs';
 import { createSettingsStore, DEFAULT_SETTINGS, exportSettingsPayload, sanitizeImportedSettings } from '../lib/settings.mjs';
 import { toZhTw } from '../lib/zh-tw.mjs';
+const cacheBreakevenSource = readFileSync(new URL('../lib/cache-breakeven.mjs', import.meta.url), 'utf8')
+  .replaceAll('export const', 'const')
+  .replaceAll('export function', 'function');
 
 function makeTempDir(prefix = 'agy-custom-css-') {
   const dir = mkdtempSync(join(tmpdir(), prefix));
@@ -159,6 +162,7 @@ function makePanelsHarness({ lang = 'zh-CN', initialOptions = {}, envOverrides =
     },
     setTimeout: () => 1, clearTimeout() {}
   });
+  vm.runInContext(cacheBreakevenSource, ctx);
   vm.runInContext(readFileSync(new URL('../lib/native-panels.js', import.meta.url), 'utf8'), ctx);
   const panels = ctx.__agyPanels({
     adapter: { capabilities: () => ({}) },
@@ -1179,6 +1183,7 @@ test('customCssEnabled defaults to false: zero style injection on boot, editor h
       __agyI18n: { t: s => s, uiText: (zh, en, l) => l === 'en' ? en : zh },
       setTimeout: () => 1, clearTimeout() {}
     });
+    vm.runInContext(cacheBreakevenSource, panelCtx);
     vm.runInContext(readFileSync(new URL('../lib/native-panels.js', import.meta.url), 'utf8'), panelCtx);
     const panels = panelCtx.__agyPanels({
       adapter: { capabilities: () => ({}) },
