@@ -837,6 +837,20 @@ test('runClaudeExec disables hidden default timeouts, applies explicit timeouts,
   await assert.rejects(idlePending, err => err.code === 'TIMEOUT' && err.name === 'TimeoutError');
   assert.equal(idleKilled, true);
 
+  let hugeKilled = false;
+  const hugeChild = makeChild({ killSpy: () => { hugeKilled = true; } });
+  const hugePending = runClaudeExec({
+    ...baseOpts,
+    timeoutMs: 525600 * 60_000,
+    idleTimeoutMs: 525600 * 60_000,
+    spawnFn: () => hugeChild
+  });
+  t.mock.timers.tick(1000);
+  assert.equal(hugeKilled, false, 'oversized timeouts must clamp instead of overflowing to 1ms');
+  completeSuccess(hugeChild);
+  const hugeRes = await hugePending;
+  assert.equal(hugeRes.text, 'OK');
+
   let spawnCount = 0;
   const noSpawn = () => {
     spawnCount += 1;
@@ -969,7 +983,7 @@ test('ExternalAgentService strictly performs on-demand Claude discovery (0 Claud
     assert.equal(configuredClaude.claude.probed, true);
     assert.equal(parseExternalTarget('claude::sonnet').kind, 'claude');
 
-    // 4. ask() targeting claude::* passes read-only permission & ephemeral=true when requested
+    // 4. ask() targeting claude::* forwards the profile permission & ephemeral=true when requested
     const askCalls = [];
     const askSvc = createExternalAgentService({
       dataDir: s.dataDir,
@@ -1001,7 +1015,7 @@ test('ExternalAgentService strictly performs on-demand Claude discovery (0 Claud
     assert.equal(askRes.text, 'claude ask answer');
     assert.equal(askRes.ephemeral, true);
     assert.equal(askRes.claudeSessionId, '');
-    assert.equal(askCalls[0].permission, 'read-only');
+    assert.equal(askCalls[0].permission, 'default');
     assert.equal(askCalls[0].ephemeral, true);
   } finally {
     s.clean();

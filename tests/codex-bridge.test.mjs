@@ -1900,6 +1900,19 @@ test('runCodexExec disables hidden default timeouts, keeps idle watchdog opt-in,
   const longRes = await longPending;
   assert.equal(longRes.text, 'LONG');
 
+  const hugeChild = makeIdleCodexChild();
+  const hugePending = runCodexExec({
+    ...baseOpts,
+    timeoutMs: 525600 * 60_000,
+    idleTimeoutMs: 525600 * 60_000,
+    spawnFn: () => hugeChild
+  });
+  t.mock.timers.tick(1000);
+  assert.equal(hugeChild.killed, false, 'oversized timeouts must clamp instead of overflowing to 1ms');
+  finishChild(hugeChild, 'HUGE');
+  const hugeRes = await hugePending;
+  assert.equal(hugeRes.text, 'HUGE');
+
   let spawnCount = 0;
   const noSpawn = () => {
     spawnCount += 1;

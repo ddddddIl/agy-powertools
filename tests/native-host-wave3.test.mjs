@@ -1082,7 +1082,11 @@ test('settings RPCs synchronize installed MCP and skills', async t => {
   const installed = path => existsSync(join(paths.installed, path));
   assert.equal(installed('mcp_config.json'), false);
   assert.equal(installed('rules/AGENTS.md'), false);
-  await mock.rpc(1, { method: 'settings.set', settings: { externalSubagents: true } });
+  await mock.rpc(1, { method: 'settings.set', settings: {
+    externalSubagents: true,
+    externalProfiles: [{ id: 'profile_default', name: 'Default', description: '', target: 'codex::default', effort: '', permission: 'read-only', serviceTier: '' }],
+    externalDefaultProfileId: 'profile_default'
+  } });
   assert.equal(installed('mcp_config.json'), true);
   assert.equal(installed('skills/external-subagent/SKILL.md'), true);
   assert.equal(installed('rules/AGENTS.md'), false);

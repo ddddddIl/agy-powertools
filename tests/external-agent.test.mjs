@@ -5750,4 +5750,56 @@ test('worker timeout settings flow to direct API requests with 0 meaning unlimit
   const unlimited = await service.runWorker({ prompt: 'Unlimited timeout', cwd });
   assert.equal(unlimited.ok, true, unlimited.error);
   assert.deepEqual(requests.at(-1), { timeoutMs: 0, firstByteTimeoutMs: 0, idleTimeoutMs: 0 });
+
+  const huge = 525600 * 60_000;
+  const clamped = await service.runWorker({ prompt: 'Oversized timeout', cwd, timeoutMs: huge, idleTimeoutMs: huge });
+  assert.equal(clamped.ok, true, clamped.error);
+  assert.ok(requests.at(-1).timeoutMs > 0 && requests.at(-1).timeoutMs <= 2_147_483_647);
+  assert.ok(requests.at(-1).firstByteTimeoutMs > 0 && requests.at(-1).firstByteTimeoutMs <= 2_147_483_647);
+  assert.ok(requests.at(-1).idleTimeoutMs > 0 && requests.at(-1).idleTimeoutMs <= 2_147_483_647);
+});
+
+test('oversized worker timeouts clamp at the bridge boundary and never fire immediately', async t => {
+  const tmp = makeTempDir('agy-ext-timeout-clamp-');
+  t.after(tmp.clean);
+  const workspace = join(tmp.dir, 'ws');
+  mkdirSync(workspace, { recursive: true });
+  const profile = { id: 'profile_default', name: 'Default', description: '', target: 'claude::sonnet', effort: '', permission: 'read-only', serviceTier: '' };
+  writeFileSync(join(tmp.dir, 'settings.json'), JSON.stringify({
+    externalSubagents: true,
+    externalProfiles: [profile],
+    externalDefaultProfileId: profile.id
+  }), 'utf8');
+  const calls = [];
+  const service = createExternalAgentService({
+    dataDir: tmp.dir,
+    listClaudeModelsFn: async () => ({
+      available: true,
+      path: '/usr/local/bin/claude',
+      version: '2.1.336',
+      source: 'claude-cli',
+      fromPath: true,
+      defaultModel: '',
+      defaultEffort: '',
+      models: []
+    }),
+    runClaudeExecFn: async opts => {
+      calls.push(opts);
+      return {
+        ok: true,
+        model: 'claude-sonnet',
+        text: 'ok',
+        claudeSessionId: 'claude_sess_overflow',
+        steps: 0,
+        usage: { inputTokens: 1, outputTokens: 1 },
+        touchedFiles: [],
+        durationMs: 1
+      };
+    }
+  });
+  const huge = 525600 * 60_000;
+  const result = await service.runWorker({ prompt: 'Huge timeout', cwd: workspace, timeoutMs: huge, idleTimeoutMs: huge });
+  assert.equal(result.ok, true, result.error);
+  assert.equal(calls.at(-1).timeoutMs, 2_147_483_647);
+  assert.equal(calls.at(-1).idleTimeoutMs, 2_147_483_647);
 });

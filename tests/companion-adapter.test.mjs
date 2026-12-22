@@ -462,6 +462,20 @@ test('runCompanionAdapterExec disables hidden timeouts by default, applies expli
   await assert.rejects(longPending, err => err.code === 'TIMEOUT');
   assert.equal(longKilled, true);
 
+  let hugeKilled = false;
+  const hugeChild = makeChild({ killSpy: () => { hugeKilled = true; } });
+  const hugePending = runCompanionAdapterExec({
+    ...baseOpts,
+    timeoutMs: 525600 * 60_000,
+    idleTimeoutMs: 525600 * 60_000,
+    spawnFn: () => hugeChild
+  });
+  t.mock.timers.tick(1000);
+  assert.equal(hugeKilled, false, 'oversized timeouts must clamp instead of overflowing to 1ms');
+  finishChild(hugeChild);
+  const hugeRes = await hugePending;
+  assert.equal(hugeRes.text, 'finished');
+
   let spawnCount = 0;
   const noSpawn = () => {
     spawnCount += 1;

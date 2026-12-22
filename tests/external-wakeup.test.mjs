@@ -75,6 +75,12 @@ test('Issue #479: PreToolUse allows tools and records owners for Antigravity MCP
   try {
     const dataDir = join(tmp.dir, 'data');
     mkdirSync(dataDir, { recursive: true });
+    writeFileSync(join(dataDir, 'settings.json'), JSON.stringify({
+      enabled: true,
+      externalSubagents: true,
+      externalProfiles: [{ id: 'profile_default', name: 'Default', description: '', target: 'codex::default', effort: '', permission: 'read-only', serviceTier: '' }],
+      externalDefaultProfileId: 'profile_default'
+    }), 'utf8');
 
     // 1. hooks.json keeps telemetry disabled and registers agy-powertools/external-wakeup PreToolUse
     const hooksCfg = JSON.parse(readFileSync(resolve('hooks.json'), 'utf8'));

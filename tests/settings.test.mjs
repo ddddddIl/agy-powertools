@@ -2414,10 +2414,10 @@ test('cache and background protection settings use updated defaults, ranges, and
   assert.equal(store.set({ daemonAutoPromoteMinTimeoutSec: 1800 }).daemonAutoPromoteMinTimeoutSec, 1800);
 
   for (const key of ['externalWorkerTimeoutMinutes', 'externalWorkerIdleTimeoutMinutes']) {
-    for (const value of [0, 30, 120, 100000, 525600]) {
+    for (const value of [0, 30, 120, 1440]) {
       assert.equal(store.set({ [key]: value })[key], value);
     }
-    for (const value of [-1, 525601, 1.5, '30', null]) {
+    for (const value of [-1, 1441, 525600, 1.5, '30', null]) {
       assert.throws(() => store.set({ [key]: value }), /设置/);
     }
     assert.equal(store.set({ [key]: 0 })[key], 0);
