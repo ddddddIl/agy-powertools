@@ -157,6 +157,34 @@ test('portable allowlist rejects nested values and never exports WebDAV, proxy, 
   assert.equal(portable.compact, DEFAULT_SETTINGS.compact);
 });
 
+test('cache and background protection scalar settings stay portable and round-trip through snapshots', () => {
+  const settings = {
+    cacheTtlMinutes: 15,
+    cacheAutoKeepalive: true,
+    cacheAutoKeepaliveMaxCount: 3,
+    cacheAutoKeepaliveLeadSec: 45,
+    cacheAutoKeepaliveMinTokens: 12345,
+    cacheAutoKeepaliveAllowCold: true,
+    idleWakeupGuard: 'record',
+    idleWakeupNotify: true,
+    daemonAutoPromote: false,
+    daemonAutoPromoteMinTimeoutSec: 1200,
+    safetyMonitorEnabled: false,
+    safetyMonitorAlertNotify: true
+  };
+  assert.deepEqual(portableSettings(settings), settings);
+  assert.deepEqual(portableSettings(settings, { strict: true }), settings);
+  assert.equal(portableSettings({ cacheAutoKeepaliveMinTokens: 0 }, { strict: true }).cacheAutoKeepaliveMinTokens, 0);
+  assert.equal(portableSettings({ cacheAutoKeepaliveMinTokens: 500000 }, { strict: true }).cacheAutoKeepaliveMinTokens, 500000);
+  assert.throws(() => portableSettings({ cacheAutoKeepaliveLeadSec: 9 }, { strict: true }), { code: 'webdavSnapshot' });
+  assert.throws(() => portableSettings({ daemonAutoPromoteMinTimeoutSec: 0 }, { strict: true }), { code: 'webdavSnapshot' });
+  assert.equal(Object.hasOwn(portableSettings({ cacheAutoKeepaliveMinTokens: 12345, authToken: 'secret' }), 'authToken'), false);
+
+  const { bytes, fingerprint } = encodeWebdavSnapshot({ settings });
+  const decoded = decodeWebdavSnapshot(bytes, fingerprint);
+  assert.deepEqual(decoded, { settings });
+});
+
 test('possible leaked credentials abort snapshot upload before contacting the server', async t => {
   const { service, dataDir, network } = fixture(t, { prefs: { webdavSyncAccountMeta: true } });
   for (const token of ['sk-proj-abcd1234', 'AIza123456789012', 'ya29.abcdefghi', 'ghp_abcdefgh1234', 'Bearer abcdefg', '-----BEGIN OPENSSH PRIVATE KEY-----']) {

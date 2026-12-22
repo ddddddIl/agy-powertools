@@ -33,11 +33,13 @@ const NEW_SETTING_KEYS = [
   'cacheAutoKeepaliveMaxCount',
   'cacheAutoKeepaliveLeadSec',
   'cacheAutoKeepaliveMinTokens',
+  'cacheAutoKeepaliveAllowCold',
   'idleWakeupGuard',
   'idleWakeupNotify',
   'daemonAutoPromote',
   'daemonAutoPromoteMinTimeoutSec',
-  'safetyMonitorEnabled'
+  'safetyMonitorEnabled',
+  'safetyMonitorAlertNotify'
 ];
 
 const DEFAULT_SESSION_STATE = {
@@ -63,13 +65,15 @@ test('cache and background protection settings default safely and remain portabl
   assert.equal(DEFAULT_SETTINGS.cacheTtlMinutes, 5);
   assert.equal(DEFAULT_SETTINGS.cacheAutoKeepalive, false);
   assert.equal(DEFAULT_SETTINGS.cacheAutoKeepaliveMaxCount, 1);
-  assert.equal(DEFAULT_SETTINGS.cacheAutoKeepaliveLeadSec, 30);
+  assert.equal(DEFAULT_SETTINGS.cacheAutoKeepaliveLeadSec, 60);
   assert.equal(DEFAULT_SETTINGS.cacheAutoKeepaliveMinTokens, 10000);
+  assert.equal(DEFAULT_SETTINGS.cacheAutoKeepaliveAllowCold, false);
   assert.equal(DEFAULT_SETTINGS.idleWakeupGuard, 'block');
   assert.equal(DEFAULT_SETTINGS.idleWakeupNotify, false);
   assert.equal(DEFAULT_SETTINGS.daemonAutoPromote, true);
   assert.equal(DEFAULT_SETTINGS.daemonAutoPromoteMinTimeoutSec, 1800);
   assert.equal(DEFAULT_SETTINGS.safetyMonitorEnabled, true);
+  assert.equal(DEFAULT_SETTINGS.safetyMonitorAlertNotify, false);
   assert.deepEqual([...IDLE_WAKEUP_GUARDS], ['off', 'record', 'block']);
   for (const key of NEW_SETTING_KEYS) {
     assert.equal(NON_PORTABLE_SETTING_KEYS.has(key), false, `${key} should stay portable`);
@@ -89,18 +93,22 @@ test('new settings validate boundaries, reject invalid values, and fall back on 
     ['cacheAutoKeepalive', false],
     ['cacheAutoKeepaliveMaxCount', 0],
     ['cacheAutoKeepaliveMaxCount', 99],
-    ['cacheAutoKeepaliveLeadSec', 5],
+    ['cacheAutoKeepaliveLeadSec', 10],
     ['cacheAutoKeepaliveLeadSec', 180],
     ['cacheAutoKeepaliveMinTokens', 0],
     ['cacheAutoKeepaliveMinTokens', 500000],
+    ['cacheAutoKeepaliveAllowCold', true],
+    ['cacheAutoKeepaliveAllowCold', false],
     ['idleWakeupGuard', 'off'],
     ['idleWakeupGuard', 'record'],
     ['idleWakeupGuard', 'block'],
     ['idleWakeupNotify', true],
     ['daemonAutoPromote', false],
-    ['daemonAutoPromoteMinTimeoutSec', 0],
+    ['daemonAutoPromoteMinTimeoutSec', 1],
     ['daemonAutoPromoteMinTimeoutSec', 86400],
-    ['safetyMonitorEnabled', false]
+    ['safetyMonitorEnabled', false],
+    ['safetyMonitorAlertNotify', true],
+    ['safetyMonitorAlertNotify', false]
   ];
   for (const [key, value] of validCases) {
     store.set({ [key]: value });
@@ -113,13 +121,15 @@ test('new settings validate boundaries, reject invalid values, and fall back on 
     cacheTtlMinutes: [0, 61, 1.5, '5', null, NaN],
     cacheAutoKeepalive: ['true', 1, null],
     cacheAutoKeepaliveMaxCount: [-1, 100, 1.5, '1', null],
-    cacheAutoKeepaliveLeadSec: [4, 181, 30.5, '30', null],
+    cacheAutoKeepaliveLeadSec: [9, 181, 30.5, '30', null],
     cacheAutoKeepaliveMinTokens: [-1, 500001, 100.5, '100', null],
+    cacheAutoKeepaliveAllowCold: ['false', 1, null],
     idleWakeupGuard: ['', 'invalid', 1, null],
     idleWakeupNotify: ['false', 1, null],
     daemonAutoPromote: [1, 'true', null],
-    daemonAutoPromoteMinTimeoutSec: [-1, 86401, 1.5, '1800', null],
-    safetyMonitorEnabled: [1, 'true', null]
+    daemonAutoPromoteMinTimeoutSec: [0, -1, 86401, 1.5, '1800', null],
+    safetyMonitorEnabled: [1, 'true', null],
+    safetyMonitorAlertNotify: ['false', 1, null]
   };
   for (const [key, values] of Object.entries(invalidCases)) {
     for (const value of values) {
@@ -132,13 +142,15 @@ test('new settings validate boundaries, reject invalid values, and fall back on 
     cacheTtlMinutes: 0,
     cacheAutoKeepalive: 'yes',
     cacheAutoKeepaliveMaxCount: 100,
-    cacheAutoKeepaliveLeadSec: 4,
+    cacheAutoKeepaliveLeadSec: 9,
     cacheAutoKeepaliveMinTokens: -1,
+    cacheAutoKeepaliveAllowCold: 'yes',
     idleWakeupGuard: 'nope',
     idleWakeupNotify: 1,
     daemonAutoPromote: 0,
-    daemonAutoPromoteMinTimeoutSec: 86401,
-    safetyMonitorEnabled: null
+    daemonAutoPromoteMinTimeoutSec: 0,
+    safetyMonitorEnabled: null,
+    safetyMonitorAlertNotify: 1
   });
   for (const key of NEW_SETTING_KEYS) {
     assert.equal(normalized[key], DEFAULT_SETTINGS[key], `${key} should fall back`);
@@ -151,11 +163,13 @@ test('new settings validate boundaries, reject invalid values, and fall back on 
     cacheAutoKeepaliveMaxCount: 3,
     cacheAutoKeepaliveLeadSec: 45,
     cacheAutoKeepaliveMinTokens: 0,
+    cacheAutoKeepaliveAllowCold: true,
     idleWakeupGuard: 'record',
     idleWakeupNotify: true,
     daemonAutoPromote: false,
-    daemonAutoPromoteMinTimeoutSec: 0,
-    safetyMonitorEnabled: false
+    daemonAutoPromoteMinTimeoutSec: 1,
+    safetyMonitorEnabled: false,
+    safetyMonitorAlertNotify: true
   });
   const roundtrip = sanitizeImportedSettings(exportSettingsPayload(store.get()));
   for (const key of NEW_SETTING_KEYS) {
@@ -182,7 +196,7 @@ test('resolveEffectiveCacheConfig applies global settings and session overrides'
     override: false,
     enabled: false,
     maxCount: 1,
-    leadSec: 30,
+    leadSec: 60,
     minTokens: 10000
   });
 
@@ -222,7 +236,7 @@ test('resolveEffectiveCacheConfig applies global settings and session overrides'
   );
   assert.equal(invalid.ttlMinutes, 5);
   assert.equal(invalid.ttlSec, 300);
-  assert.equal(invalid.leadSec, 30);
+  assert.equal(invalid.leadSec, 60);
   assert.equal(invalid.minTokens, 10000);
   assert.equal(invalid.enabled, false);
   assert.equal(invalid.maxCount, 1);
