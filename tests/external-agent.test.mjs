@@ -53,6 +53,60 @@ function makeTempDir(prefix = 'agy-ext-test-') {
   };
 }
 
+const HOST_SESSION_ENV_KEYS = [
+  'ANTIGRAVITY_CONVERSATION_ID',
+  'ANTIGRAVITY_AGENTAPI_EXE',
+  'ANTIGRAVITY_LS_ADDRESS'
+];
+
+function cleanHostEnv(extra = {}) {
+  const env = { ...process.env, ...extra };
+  for (const key of HOST_SESSION_ENV_KEYS) delete env[key];
+  return env;
+}
+
+test('cleanHostEnv strips host Antigravity session variables from child environments', async () => {
+  const script = `const keys = ${JSON.stringify(HOST_SESSION_ENV_KEYS)}; process.stdout.write(JSON.stringify(Object.fromEntries(keys.map(key => [key, Object.hasOwn(process.env, key)]))))`;
+  const saved = HOST_SESSION_ENV_KEYS.map(key => ({
+    key,
+    present: Object.hasOwn(process.env, key),
+    value: process.env[key]
+  }));
+  try {
+    process.env.ANTIGRAVITY_CONVERSATION_ID = 'conv-host-test';
+    process.env.ANTIGRAVITY_AGENTAPI_EXE = 'C:/fake/agentapi.exe';
+    process.env.ANTIGRAVITY_LS_ADDRESS = 'http://127.0.0.1:1';
+    const result = await new Promise((resolvePromise, rejectPromise) => {
+      const child = spawn(process.execPath, ['-e', script], {
+        env: cleanHostEnv(),
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true
+      });
+      let stdout = '';
+      let stderr = '';
+      child.stdout.setEncoding('utf8');
+      child.stderr.setEncoding('utf8');
+      child.stdout.on('data', chunk => { stdout += chunk; });
+      child.stderr.on('data', chunk => { stderr += chunk; });
+      child.once('error', rejectPromise);
+      child.once('close', code => {
+        if (code === 0) resolvePromise(JSON.parse(stdout));
+        else rejectPromise(new Error(`child exited with ${code}: ${stderr}`));
+      });
+    });
+    assert.deepEqual(result, {
+      ANTIGRAVITY_CONVERSATION_ID: false,
+      ANTIGRAVITY_AGENTAPI_EXE: false,
+      ANTIGRAVITY_LS_ADDRESS: false
+    });
+  } finally {
+    for (const { key, present, value } of saved) {
+      if (present) process.env[key] = value;
+      else delete process.env[key];
+    }
+  }
+});
+
 async function callMcpTool(mcp, name, args = {}, meta) {
   const response = await mcp.handleToolCall({
     name,
@@ -778,7 +832,7 @@ test('scripts/external-agent-mcp.mjs exposes only agent_list and agent_run and e
     }), 'utf8');
 
     const child = spawn(process.execPath, [resolve('scripts/external-agent-mcp.mjs')], {
-      env: { ...process.env, PLUGIN_DATA: tmp.dir },
+      env: cleanHostEnv({ PLUGIN_DATA: tmp.dir }),
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true
     });
@@ -1866,7 +1920,7 @@ test('scripts/external-agent-mcp.mjs real stdio JSON-RPC launches background age
     }), 'utf8');
 
     const child = spawn(process.execPath, [resolve('scripts/external-agent-mcp.mjs')], {
-      env: { ...process.env, PLUGIN_DATA: dataDir },
+      env: cleanHostEnv({ PLUGIN_DATA: dataDir }),
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true
     });
