@@ -4534,6 +4534,64 @@ test('acceptSettings and refresh fetch i18n.pack when locale pack is missing eve
   p.context.__agyPowertools.dispose();
 });
 
+test('safetyMonitorEnabled changes reload the dashboard and strip safety rows', async () => {
+  const p = page(true);
+  let env = null;
+  let dashboardCalls = 0;
+  let respondWithSafety = true;
+  p.context.__agyNativeAdapter.installPage = () => true;
+  p.context.__agyPanels = value => { env = value; return { Page: () => null, Sidebar: () => null, dispose() {} }; };
+  let stored = { enabled: true, language: 'zh-CN', includeSafetyMonitor: true, safetyMonitorEnabled: true };
+  const safetyRow = { id: 'safety-1', source: 'safety', model: 'sir_flash_lite', timestampMs: 2 };
+  const appRow = { id: 'app-1', model: 'app-model', timestampMs: 1 };
+  p.context.__agyInitialSettings = { ...stored };
+  p.context.__agyPowertoolsHost = raw => {
+    const req = JSON.parse(raw);
+    queueMicrotask(() => {
+      if (req.method === 'settings.get') {
+        p.context.__agyPowertoolsReceive(req.id, { ...stored });
+      } else if (req.method === 'settings.set') {
+        stored = { ...stored, ...req.settings };
+        p.context.__agyPowertoolsReceive(req.id, { ...stored });
+      } else if (req.method === 'dashboard') {
+        dashboardCalls += 1;
+        const includeSafety = respondWithSafety && stored.safetyMonitorEnabled !== false;
+        p.context.__agyPowertoolsReceive(req.id, {
+          requests: includeSafety ? [appRow, safetyRow] : [appRow],
+          errors: includeSafety ? [safetyRow] : [],
+          totalRequests: includeSafety ? 2 : 1,
+          totalErrors: includeSafety ? 1 : 0,
+          dataVersion: dashboardCalls
+        });
+      } else {
+        p.context.__agyPowertoolsReceive(req.id, {});
+      }
+    });
+  };
+  vm.runInContext(source, p.context);
+  await new Promise(r => setImmediate(r));
+  await env.loadDashboard(true);
+  assert.equal(p.context.__agyPowertools.dashboard.requests.length, 2);
+  assert.equal(p.context.__agyPowertools.dashboard.errors.length, 1);
+
+  const beforeCalls = dashboardCalls;
+  await env.change({ safetyMonitorEnabled: false });
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+  assert.equal(stored.safetyMonitorEnabled, false);
+  assert.ok(dashboardCalls > beforeCalls);
+  assert.equal(p.context.__agyPowertools.dashboard.requests.some(row => row.source === 'safety'), false);
+  assert.equal(p.context.__agyPowertools.dashboard.errors.some(row => row.source === 'safety'), false);
+
+  respondWithSafety = true;
+  stored.safetyMonitorEnabled = false;
+  const stale = await env.loadDashboard(true);
+  assert.equal(stale.requests.some(row => row.source === 'safety'), false);
+  assert.equal(stale.errors.some(row => row.source === 'safety'), false);
+  assert.equal(p.context.__agyPowertools.dashboard.requests.some(row => row.source === 'safety'), false);
+  p.context.__agyPowertools.dispose();
+});
+
 test('import validation error codes localize across zh-TW, en, fr, and ja without raw Simplified Chinese leaks or middle dots', async () => {
   const errorCodes = [
     'too-large',

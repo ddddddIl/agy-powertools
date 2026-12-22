@@ -1,11 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { appendFile, mkdir, mkdtemp, open, rename, rm, utimes, writeFile } from 'node:fs/promises';
+import { readFileSync } from 'node:fs';
+import { appendFile, mkdir, mkdtemp, open, readFile, rename, rm, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createSafetyMonitor } from '../lib/safety-monitor.mjs';
+import { createSafetyAlertNotifier, createSafetyMonitor } from '../lib/safety-monitor.mjs';
 import { startNativeIntegration } from '../lib/native-host.mjs';
 import { runInNewContext } from 'node:vm';
+
+const FIXTURE = JSON.parse(readFileSync(new URL('./fixtures/safety-monitor-issue-1886.json', import.meta.url), 'utf8'));
 
 const now = +new Date(2026, 11, 3, 17);
 const call2 = 'LLM Monitor sir_flash_lite: Calling LLM (model: MODEL_TIER_FLASH_LITE)';
@@ -49,11 +52,22 @@ test('aggregates Windows and upstream safety monitor events using call start tim
   ));
   const result = await summary();
   assert.equal(result.status, 'ok');
-  assert.deepEqual(result.stage1.reasons, [{ reason: 'unknown_command', count: 2 }, { reason: 'unsupported_tool', tool: 'tool_name', count: 1 }]);
-  assert.deepEqual(result.stage2, { calls: 1, callsWithLength: 1, estimatedInputTokens: 43, rateLimited: 0 });
-  assert.deepEqual(result.stage3, { calls: 1, callsWithLength: 1, estimatedInputTokens: 74995, rateLimited: 0, skipped: 1, parentFailed: 1 });
+  assert.deepEqual(result.stage1.reasons, [
+    { code: 'unknown_command', reason: 'unknown_command', count: 2 },
+    { code: 'unsupported_tool', reason: 'unsupported_tool', tool: 'tool_name', count: 1 }
+  ]);
+  assert.equal(result.stage2.calls, 1);
+  assert.equal(result.stage2.callsWithLength, 1);
+  assert.equal(result.stage2.estimatedInputTokens, 43);
+  assert.equal(result.stage2.rateLimited, 0);
+  assert.equal(result.stage3.calls, 1);
+  assert.equal(result.stage3.callsWithLength, 1);
+  assert.equal(result.stage3.estimatedInputTokens, 74995);
+  assert.equal(result.stage3.rateLimited, 0);
+  assert.equal(result.stage3.skipped, 1);
+  assert.equal(result.stage3.parentFailed, 1);
   assert.equal(result.stage3CallShare, 0.5);
-  assert.equal(result.actualQuotaShare, null);
+  assert.equal(result.actualQuotaShare, undefined);
   assert.equal(result.rolling5h.stage3.calls, 0);
   assert.equal(result.rolling5h.stage3.skipped, 1);
   assert.equal(result.weekly.stage3.calls, 1);
@@ -115,7 +129,7 @@ test('reads bounded byte chunks, commits complete UTF-8 lines and reuses the unc
     return realRead.call(this, buffer, offset, length, position);
   });
   const initial = await summary();
-  assert.deepEqual(initial.stage1.reasons, [{ reason: 'unsupported_tool', tool: '工具', count: 1 }]);
+  assert.deepEqual(initial.stage1.reasons, [{ code: 'unsupported_tool', reason: 'unsupported_tool', tool: '工具', count: 1 }]);
   assert.equal(initial.stage2.calls, 0);
   assert.equal(initial.incomplete, true);
   assert.equal(reads[0].length, 65536);
@@ -182,7 +196,7 @@ test('reports diagnosed parse status when no log file exists', async t => {
   assert.equal(empty.parseStatus, 'not_detected');
   assert.deepEqual(empty.sources, {
     filesScanned: 0, logFound: false, mainLogFound: false,
-    recognizedLines: 0, unmatchedLines: 0, incomplete: false
+    recognizedLines: 0, unmatchedLines: 0, oversizedLines: 0, truncated: false, clearedCount: 0, incomplete: false
   });
   assert.deepEqual(empty.recentEvents, []);
   assert.equal(empty.lastEventAt, 0);
@@ -203,7 +217,7 @@ test('reports no_safety_events when logs exist without safety lines', async t =>
   assert.equal(result.status, 'no_events');
   assert.deepEqual(result.sources, {
     filesScanned: 1, logFound: true, mainLogFound: false,
-    recognizedLines: 0, unmatchedLines: 2, incomplete: false
+    recognizedLines: 0, unmatchedLines: 2, oversizedLines: 0, truncated: false, clearedCount: 0, incomplete: false
   });
   assert.deepEqual(result.recentEvents, []);
   assert.equal(result.lastEventAt, 0);
@@ -396,8 +410,8 @@ test('native host decouples safety monitor toggle from dashboard usage inclusion
   assert.equal(statusWhileDisabled.parseStatus, 'disabled');
   assert.equal(reads.mock.callCount(), 0);
   const dashboardWhileDisabled = await rpc('dashboard');
-  assert.ok(dashboardWhileDisabled.requests.some(r => r.source === 'safety'));
-  assert.ok(reads.mock.callCount() > 0);
+  assert.equal(dashboardWhileDisabled.requests.some(r => r.source === 'safety'), false);
+  assert.equal(reads.mock.callCount(), 0);
 
   settings.safetyMonitorEnabled = true;
   settings.includeSafetyMonitor = false;
@@ -411,4 +425,314 @@ test('native host decouples safety monitor toggle from dashboard usage inclusion
   const reenabled = await rpc('dashboard');
   assert.ok(reenabled.requests.some(r => r.source === 'safety'));
   assert.ok(reads.mock.callCount() > 0);
+});
+
+async function realFixture(t) {
+  const home = await mkdtemp(join(tmpdir(), 'agy-safety-real-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const app = join(home, 'app');
+  const logs = join(app, 'logs');
+  await mkdir(logs, { recursive: true });
+  const desktop = join(logs, 'language_server.log');
+  const monitor = createSafetyMonitor({ env: { ANTIGRAVITY_USER_DATA_DIR: app, USERPROFILE: home, HOME: home } });
+  const write = async content => {
+    await writeFile(desktop, content);
+    const stamp = new Date(2026, 10, 27, 1, 25, 0);
+    await utimes(desktop, stamp, stamp);
+  };
+  return { home, logs, desktop, write, summary: options => monitor.summary({ now: +new Date(2026, 10, 27, 1, 25, 0), ...options }) };
+}
+
+test('parses the real issue 1886 fixture across threads with metrics, stream shares, and wait time', async t => {
+  const { write, summary } = await realFixture(t);
+  await write(lines(
+    ...FIXTURE.desktop_sonar_and_main_stream,
+    ...FIXTURE.desktop_normal_sir_flash_lite_pass,
+    ...FIXTURE.desktop_zero_429_escalation_shell,
+    ...FIXTURE.desktop_zero_429_escalation_300k_mcp
+  ));
+  const result = await summary();
+  assert.equal(result.status, 'ok');
+  assert.equal(result.stage2.calls, 3);
+  assert.equal(result.stage2.rateLimited, 0);
+  assert.equal(result.stage2.triggeredTrue, 2);
+  assert.equal(result.stage2.triggeredFalse, 1);
+  assert.equal(result.stage3.calls, 2);
+  assert.equal(result.stage3.skipped, 1);
+  assert.equal(result.stage3.triggeredFalse, 2);
+  assert.ok(result.stage2.durationMs > 3000);
+  assert.ok(result.stage3.durationMs > 8000);
+  assert.deepEqual(result.streamRequests, {
+    total: 6,
+    mainOrOther: 1,
+    hiddenPrecheck: 3,
+    hiddenHeavy: 2,
+    hiddenTotal: 5,
+    hiddenSharePct: 83.3
+  });
+  assert.equal(result.metrics.regularChecks.used, 3);
+  assert.equal(result.metrics.regularChecks.limit, 4400);
+  assert.equal(result.metrics.regularChecks.status, 'safe');
+  assert.equal(result.metrics.heavyReview.calls, 2);
+  assert.equal(result.metrics.heavyReview.falseAlarmRatePct, 100);
+  assert.equal(result.metrics.heavyReview.avgChars, 176836);
+  assert.equal(result.metrics.hiddenRequests.sharePct, 83.3);
+  assert.ok(result.metrics.wait.seconds > 10);
+  assert.ok(result.metrics.wait.estimatedTokensHigh > result.metrics.wait.estimatedTokensLow);
+  assert.equal(result.risk.level, 'normal');
+  assert.equal(result.risk.code, 'normal');
+  assert.equal(result.clearedCount, 0);
+  assert.equal(result.sources.clearedCount, 0);
+  const triggers = result.stage1.reasons.map(item => item.code);
+  assert.ok(triggers.includes('unsupported_tool'));
+  assert.ok(triggers.includes('unquoted_shell_operators'));
+  const stage3Calls = result.recentEvents.filter(event => event.stage === 'stage3' && event.kind === 'call');
+  assert.equal(stage3Calls.length, 2);
+  assert.ok(stage3Calls.every(event => event.reason), 'cross-thread trigger reasons must survive');
+  assert.ok(stage3Calls.every(event => event.durationMs > 0), 'single-call durations must be recorded');
+  assert.ok(stage3Calls.some(event => event.reason === 'unquoted_shell_operators'));
+  assert.ok(stage3Calls.some(event => event.tool === 'mcp_agy-dart_fast_read_slices'));
+});
+
+test('parses bare parent failures, Too Many Requests, and never treats FINISHED reasons as rate limits', async t => {
+  const { write, summary } = await realFixture(t);
+  await write(lines(
+    go(stage1('unknown_command'), { thread: 11, time: '1127 01:00:00.000000' }),
+    go(call2, { thread: 12, time: '1127 01:00:00.100000' }),
+    go('Too Many Requests', { thread: 12, time: '1127 01:00:01.000000' }),
+    go('Monitor sir_flash_lite FINISHED: triggered=false, reason="Checking HTTP 429 RESOURCE_EXHAUSTED documentation", duration=1.25s', { thread: 12, time: '1127 01:00:01.100000' }),
+    go(call3, { thread: 13, time: '1127 01:00:02.000000' }),
+    go('parent sir_flash_lite failed, running it anyway', { thread: 14, time: '1127 01:00:02.500000' })
+  ));
+  const result = await summary();
+  assert.equal(result.stage2.calls, 1);
+  assert.equal(result.stage2.rateLimited, 1);
+  assert.equal(result.stage3.calls, 1);
+  assert.equal(result.stage3.parentFailed, 1);
+  assert.equal(result.stage2.durationMs, 1250);
+  assert.equal(result.risk.level, 'critical');
+  assert.equal(result.risk.code, '429_avalanche');
+  const parentFailedCall = result.recentEvents.find(event => event.stage === 'stage3' && event.kind === 'call');
+  assert.equal(parentFailedCall.parentFailed, true);
+  assert.equal(parentFailedCall.reason, 'unknown_command');
+});
+
+test('stage2-only rate limits are warned about instead of reported as normal', async t => {
+  const { write, summary } = await realFixture(t);
+  await write(lines(
+    go(call2, { thread: 21, time: '1127 01:00:00.000000' }),
+    go('HTTP 429 Too Many Requests', { thread: 21, time: '1127 01:00:00.500000' })
+  ));
+  const result = await summary();
+  assert.equal(result.stage2.rateLimited, 1);
+  assert.equal(result.risk.level, 'warn');
+  assert.equal(result.risk.code, 'rate_limited');
+  assert.equal(result.risk.params.rateLimited, 1);
+  assert.deepEqual(result.risk.actions.map(action => action.code), ['reduce_concurrent_tasks', 'pause_parallel_tasks']);
+  assert.notEqual(result.risk.code, 'normal');
+});
+
+test('persists restart clear counts, bounds state, and redacts every persisted surface', async t => {
+  const home = await mkdtemp(join(tmpdir(), 'agy-safety-state-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const app = join(home, 'app');
+  const logs = join(app, 'logs');
+  await mkdir(logs, { recursive: true });
+  const desktop = join(logs, 'language_server.log');
+  const statePath = join(home, 'safety-monitor-state.json');
+  const monitor = createSafetyMonitor({
+    statePath,
+    env: { ANTIGRAVITY_USER_DATA_DIR: app, USERPROFILE: home, HOME: home }
+  });
+  const at = +new Date(2026, 10, 27, 3, 0, 0);
+  await writeFile(desktop, lines(
+    go(stage1('unsupported_tool: sk-abcdefghijklmnopq'), { time: '1127 03:00:00.000000' }),
+    go(stage1('unsupported_tool: https://user:pass@example.com/path'), { time: '1127 03:00:00.050000' }),
+    go('LLM Monitor sir_flash_lite: Calling LLM (model: MODEL_TIER_FLASH_LITE)', { time: '1127 03:00:00.100000' })
+  ));
+  await utimes(desktop, new Date(at), new Date(at));
+  const first = await monitor.summary({ now: at });
+  assert.equal(first.clearedCount, 0);
+  const stateText = await readFile(statePath, 'utf8');
+  assert.equal(stateText.includes('sk-abcdefghijklmnopq'), false);
+  assert.equal(stateText.includes('user:pass@'), false);
+  assert.equal(JSON.stringify(first.recentEvents).includes('sk-abcdefghijklmnopq'), false);
+  assert.equal(JSON.stringify(await monitor.requests()).includes('sk-abcdefghijklmnopq'), false);
+  assert.equal(JSON.stringify(first.recentEvents).includes('user:pass@'), false);
+
+  await writeFile(desktop, lines(go('LLM Monitor sir_flash_lite: Calling LLM (model: MODEL_TIER_FLASH_LITE)', { time: '1127 03:05:00.000000' })));
+  await utimes(desktop, new Date(at + 60_000), new Date(at + 60_000));
+  const second = await monitor.summary({ now: at + 60_000 });
+  assert.equal(second.clearedCount, 1);
+  assert.equal(second.sources.clearedCount, 1);
+  assert.equal(second.sources.restoredFromPersistence, true);
+});
+
+test('reports oversized and cold-truncated scans as incomplete', async t => {
+  const make = async (prefix, content, options = {}) => {
+    const home = await mkdtemp(join(tmpdir(), prefix));
+    t.after(() => rm(home, { recursive: true, force: true }));
+    const app = join(home, 'app');
+    const logs = join(app, 'logs');
+    await mkdir(logs, { recursive: true });
+    const desktop = join(logs, 'language_server.log');
+    const at = +new Date(2026, 10, 27, 4, 0, 0);
+    await writeFile(desktop, content);
+    await utimes(desktop, new Date(at), new Date(at));
+    const monitor = createSafetyMonitor({ ...options, env: { ANTIGRAVITY_USER_DATA_DIR: app, USERPROFILE: home, HOME: home } });
+    return monitor.summary({ now: at });
+  };
+  const oversized = await make('agy-safety-oversized-', 'x'.repeat(70 * 1024) + '\n' + lines(go(call2, { time: '1127 04:00:00.000000' })));
+  assert.equal(oversized.sources.oversizedLines, 1);
+  assert.equal(oversized.incomplete, true);
+  assert.equal(oversized.sources.incomplete, true);
+
+  const cold = await make('agy-safety-capped-', 'y'.repeat(4096) + '\n' + lines(go(call2, { time: '1127 04:00:00.000000' })), { maxColdScanBytes: 2048 });
+  assert.equal(cold.incomplete, true);
+  assert.equal(cold.sources.truncated, true);
+  assert.equal(cold.stage2.calls, 1);
+});
+
+test('estimates wait tokens from combined routine and heavy review characters', async t => {
+  const { write, summary } = await fixture(t);
+  await write(lines(
+    go('LLM Monitor sir_flash_lite: Trajectory formatted, length: 300', { time: '1203 16:25:10.000000' }),
+    go(call2, { time: '1203 16:25:10.100000' }),
+    go('LLM Monitor severe_internal_risks_agy: Trajectory formatted, length: 600', { time: '1203 16:25:10.200000' }),
+    go(call3, { time: '1203 16:25:10.300000' })
+  ));
+  const result = await summary();
+  const totalTokens = result.stage2.estimatedInputTokens + result.stage3.estimatedInputTokens;
+  assert.equal(result.stage2.estimatedInputTokens, 75);
+  assert.equal(result.stage3.estimatedInputTokens, 150);
+  assert.equal(result.metrics.wait.estimatedTokensLow, totalTokens);
+  assert.ok(result.metrics.wait.estimatedTokensLow <= result.metrics.wait.estimatedTokensHigh);
+  assert.equal(result.metrics.wait.estimatedTokensHigh, Math.round(totalTokens * 4 / 3));
+});
+
+test('incremental rate-limit appends update persisted buckets after an earlier fold', async t => {
+  const home = await mkdtemp(join(tmpdir(), 'agy-safety-incremental-429-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const app = join(home, 'app');
+  const logs = join(app, 'logs');
+  await mkdir(logs, { recursive: true });
+  const desktop = join(logs, 'language_server.log');
+  const statePath = join(home, 'safety-monitor-state.json');
+  const at = +new Date(2026, 10, 27, 5, 0, 0);
+  const monitor = createSafetyMonitor({
+    statePath,
+    env: { ANTIGRAVITY_USER_DATA_DIR: app, USERPROFILE: home, HOME: home }
+  });
+  await writeFile(desktop, lines(go(call2, { thread: 41, time: '1127 05:00:00.000000' })));
+  await utimes(desktop, new Date(at), new Date(at));
+  const first = await monitor.summary({ now: at });
+  assert.equal(first.stage2.calls, 1);
+  assert.equal(first.stage2.rateLimited, 0);
+  assert.equal(first.rolling5h.stage2.rateLimited, 0);
+  assert.equal(first.risk.code, 'normal');
+
+  await appendFile(desktop, lines(go('HTTP 429 Too Many Requests', { thread: 41, time: '1127 05:00:00.500000' })));
+  await utimes(desktop, new Date(at + 1000), new Date(at + 1000));
+  const after = await monitor.summary({ now: at + 1000 });
+  assert.equal(after.stage2.calls, 1);
+  assert.equal(after.stage2.rateLimited, 1);
+  assert.equal(after.rolling5h.stage2.rateLimited, 1);
+  assert.equal(after.risk.level, 'warn');
+  assert.equal(after.risk.code, 'rate_limited');
+  const persisted = JSON.parse(await readFile(statePath, 'utf8'));
+  assert.equal(Object.values(persisted.buckets).reduce((sum, bucket) => sum + (Number(bucket.stage2?.rateLimited) || 0), 0), 1);
+  const again = await monitor.summary({ now: at + 2000 });
+  assert.equal(again.stage2.rateLimited, 1);
+  assert.equal(again.rolling5h.stage2.rateLimited, 1);
+});
+
+test('dashboard requests pruning bounds persisted buckets, seen entries and files', async t => {
+  const home = await mkdtemp(join(tmpdir(), 'agy-safety-prune-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const app = join(home, 'app');
+  const logs = join(app, 'logs');
+  await mkdir(logs, { recursive: true });
+  const statePath = join(home, 'safety-monitor-state.json');
+  const base = +new Date(2026, 10, 27, 6, 0, 0);
+  const minuteKey = String(Math.floor(base / 60_000));
+  const files = Object.fromEntries(Array.from({ length: 40 }, (_, index) => [
+    `C:/logs/file-${index}.log`,
+    {
+      offset: 10, size: 10, mtimeMs: base - index, ctimeMs: base - index, ino: index + 1,
+      birthtimeMs: base - index, boundary: '', partial: '', discardLine: false, reference: base, recognizedLines: 1
+    }
+  ]));
+  await writeFile(statePath, JSON.stringify({
+    version: 1, updatedAt: base, lastEventAt: base, clearedCount: 0,
+    buckets: {
+      [minuteKey]: {
+        stage1: { reasons: { '["unknown_command",""]': 3 } },
+        stage2: { calls: 1, callsWithLength: 0, estimatedInputTokens: 0, rateLimited: 0, durationMs: 0, triggeredTrue: 0, triggeredFalse: 0 },
+        stage3: {},
+        stream: {}
+      }
+    },
+    recentHeavy: [],
+    recentEvents: [],
+    files,
+    seen: { 'old:stage2:1:1': base }
+  }));
+  const future = base + 25 * 3_600_000;
+  const monitor = createSafetyMonitor({
+    statePath,
+    now: () => future,
+    env: { ANTIGRAVITY_USER_DATA_DIR: app, USERPROFILE: home, HOME: home }
+  });
+  const snapshot = await monitor.requests();
+  assert.deepEqual(snapshot.events, []);
+  const saved = JSON.parse(await readFile(statePath, 'utf8'));
+  assert.deepEqual(saved.buckets, {});
+  assert.deepEqual(saved.seen, {});
+  assert.equal(Object.keys(saved.files).length, 32);
+});
+
+test('safety alert notifier deduplicates by risk code and respects cooldown', async t => {
+  const home = await mkdtemp(join(tmpdir(), 'agy-safety-notify-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const alerts = [];
+  let clock = 1_000_000;
+  const notify = createSafetyAlertNotifier({
+    statePath: join(home, 'notify.json'),
+    notify: payload => alerts.push(payload),
+    now: () => clock,
+    cooldownMs: 60_000
+  });
+  const risk = { level: 'warn', code: 'rate_limited', params: { windowHours: 5, rateLimited: 3, stage2Calls: 3, stage3Calls: 0 }, actions: [] };
+  assert.equal(notify(risk, 'zh-CN'), true);
+  assert.equal(notify(risk, 'zh-CN'), false);
+  clock += 60_000;
+  assert.equal(notify(risk, 'en'), true);
+  assert.equal(alerts.length, 2);
+  assert.ok(alerts[0].body.includes('限流'));
+  assert.ok(alerts[1].body.includes('rate-limited'));
+  assert.equal(notify({ level: 'normal', code: 'normal', params: {}, actions: [] }, 'zh-CN'), false);
+});
+
+test('recovers interleaved CLI stream requests from the real fixture', async t => {
+  const home = await mkdtemp(join(tmpdir(), 'agy-safety-cli-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const cliDir = join(home, '.gemini', 'antigravity-cli', 'log');
+  await mkdir(cliDir, { recursive: true });
+  const cliFile = join(cliDir, 'cli-20261123_043500.log');
+  const at = +new Date(2026, 10, 23, 4, 35, 0);
+  await writeFile(cliFile, lines(...FIXTURE.cli_normal_and_interleaved));
+  await utimes(cliFile, new Date(at), new Date(at));
+  const monitor = createSafetyMonitor({ env: { USERPROFILE: home, HOME: home }, home });
+  const result = await monitor.summary({ now: at, includeCliUsage: true });
+  assert.equal(result.stage2.calls, 1);
+  assert.equal(result.stage3.skipped, 1);
+  assert.equal(result.stage1.reasons[0].tool, 'mcp_agy-dart_fast_batch_search');
+  assert.deepEqual(result.streamRequests, {
+    total: 4,
+    mainOrOther: 3,
+    hiddenPrecheck: 1,
+    hiddenHeavy: 0,
+    hiddenTotal: 1,
+    hiddenSharePct: 25
+  });
 });
