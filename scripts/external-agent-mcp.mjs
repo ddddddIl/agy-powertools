@@ -28,7 +28,8 @@ const {
   resolveDefaultProfile,
   resolveEffectiveProfile,
   resolveParentConversationId,
-  resolveProfileForSessionRecord
+  resolveProfileForSessionRecord,
+  resolveWorkerTimeoutSettings
 } = externalAgentModule;
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -599,7 +600,7 @@ export function createExternalAgentMcpServer({
         return finalRes;
       },
       err => {
-        const timedOut = err?.code === 'TIMEOUT' || err?.name === 'TimeoutError';
+        const timedOut = err?.code === 'TIMEOUT' || err?.name === 'TimeoutError' || err?.status === 'timeout';
         const errPayload = {
           ok: false,
           sessionId: job.sessionId,
@@ -877,6 +878,7 @@ export function createExternalAgentMcpServer({
       permission: profile.permission,
       reasoningEffort: profile.effort,
       serviceTier: profile.serviceTier,
+      ...resolveWorkerTimeoutSettings(settings),
       onProgress: evt => forwardJobProgress(job, evt)
     };
     startJobPromise(job, runOpts);
@@ -994,6 +996,7 @@ export function createExternalAgentMcpServer({
       role: jobRole,
       ...(effectiveCwd ? { cwd: effectiveCwd } : {}),
       ...(resumePermission ? { permission: resumePermission } : {}),
+      ...resolveWorkerTimeoutSettings(settings),
       onProgress: evt => forwardJobProgress(job, evt)
     };
     startJobPromise(job, runOpts);

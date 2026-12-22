@@ -2239,14 +2239,14 @@ test('createExternalAgentMcpServer handles background jobs, profile validation, 
       timeoutMs: 9_999_999
     });
     assert.equal(quick1.isError, false);
-    assert.equal(Object.hasOwn(seenRunCalls[0], 'timeoutMs'), false);
-    assert.equal(Object.hasOwn(seenRunCalls[0], 'idleTimeoutMs'), false);
+    assert.equal(seenRunCalls[0].timeoutMs, 0);
+    assert.equal(seenRunCalls[0].idleTimeoutMs, 0);
     assert.equal(seenRunCalls[0].signal, undefined);
     assert.equal(seenRunCalls[0].target, 'prov_u::gpt-6.2-astra');
     assert.equal(seenRunCalls[0].permission, 'workspace-write');
 
     await callTool('agent_run', { prompt: 'QUICK_2', cwd: ws });
-    assert.equal(Object.hasOwn(seenRunCalls[1], 'timeoutMs'), false);
+    assert.equal(seenRunCalls[1].timeoutMs, 0);
 
     await callTool('agent_run', { prompt: 'QUICK_3', cwd: ws });
     await callTool('agent_run', { prompt: 'QUICK_4', cwd: ws });

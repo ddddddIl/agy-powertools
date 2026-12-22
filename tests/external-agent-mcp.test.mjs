@@ -1517,3 +1517,135 @@ test('empty profiles disable query and resume branches while locked queries reje
   assert.deepEqual(list.payload.sessions, []);
   assert.equal(JSON.stringify(list.payload).includes('Secret Profile'), false);
 });
+
+test('MCP timeout settings flow to the worker, persist timeout status, and allow resuming with the saved CLI session', async t => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'agy-mcp-timeout-'));
+  const cwd = join(dataDir, 'ws');
+  mkdirSync(cwd, { recursive: true });
+  t.after(() => rmSync(dataDir, { recursive: true, force: true }));
+  const profile = {
+    id: 'profile_timeout',
+    name: 'Timeout',
+    description: '',
+    target: 'claude::sonnet',
+    effort: '',
+    permission: 'read-only',
+    serviceTier: ''
+  };
+  writeSettings(dataDir, baseSettings([profile], {
+    externalDefaultProfileId: profile.id,
+    externalWorkerTimeoutMinutes: 30,
+    externalWorkerIdleTimeoutMinutes: 4
+  }));
+  const claudeSessionId = 'claude_12345678-1234-1234-1234-123456789abc';
+  const calls = [];
+  const service = createExternalAgentService({
+    dataDir,
+    home: dataDir,
+    listClaudeModelsFn: async () => ({
+      available: true,
+      path: '/stub/claude',
+      version: '2.1.336',
+      source: 'claude-cli',
+      fromPath: true,
+      defaultModel: '',
+      defaultEffort: '',
+      models: []
+    }),
+    runClaudeExecFn: async opts => {
+      calls.push(opts);
+      if (calls.length === 1) {
+        opts.onProgress?.({ phase: 'running', claudeSessionId });
+        throw Object.assign(new Error('Claude Code timed out after 1800000ms'), { code: 'TIMEOUT', name: 'TimeoutError' });
+      }
+      return {
+        ok: true,
+        model: 'claude-sonnet',
+        text: 'resumed after timeout',
+        claudeSessionId: opts.sessionId || claudeSessionId,
+        steps: 0,
+        usage: { inputTokens: 1, outputTokens: 1 },
+        touchedFiles: [],
+        durationMs: 7
+      };
+    }
+  });
+  const mcp = createExternalAgentMcpServer({ service, dataDir, env: {}, pluginRoot: PLUGIN_ROOT });
+
+  const launch = await callMcpTool(mcp, 'agent_run', { prompt: 'Long task', cwd });
+  assert.equal(launch.isError, false);
+  assert.equal(launch.payload.ok, true);
+  assert.equal(launch.payload.status, 'running');
+  const sessionId = launch.payload.sessionId;
+  assert.ok(sessionId);
+  await mcp.backgroundJobs.get(sessionId).promise;
+
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].timeoutMs, 1_800_000);
+  assert.equal(calls[0].idleTimeoutMs, 240_000);
+  const sessionRecord = JSON.parse(readFileSync(join(dataDir, 'external-workers', 'sessions', `${sessionId}.json`), 'utf8'));
+  assert.equal(sessionRecord.status, 'timeout');
+  assert.equal(sessionRecord.turns.at(-1).status, 'timeout');
+  assert.equal(sessionRecord.claudeSessionId, claudeSessionId);
+  const liveRecord = JSON.parse(readFileSync(join(dataDir, 'external-workers', 'live-status', `${sessionId}.json`), 'utf8'));
+  assert.equal(liveRecord.record.status, 'timeout');
+
+  const query = await callMcpTool(mcp, 'agent_run', { sessionId });
+  assert.equal(query.isError, true);
+  assert.equal(query.payload.ok, false);
+  assert.equal(query.payload.status, 'timeout');
+  assert.equal(query.payload.code, 'TIMEOUT');
+
+  const resume = await callMcpTool(mcp, 'agent_run', { sessionId, prompt: 'Continue' });
+  assert.equal(resume.isError, false);
+  assert.equal(resume.payload.sessionId, sessionId);
+  await mcp.backgroundJobs.get(sessionId).promise;
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].sessionId, claudeSessionId);
+  assert.equal(calls[1].timeoutMs, 1_800_000);
+  assert.equal(calls[1].idleTimeoutMs, 240_000);
+
+  const final = await callMcpTool(mcp, 'agent_run', { sessionId });
+  assert.equal(final.isError, false);
+  assert.equal(final.payload.ok, true);
+  assert.equal(final.payload.status, 'completed');
+  assert.equal(final.payload.text, 'resumed after timeout');
+});
+
+test('MCP forwards timeout settings and preserves timeout status when a background worker rejects with TimeoutError', async t => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'agy-mcp-timeout-reject-'));
+  const cwd = join(dataDir, 'ws');
+  mkdirSync(cwd, { recursive: true });
+  t.after(() => rmSync(dataDir, { recursive: true, force: true }));
+  writeSettings(dataDir, baseSettings([DEFAULT_PROFILE], {
+    externalDefaultProfileId: DEFAULT_PROFILE.id,
+    externalWorkerTimeoutMinutes: 30,
+    externalWorkerIdleTimeoutMinutes: 2
+  }));
+  let rejectWorker;
+  const runCalls = [];
+  const service = {
+    allocateSessionId: () => 'ext_timeout_reject_1',
+    runWorker(opts) {
+      runCalls.push(opts);
+      return new Promise((_, reject) => { rejectWorker = reject; });
+    }
+  };
+  const mcp = createExternalAgentMcpServer({ service, dataDir, env: {}, pluginRoot: PLUGIN_ROOT });
+  const launch = await callMcpTool(mcp, 'agent_run', { prompt: 'Timeout worker', cwd });
+  assert.equal(launch.isError, false);
+  assert.equal(launch.payload.status, 'running');
+  assert.equal(runCalls.length, 1);
+  assert.equal(runCalls[0].timeoutMs, 1_800_000);
+  assert.equal(runCalls[0].idleTimeoutMs, 120_000);
+
+  rejectWorker(Object.assign(new Error('worker timed out'), { name: 'TimeoutError' }));
+  await mcp.backgroundJobs.get('ext_timeout_reject_1').promise;
+
+  const query = await callMcpTool(mcp, 'agent_run', { sessionId: 'ext_timeout_reject_1' });
+  assert.equal(query.isError, true);
+  assert.equal(query.payload.ok, false);
+  assert.equal(query.payload.status, 'timeout');
+  assert.equal(query.payload.code, 'TIMEOUT');
+  assert.equal(query.payload.error, 'worker timed out');
+});
