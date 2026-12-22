@@ -1,18 +1,29 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { CACHE_ATTRIBUTION_CAUSES, analyzeCacheAttribution } from '../lib/cache-attribution.mjs';
+import {
+  CACHE_ATTRIBUTION_CAUSES,
+  CACHE_ATTRIBUTION_STATUS,
+  analyzeCacheAttribution
+} from '../lib/cache-attribution.mjs';
+import { KEEPALIVE_PROMPT } from '../lib/cache-keepalive.mjs';
 
 const BASE_MS = Date.parse('2026-01-01T00:00:00.000Z');
 const iso = (sec) => new Date(BASE_MS + sec * 1000).toISOString();
-const BANNED_HINT_RE = /TTL|Keepalive|PreInvocation|prefix_drift/i;
 const COUNT_KEYS = [
-  'ttl_idle_expiry',
-  'compaction_or_truncation',
   'model_switch',
-  'system_injection',
+  'compaction_or_truncation',
+  'ttl_idle_expiry',
   'multimodal_media',
+  'system_injection',
   'prefix_drift'
 ];
+const SYSTEM_PREAMBLE =
+  'The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.';
+const IDLE_BODY =
+  '[Notice] The conversation has been idle for 30m with background tasks or subagents still running. You can check their status or stop anything that is stuck or no longer needed.';
+const HOST_HEADER =
+  '[Message] timestamp=2026-12-03T20:48:16Z sender=system priority=MESSAGE_PRIORITY_HIGH content=';
+const IDLE_WIRE = `${SYSTEM_PREAMBLE}\n\n<SYSTEM_MESSAGE>\n${HOST_HEADER}${IDLE_BODY}\n</SYSTEM_MESSAGE>`;
 
 function step(overrides = {}) {
   const {
@@ -42,21 +53,13 @@ function step(overrides = {}) {
 
 const bust = (overrides = {}) => step({ input: 9000, cacheRead: 1000, ...overrides });
 
-function assertPlainHints(hints) {
-  for (const value of Object.values(hints)) {
-    assert.equal(typeof value, 'string');
-    assert.ok(value.trim().length > 0);
-    assert.equal(BANNED_HINT_RE.test(value), false, value);
-  }
-}
-
 function zeroCounts() {
   return {
-    ttl_idle_expiry: 0,
-    compaction_or_truncation: 0,
     model_switch: 0,
-    system_injection: 0,
+    compaction_or_truncation: 0,
+    ttl_idle_expiry: 0,
     multimodal_media: 0,
+    system_injection: 0,
     prefix_drift: 0
   };
 }
@@ -66,19 +69,23 @@ test('exports fixed cause order and handles empty input', () => {
     'model_switch',
     'compaction_or_truncation',
     'ttl_idle_expiry',
-    'system_injection',
     'multimodal_media',
+    'system_injection',
     'prefix_drift'
   ]);
+  assert.deepEqual(CACHE_ATTRIBUTION_STATUS, {
+    OK: 'ok',
+    TRANSCRIPT_TOO_LARGE: 'transcript_too_large'
+  });
   for (const input of [[], null, undefined, 'bad', {}]) {
     const result = analyzeCacheAttribution(input);
+    assert.equal(result.status, 'ok');
     assert.equal(result.ttlSec, 300);
     assert.deepEqual(result.counts, zeroCounts());
     assert.deepEqual(Object.keys(result.counts), COUNT_KEYS);
     assert.equal(result.totalBusts, 0);
     assert.equal(result.latest, null);
-    assert.deepEqual(Object.keys(result.byCauseHint).sort(), [...CACHE_ATTRIBUTION_CAUSES].sort());
-    assertPlainHints(result.byCauseHint);
+    assert.equal('byCauseHint' in result, false);
   }
 });
 
@@ -101,7 +108,7 @@ test('hot cache hits do not trigger attribution', () => {
   assert.deepEqual(result.counts, zeroCounts());
 });
 
-test('model_switch wins over all lower-priority signals', () => {
+test('model_switch wins over all lower-priority signals and exposes structured params', () => {
   const result = analyzeCacheAttribution([
     step({ at: iso(0), model: 'model-a' }),
     { type: 'COMPACT', created_at: iso(1) },
@@ -111,15 +118,16 @@ test('model_switch wins over all lower-priority signals', () => {
   ]);
   assert.deepEqual(result.counts, { ...zeroCounts(), model_switch: 1 });
   assert.equal(result.totalBusts, 1);
-  assert.equal(result.latest.cause, 'model_switch');
-  assert.equal(result.latest.at, iso(400));
-  assert.equal(result.latest.gapSec, 400);
-  assert.equal(typeof result.latest.detail, 'string');
-  assert.equal(BANNED_HINT_RE.test(result.latest.detail), false);
-  assertPlainHints(result.byCauseHint);
+  assert.deepEqual(result.latest, {
+    cause: 'model_switch',
+    at: iso(400),
+    gapSec: 400,
+    params: { prevModel: 'model-a', model: 'model-b' }
+  });
+  assert.equal('detail' in result.latest, false);
 });
 
-test('compaction signal wins over ttl, system and media', () => {
+test('compaction signal wins over ttl, media and system', () => {
   const explicit = analyzeCacheAttribution([
     step({ at: iso(0) }),
     { type: 'COMPACT', created_at: iso(1) },
@@ -129,6 +137,7 @@ test('compaction signal wins over ttl, system and media', () => {
   ]);
   assert.deepEqual(explicit.counts, { ...zeroCounts(), compaction_or_truncation: 1 });
   assert.equal(explicit.latest.cause, 'compaction_or_truncation');
+  assert.deepEqual(explicit.latest.params, { explicitCompaction: true });
   assert.equal(explicit.totalBusts, 1);
 
   const slash = analyzeCacheAttribution([
@@ -140,6 +149,7 @@ test('compaction signal wins over ttl, system and media', () => {
   ]);
   assert.deepEqual(slash.counts, { ...zeroCounts(), compaction_or_truncation: 1 });
   assert.equal(slash.latest.cause, 'compaction_or_truncation');
+  assert.deepEqual(slash.latest.params, { explicitCompaction: true });
 
   const shrink = analyzeCacheAttribution([
     step({ at: iso(0), input: 1000, cacheRead: 9000 }),
@@ -149,25 +159,29 @@ test('compaction signal wins over ttl, system and media', () => {
   ]);
   assert.deepEqual(shrink.counts, { ...zeroCounts(), compaction_or_truncation: 1 });
   assert.equal(shrink.latest.cause, 'compaction_or_truncation');
+  assert.deepEqual(shrink.latest.params, { explicitCompaction: false });
 });
 
-test('ttl_idle_expiry uses fixed 300 second default with exact boundary', () => {
+test('ttl_idle_expiry uses fixed 300 second default with exact boundary and params', () => {
   const below = analyzeCacheAttribution([step({ at: iso(0) }), bust({ at: iso(299) })]);
   assert.equal(below.ttlSec, 300);
   assert.deepEqual(below.counts, { ...zeroCounts(), prefix_drift: 1 });
   assert.equal(below.latest.cause, 'prefix_drift');
   assert.equal(below.latest.gapSec, 299);
+  assert.deepEqual(below.latest.params, {});
 
   const atBoundary = analyzeCacheAttribution([step({ at: iso(0) }), bust({ at: iso(300) })]);
   assert.equal(atBoundary.ttlSec, 300);
   assert.deepEqual(atBoundary.counts, { ...zeroCounts(), ttl_idle_expiry: 1 });
-  assert.equal(atBoundary.latest.cause, 'ttl_idle_expiry');
-  assert.equal(atBoundary.latest.gapSec, 300);
-  assert.match(atBoundary.latest.detail, /300/);
-  assertPlainHints(atBoundary.byCauseHint);
+  assert.deepEqual(atBoundary.latest, {
+    cause: 'ttl_idle_expiry',
+    at: iso(300),
+    gapSec: 300,
+    params: { gapSec: 300 }
+  });
 });
 
-test('ttl_idle_expiry wins over system and media at boundary', () => {
+test('ttl_idle_expiry wins over multimodal and system signals at boundary', () => {
   const result = analyzeCacheAttribution([
     step({ at: iso(0) }),
     { type: 'SYSTEM_MESSAGE', created_at: iso(1), content: 'system note' },
@@ -176,18 +190,44 @@ test('ttl_idle_expiry wins over system and media at boundary', () => {
   ]);
   assert.deepEqual(result.counts, { ...zeroCounts(), ttl_idle_expiry: 1 });
   assert.equal(result.latest.cause, 'ttl_idle_expiry');
+  assert.deepEqual(result.latest.params, { gapSec: 300 });
 });
 
-test('system_injection wins over multimodal media', () => {
+test('multimodal_media takes priority over system_injection', () => {
   const result = analyzeCacheAttribution([
     step({ at: iso(0) }),
     { type: 'SYSTEM_MESSAGE', created_at: iso(1), content: 'system note' },
     { type: 'USER_INPUT', created_at: iso(2), content: 'media', media: [{ type: 'image' }] },
     bust({ at: iso(10) })
   ]);
+  assert.deepEqual(result.counts, { ...zeroCounts(), multimodal_media: 1 });
+  assert.equal(result.latest.cause, 'multimodal_media');
+  assert.deepEqual(result.latest.params, {});
+  assert.equal(result.totalBusts, 1);
+});
+
+test('system_injection is reported for genuine system message steps', () => {
+  const result = analyzeCacheAttribution([
+    step({ at: iso(0) }),
+    { type: 'SYSTEM_MESSAGE', created_at: iso(1), content: 'system note' },
+    bust({ at: iso(10) })
+  ]);
   assert.deepEqual(result.counts, { ...zeroCounts(), system_injection: 1 });
   assert.equal(result.latest.cause, 'system_injection');
-  assert.equal(result.totalBusts, 1);
+  assert.deepEqual(result.latest.params, {});
+
+  for (const extra of [
+    { type: 'SYSTEM', content: 'system update' },
+    { type: 'GENERIC', role: 'system', content: 'system role update' },
+    { type: 'GENERIC', role: 'developer', content: 'developer update' }
+  ]) {
+    const roleResult = analyzeCacheAttribution([
+      step({ at: iso(0) }),
+      { created_at: iso(1), ...extra },
+      bust({ at: iso(10) })
+    ]);
+    assert.deepEqual(roleResult.counts, { ...zeroCounts(), system_injection: 1 });
+  }
 });
 
 test('multimodal_media triggers on media and image content blocks', () => {
@@ -198,6 +238,7 @@ test('multimodal_media triggers on media and image content blocks', () => {
   ]);
   assert.deepEqual(mediaStep.counts, { ...zeroCounts(), multimodal_media: 1 });
   assert.equal(mediaStep.latest.cause, 'multimodal_media');
+  assert.deepEqual(mediaStep.latest.params, {});
 
   const imageBlock = analyzeCacheAttribution([
     step({ at: iso(0) }),
@@ -213,23 +254,136 @@ test('multimodal_media triggers on media and image content blocks', () => {
   ]);
   assert.deepEqual(imageBlock.counts, { ...zeroCounts(), multimodal_media: 1 });
   assert.equal(imageBlock.latest.cause, 'multimodal_media');
-  assertPlainHints(imageBlock.byCauseHint);
 });
 
-test('prefix_drift is used when no cause matches and ignores keepalive system messages', () => {
+test('prefix_drift is used when no cause matches and ignores keepalive prompts and markers', () => {
   const plain = analyzeCacheAttribution([step({ at: iso(0) }), bust({ at: iso(10) })]);
   assert.deepEqual(plain.counts, { ...zeroCounts(), prefix_drift: 1 });
   assert.equal(plain.latest.cause, 'prefix_drift');
   assert.equal(plain.latest.gapSec, 10);
-  assertPlainHints(plain.byCauseHint);
+  assert.deepEqual(plain.latest.params, {});
 
-  const keepalive = analyzeCacheAttribution([
-    step({ at: iso(0) }),
+  for (const keepalive of [
     { type: 'SYSTEM_MESSAGE', created_at: iso(1), content: '[agy-dart TTL Keepalive] ping' },
+    { type: 'SYSTEM_MESSAGE', created_at: iso(1), content: '[agy-dart TTL保活] ping' },
+    { type: 'USER_INPUT', created_at: iso(1), content: KEEPALIVE_PROMPT },
+    { type: 'USER_INPUT', created_at: iso(1), content: `<USER_REQUEST>${KEEPALIVE_PROMPT}</USER_REQUEST>` },
+    {
+      type: 'USER_INPUT',
+      created_at: iso(1),
+      content: KEEPALIVE_PROMPT,
+      media: [{ type: 'image', mimeType: 'image/png' }]
+    }
+  ]) {
+    const result = analyzeCacheAttribution([step({ at: iso(0) }), keepalive, bust({ at: iso(10) })]);
+    assert.deepEqual(result.counts, { ...zeroCounts(), prefix_drift: 1 });
+    assert.equal(result.latest.cause, 'prefix_drift');
+  }
+});
+
+test('USER_INPUT wrapping or mentioning SYSTEM_MESSAGE is not system injection', () => {
+  for (const content of [
+    `${SYSTEM_PREAMBLE}\n<SYSTEM_MESSAGE>updated instructions</SYSTEM_MESSAGE>\n<USER_REQUEST>hello</USER_REQUEST>`,
+    'Please explain what <SYSTEM_MESSAGE> means in this transcript',
+    '<SYSTEM_MESSAGE>quoted by the user</SYSTEM_MESSAGE>'
+  ]) {
+    const result = analyzeCacheAttribution([
+      step({ at: iso(0) }),
+      { type: 'USER_INPUT', created_at: iso(1), content },
+      bust({ at: iso(10) })
+    ]);
+    assert.deepEqual(result.counts, { ...zeroCounts(), prefix_drift: 1 });
+    assert.equal(result.latest.cause, 'prefix_drift');
+  }
+});
+
+test('compaction text only applies to system message steps and checkpoint rules stay intact', () => {
+  for (const content of [
+    'The conversation was compacted in a previous session.',
+    'context has been truncated by the tool output'
+  ]) {
+    const userResult = analyzeCacheAttribution([
+      step({ at: iso(0) }),
+      { type: 'USER_INPUT', created_at: iso(1), content },
+      bust({ at: iso(10) })
+    ]);
+    assert.deepEqual(userResult.counts, { ...zeroCounts(), prefix_drift: 1 });
+    assert.equal(userResult.latest.cause, 'prefix_drift');
+  }
+
+  const systemResult = analyzeCacheAttribution([
+    step({ at: iso(0) }),
+    { type: 'SYSTEM_MESSAGE', created_at: iso(1), content: 'conversation was compacted' },
     bust({ at: iso(10) })
   ]);
-  assert.deepEqual(keepalive.counts, { ...zeroCounts(), prefix_drift: 1 });
-  assert.equal(keepalive.latest.cause, 'prefix_drift');
+  assert.deepEqual(systemResult.counts, { ...zeroCounts(), compaction_or_truncation: 1 });
+  assert.equal(systemResult.latest.cause, 'compaction_or_truncation');
+  assert.deepEqual(systemResult.latest.params, { explicitCompaction: true });
+});
+
+test('tail async notifications do not count as system_injection', () => {
+  const notifications = [
+    {
+      type: 'SYSTEM_MESSAGE',
+      source: 'SYSTEM',
+      created_at: iso(1),
+      content:
+        '[agy-powertools external-worker wakeup]\n' +
+        JSON.stringify({ v: 1, event: 'external_worker_ready', batchId: 'batch_1', ready: [] }) +
+        '\nNext step: Call agent_run({ sessionId }) to check a session status or result.'
+    },
+    {
+      type: 'SYSTEM_MESSAGE',
+      source: 'SYSTEM',
+      created_at: iso(1),
+      content: HOST_HEADER.replace('sender=system', 'sender=conv/task-1') + 'exited with code 0'
+    },
+    {
+      type: 'SYSTEM_MESSAGE',
+      source: 'SYSTEM',
+      created_at: iso(1),
+      content: `${SYSTEM_PREAMBLE}\n\n<SYSTEM_MESSAGE>\n${HOST_HEADER.replace(
+        'sender=system',
+        'sender=conv/task-2'
+      )}Command exited with code 1.\n</SYSTEM_MESSAGE>`
+    },
+    {
+      type: 'SYSTEM_MESSAGE',
+      source: 'SYSTEM',
+      created_at: iso(1),
+      content: 'Task id "task-7" finished with result: ok'
+    },
+    {
+      type: 'SYSTEM_MESSAGE',
+      source: 'SYSTEM',
+      created_at: iso(1),
+      content: IDLE_WIRE
+    }
+  ];
+  for (const notification of notifications) {
+    const result = analyzeCacheAttribution([
+      step({ at: iso(0) }),
+      notification,
+      bust({ at: iso(10) })
+    ]);
+    assert.deepEqual(result.counts, { ...zeroCounts(), prefix_drift: 1 });
+    assert.equal(result.latest.cause, 'prefix_drift');
+  }
+
+  const mixed = analyzeCacheAttribution([
+    step({ at: iso(0) }),
+    notifications[0],
+    { type: 'SYSTEM_MESSAGE', source: 'SYSTEM', created_at: iso(2), content: 'new real system instruction' },
+    bust({ at: iso(10) })
+  ]);
+  assert.deepEqual(mixed.counts, { ...zeroCounts(), system_injection: 1 });
+  assert.equal(mixed.latest.cause, 'system_injection');
+});
+
+test('prefix_drift is used when no cause matches', () => {
+  const result = analyzeCacheAttribution([step({ at: iso(0) }), bust({ at: iso(10) })]);
+  assert.equal(result.totalBusts, 1);
+  assert.equal(result.latest.cause, 'prefix_drift');
 });
 
 test('zero cache read counts as a cold miss', () => {
@@ -323,7 +477,7 @@ test('inclusive gateway cache reporting is normalized correctly', () => {
   assert.equal(result.latest.cause, 'prefix_drift');
 });
 
-test('counts accumulate, latest tracks the newest event and hints update per cause', () => {
+test('counts accumulate and latest tracks the newest structured event', () => {
   const result = analyzeCacheAttribution([
     step({ at: iso(0) }),
     bust({ at: iso(400), model: 'model-a' }),
@@ -332,23 +486,20 @@ test('counts accumulate, latest tracks the newest event and hints update per cau
     bust({ at: iso(920), model: 'model-b' })
   ]);
   assert.deepEqual(result.counts, {
-    ttl_idle_expiry: 2,
-    compaction_or_truncation: 0,
     model_switch: 1,
-    system_injection: 0,
+    compaction_or_truncation: 0,
+    ttl_idle_expiry: 2,
     multimodal_media: 0,
+    system_injection: 0,
     prefix_drift: 1
   });
   assert.equal(result.totalBusts, 4);
-  assert.equal(result.latest.cause, 'ttl_idle_expiry');
-  assert.equal(result.latest.at, iso(920));
-  assert.equal(result.latest.gapSec, 500);
-  assert.match(result.latest.detail, /500/);
-  assert.match(result.byCauseHint.ttl_idle_expiry, /500/);
-  assert.doesNotMatch(result.byCauseHint.ttl_idle_expiry, /400/);
-  assert.match(result.byCauseHint.model_switch, /model-a/);
-  assert.match(result.byCauseHint.model_switch, /model-b/);
-  assertPlainHints(result.byCauseHint);
+  assert.deepEqual(result.latest, {
+    cause: 'ttl_idle_expiry',
+    at: iso(920),
+    gapSec: 500,
+    params: { gapSec: 500 }
+  });
 });
 
 test('system messages before the first usage turn do not attribute later bursts', () => {
@@ -369,6 +520,74 @@ test('missing timestamps produce null gapSec and skip idle attribution', () => {
   assert.deepEqual(result.counts, { ...zeroCounts(), prefix_drift: 1 });
   assert.equal(result.latest.gapSec, null);
   assert.equal(result.latest.at, null);
+  assert.deepEqual(result.latest.params, {});
+});
+
+test('time fields started_at, startedAt, created_at_ms and message.created_at are supported', () => {
+  const cases = [
+    {
+      name: 'started_at',
+      first: { started_at: iso(0) },
+      second: { started_at: iso(300) },
+      expectedAt: iso(300)
+    },
+    {
+      name: 'startedAt',
+      first: { startedAt: iso(0) },
+      second: { startedAt: iso(300) },
+      expectedAt: iso(300)
+    },
+    {
+      name: 'created_at_ms',
+      first: { created_at_ms: BASE_MS },
+      second: { created_at_ms: BASE_MS + 300 * 1000 },
+      expectedAt: BASE_MS + 300 * 1000
+    },
+    {
+      name: 'message.created_at',
+      first: { message: { created_at: iso(0) } },
+      second: { message: { created_at: iso(300) } },
+      expectedAt: iso(300)
+    },
+    {
+      name: 'message.timestamp',
+      first: { message: { timestamp: iso(0) } },
+      second: { message: { timestamp: iso(300) } },
+      expectedAt: iso(300)
+    }
+  ];
+  for (const item of cases) {
+    const result = analyzeCacheAttribution([
+      step({ at: null, ...item.first }),
+      bust({ at: null, ...item.second })
+    ]);
+    assert.deepEqual(result.counts, { ...zeroCounts(), ttl_idle_expiry: 1 }, item.name);
+    assert.equal(result.latest.cause, 'ttl_idle_expiry', item.name);
+    assert.equal(result.latest.gapSec, 300, item.name);
+    assert.equal(result.latest.at, item.expectedAt, item.name);
+    assert.deepEqual(result.latest.params, { gapSec: 300 }, item.name);
+  }
+
+  const withSystem = analyzeCacheAttribution([
+    step({ at: null, started_at: iso(0) }),
+    { type: 'SYSTEM_MESSAGE', created_at: iso(1), content: 'system note' },
+    bust({ at: null, started_at: iso(300) })
+  ]);
+  assert.deepEqual(withSystem.counts, { ...zeroCounts(), ttl_idle_expiry: 1 });
+  assert.equal(withSystem.latest.cause, 'ttl_idle_expiry');
+});
+
+test('transcriptOversized returns explicit transcript_too_large status', () => {
+  const result = analyzeCacheAttribution([step({ at: iso(0) }), bust({ at: iso(300) })], {
+    ttlSec: 600,
+    transcriptOversized: true
+  });
+  assert.equal(result.status, 'transcript_too_large');
+  assert.equal(result.status, CACHE_ATTRIBUTION_STATUS.TRANSCRIPT_TOO_LARGE);
+  assert.equal(result.ttlSec, 600);
+  assert.deepEqual(result.counts, zeroCounts());
+  assert.equal(result.totalBusts, 0);
+  assert.equal(result.latest, null);
 });
 
 test('subagent steps do not pollute primary usage chain', () => {
@@ -405,6 +624,7 @@ test('non-compaction CHECKPOINT between turns is not attributed as compaction', 
   ]);
   assert.deepEqual(summary.counts, { ...zeroCounts(), compaction_or_truncation: 1 });
   assert.equal(summary.latest.cause, 'compaction_or_truncation');
+  assert.deepEqual(summary.latest.params, { explicitCompaction: true });
 });
 
 test('non-compaction CHECKPOINT usage does not pollute primary usage chain', () => {
@@ -422,21 +642,6 @@ test('non-compaction CHECKPOINT usage does not pollute primary usage chain', () 
   assert.deepEqual(result.counts, { ...zeroCounts(), prefix_drift: 1 });
   assert.equal(result.totalBusts, 1);
   assert.equal(result.latest.cause, 'prefix_drift');
-});
-
-test('SYSTEM_MESSAGE wrapped in USER_INPUT is recognized as system injection', () => {
-  const result = analyzeCacheAttribution([
-    step({ at: iso(0) }),
-    {
-      type: 'USER_INPUT',
-      created_at: iso(1),
-      content:
-        'The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n<SYSTEM_MESSAGE>updated instructions</SYSTEM_MESSAGE>\n<USER_REQUEST>hello</USER_REQUEST>'
-    },
-    bust({ at: iso(10) })
-  ]);
-  assert.deepEqual(result.counts, { ...zeroCounts(), system_injection: 1 });
-  assert.equal(result.latest.cause, 'system_injection');
 });
 
 test('tiny context fluctuations below threshold are not reported as busts', () => {
