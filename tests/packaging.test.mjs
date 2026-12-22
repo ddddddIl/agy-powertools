@@ -622,6 +622,7 @@ test('cache guard modules and hook script are required in release archives and u
     'lib/idle-wakeup-guard.mjs',
     'lib/cache-attribution.mjs',
     'lib/cache-keepalive.mjs',
+    'lib/cache-breakeven.mjs',
     'scripts/cache-guard-hook.mjs'
   ];
   for (const path of cacheRequired) {
@@ -630,7 +631,7 @@ test('cache guard modules and hook script are required in release archives and u
     assert.throws(() => validatePackage({ ...bundle, files }), error => error.message.includes(path));
   }
   const updateMgrSrc = readFileSync(join(repoRoot, 'lib', 'update-manager.mjs'), 'utf8');
-  for (const name of ['cache-session-state', 'idle-wakeup-guard', 'cache-attribution', 'cache-keepalive']) {
+  for (const name of ['cache-session-state', 'idle-wakeup-guard', 'cache-attribution', 'cache-keepalive', 'cache-breakeven']) {
     assert.ok(updateMgrSrc.includes(`'${name}'`), `update-manager.mjs must bootstrap ${name}`);
   }
   const hooks = JSON.parse(readFileSync(join(repoRoot, 'hooks.json'), 'utf8'));
