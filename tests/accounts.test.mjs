@@ -370,6 +370,9 @@ function createPanelHarness(accountsData, opts = {}, hooks = {}) {
   const dashboardCode = readFileSync(new URL('../lib/dashboard.mjs', import.meta.url), 'utf8').replaceAll('export function', 'function');
   const helperCode = readFileSync(new URL('../lib/account-helpers.mjs', import.meta.url), 'utf8').replaceAll('export function', 'function');
   const panelsCode = readFileSync(new URL('../lib/native-panels.js', import.meta.url), 'utf8');
+  const cacheBreakevenCode = readFileSync(new URL('../lib/cache-breakeven.mjs', import.meta.url), 'utf8')
+    .replaceAll('export const', 'const')
+    .replaceAll('export function', 'function');
   const context = vm.createContext({
     React,
     ReactDOM: hooks.ReactDOM,
@@ -406,6 +409,7 @@ function createPanelHarness(accountsData, opts = {}, hooks = {}) {
   });
   vm.runInContext(`(() => { ${dashboardCode}\n${helperCode}\nglobalThis.__agyDashboard = { modelIdentity, timestampToMs, resolveWeeklyQuotaWindow, dateRange, summarizeRequests, subscriptionIdentity, distributionModels, summarizeDevices, distributionDevices, projectIdentity, summarizeProjects, distributionProjects }; globalThis.__agyAccounts = { resolveCurrentAccount, quotaGroupMeta, resolveModelQuotaGroup, accountBucketStatus, summarizeAccountQuota, formatRelativeTime, formatResetCountdown, formatCompactCountdown, accountInitials, selectAutoSwitchCandidate, weeklyPaceSummary }; globalThis.__agyQuota = { weeklyPaceSummary }; })();`, context);
   vm.runInContext(readFileSync(new URL('../lib/native-external-effective.js', import.meta.url), 'utf8'), context);
+  vm.runInContext(cacheBreakevenCode, context);
   vm.runInContext(panelsCode, context);
   const currentOpts = { enabled: true, language: 'zh-CN', overviewRange: 'weeklyQuota', titlebarQuickPanel: true, multiAccount: true, accountSwitcher: true, accountViewMode: 'list', accountQuotaWindow: '5h', autoSwitchAccount: false, autoSwitchQuotaGroup: 'any', proxyEnabled: false, ...opts };
   const panels = context.__agyPanels({

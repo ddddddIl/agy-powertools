@@ -14,6 +14,11 @@ import { nativeSource, sendHostReply } from '../lib/native-host.mjs';
 const externalEffectiveSource = readFileSync(new URL('../lib/native-external-effective.js', import.meta.url), 'utf8');
 const withExternalEffective = code => `${externalEffectiveSource}
 ${code}`;
+const cacheBreakevenSource = readFileSync(new URL('../lib/cache-breakeven.mjs', import.meta.url), 'utf8')
+  .replaceAll('export const', 'const')
+  .replaceAll('export function', 'function');
+const withCacheBreakeven = code => `${cacheBreakevenSource}
+${code}`;
 
 const source = withExternalEffective(readFileSync(new URL('../lib/native-ui.js', import.meta.url), 'utf8'));
 
@@ -3549,7 +3554,7 @@ test('management Page scrolls within its tab viewport, keeps its header fixed, a
     UP: wrapTag('UP'),
     XP: wrapTag('XP')
   });
-  vm.runInContext(panelsCode, ctx);
+  vm.runInContext(withCacheBreakeven(panelsCode), ctx);
   let mockDashboard = null;
   const panels = ctx.__agyPanels({
     t: v => v,
@@ -4283,7 +4288,7 @@ test('Issue #88: exportSettings/importSettings handle downloads, size guards, cr
     HC: wrapTag('HC'), IC: wrapTag('IC'), JC: wrapTag('JC'),
     VP: wrapTag('VP'), TP: wrapTag('TP'), UP: wrapTag('UP'), XP: wrapTag('XP')
   });
-  vm.runInContext(panelsCode, panelCtx);
+  vm.runInContext(withCacheBreakeven(panelsCode), panelCtx);
 
   let exportCalls = 0;
   const importPayloads = [];
@@ -4710,7 +4715,7 @@ test('import validation error codes localize across zh-TW, en, fr, and ja withou
       VP: wrapTag('VP'), TP: wrapTag('TP'), UP: wrapTag('UP'), XP: wrapTag('XP')
     });
     vm.runInContext(i18nSrc, panelCtx);
-    vm.runInContext(panelsSrc, panelCtx);
+    vm.runInContext(withCacheBreakeven(panelsSrc), panelCtx);
 
     const currentOpts = { enabled: true, language: lang, multiAccount: false, contextLimit: 0, sidebarProjectLimit: 0, overviewRange: 'weeklyQuota', pricingMode: 'standard' };
     const panels = panelCtx.__agyPanels({
@@ -5205,7 +5210,7 @@ test('About panel surfaces update.install error message when request rejects (Is
     Sy: ({ children }) => children,
     Wz: ({ children }) => children
   });
-  vm.runInContext(panelsSrc, ctx);
+  vm.runInContext(withCacheBreakeven(panelsSrc), ctx);
   const panels = ctx.__agyPanels({
     adapter: { router: () => ({ navigate() {} }) },
     t: s => s,
@@ -5854,7 +5859,7 @@ test('Settings macDirectLauncher row renders only on macOS, toggles Create vs Re
       return { ...node, children: Array.isArray(node.children) ? node.children.map(expandStateful) : node.children };
     };
     vm.runInContext(i18nSrc, ctx);
-    vm.runInContext(panelsSrc, ctx);
+    vm.runInContext(withCacheBreakeven(panelsSrc), ctx);
     const panels = ctx.__agyPanels({
       adapter: { router: () => ({ navigate() {} }) },
       t: s => s,
@@ -6286,7 +6291,7 @@ test('QuickPopover tracks available width and preserves its content and width du
     XP: 'switch'
   });
 
-  vm.runInContext(panelsCode, ctx);
+  vm.runInContext(withCacheBreakeven(panelsCode), ctx);
   const panels = ctx.__agyPanels({
     t: v => v,
     options: () => ({ enabled: true, titlebarQuickPanel: quickEnabled, language: 'zh-CN' }),
@@ -7394,7 +7399,7 @@ test('Issue #114: Settings panel places pinOverview below keepOverviewOpen under
     UP: 'row',
     XP: 'switch'
   });
-  vm.runInContext(panelsCode, ctx);
+  vm.runInContext(withCacheBreakeven(panelsCode), ctx);
   let opts = { enabled: true, language: 'zh-CN', keepOverviewOpen: true, pinOverview: false };
   const panels = ctx.__agyPanels({
     t: s => s,
@@ -8032,7 +8037,7 @@ test('Settings Advanced 6th category tab renders inline Beta tags, dropdowns, cu
     XP: props => ({ type: 'switch', props, children: [] })
   });
   vm.runInContext(i18nCode, ctx);
-  vm.runInContext(panelsCode, ctx);
+  vm.runInContext(withCacheBreakeven(panelsCode), ctx);
   const panels = ctx.__agyPanels({
     t: s => s,
     options: () => opts,
@@ -8496,7 +8501,7 @@ test('MultiDeviceSyncSection skips loadSyncStatus while disabled, loads on deman
   });
   vm.runInContext(`(() => { ${dashboardSrc}; globalThis.__agyDashboard = { modelIdentity, timestampToMs, resolveWeeklyQuotaWindow, dateRange, summarizeRequests, subscriptionIdentity, distributionModels, summarizeDevices, distributionDevices, annotateCacheAnomalies, isBufferedTailFlush, resolveRequestSpeed, robustPeakTps }; })();`, ctx);
   vm.runInContext(i18nSrc, ctx);
-  vm.runInContext(panelsSrc, ctx);
+  vm.runInContext(withCacheBreakeven(panelsSrc), ctx);
 
   const expandStateful = node => {
     if (!node || typeof node !== 'object') return node;
@@ -11882,7 +11887,7 @@ test('Requests table formats timestamps as 19-char YYYY-MM-DD HH:mm:ss across lo
     Uy: props => ({ type: 'button', props, children: props.children || [] }),
     dq: props => ({ type: 'icon', props, children: [] })
   });
-  vm.runInContext(withExternalEffective(readFileSync('lib/native-panels.js', 'utf8')), ctx);
+  vm.runInContext(withCacheBreakeven(withExternalEffective(readFileSync('lib/native-panels.js', 'utf8'))), ctx);
 
   const expand = node => !node || typeof node !== 'object' ? node : Array.isArray(node) ? node.map(expand) : typeof node.type === 'function' ? expand(node.type({ ...(node.props || {}), children: node.children })) : { ...node, children: Array.isArray(node.children) ? node.children.map(expand) : node.children };
   const findByTestId = (node, id) => !node || typeof node !== 'object' ? null : Array.isArray(node) ? node.reduce((hit, n) => hit || findByTestId(n, id), null) : node.props?.['data-testid'] === id ? node : findByTestId(node.children, id);
@@ -12082,7 +12087,7 @@ test('SubagentWorkspaceView selection quote renders clamped floating pill, attac
     kT: passThrough, lT: passThrough, mT: passThrough, nT: passThrough,
     setInterval: () => 1, clearInterval() {}, setTimeout: () => 1, clearTimeout() {}
   });
-  vm.runInContext(panelsSrc, ctx);
+  vm.runInContext(withCacheBreakeven(panelsSrc), ctx);
 
   const sessionA = {
     sessionId: 'sub_q_a',
@@ -12409,7 +12414,7 @@ test('Issue #205: progressOrb sub-toggle nests under Task Progress in Settings a
     Sy: ({ children }) => children,
     Wz: ({ children }) => children
   });
-  vm.runInContext(panelsSrc, ctx);
+  vm.runInContext(withCacheBreakeven(panelsSrc), ctx);
 
   const collect = (node, out = []) => {
     if (!node || typeof node !== 'object') return out;
@@ -12618,7 +12623,7 @@ test('Issue #215 & PR #162: ProgressOrb keeps animating under prefers-reduced-mo
       useSyncExternalStore: (_, g) => g()
     }
   });
-  vm.runInContext(panelsSrc, ctx);
+  vm.runInContext(withCacheBreakeven(panelsSrc), ctx);
 
   const panels = ctx.__agyPanels({
     t: s => s,
@@ -13442,7 +13447,7 @@ test('Overview model statistics table displays Avg TTFT column after Cost with b
   });
   vm.runInContext(`(() => { ${dashboardSrc}; globalThis.__agyDashboard = { modelIdentity, timestampToMs, resolveWeeklyQuotaWindow, dateRange, summarizeRequests, subscriptionIdentity, distributionModels, summarizeDevices, distributionDevices, annotateCacheAnomalies, isBufferedTailFlush, resolveRequestSpeed, robustPeakTps }; })();`, ctx);
   vm.runInContext(i18nSrc, ctx);
-  vm.runInContext(panelsSrc, ctx);
+  vm.runInContext(withCacheBreakeven(panelsSrc), ctx);
 
   const expand = node => {
     if (!node || typeof node !== 'object') return node;
@@ -18289,7 +18294,7 @@ test('Overview renders the Codex row only with both options and keeps the collap
     setTimeout: () => 1, clearTimeout() {}, dq: 'icon',
     __agyAccounts: { formatResetCountdown: () => 'Resets in 1h' }
   });
-  vm.runInContext(withExternalEffective(readFileSync(new URL('../lib/native-panels.js', import.meta.url), 'utf8')), ctx);
+  vm.runInContext(withCacheBreakeven(withExternalEffective(readFileSync(new URL('../lib/native-panels.js', import.meta.url), 'utf8'))), ctx);
   const panels = ctx.__agyPanels({
     options: () => options, account: () => ({ groups }), codexQuota: () => quota,
     refreshCodexQuota: () => { refreshes++; }, t: s => s

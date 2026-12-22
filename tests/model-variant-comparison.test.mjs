@@ -112,6 +112,9 @@ test('nativeSource exposes summarizeModelVariants and all 13 locales translate L
 
 test('Overview Model statistics renders collapsible variant sub-rows, guards keyboard focus, and drills down with exact variant filtering', () => {
   const panelsCode = readFileSync(new URL('../lib/native-panels.js', import.meta.url), 'utf8');
+  const cacheBreakevenCode = readFileSync(new URL('../lib/cache-breakeven.mjs', import.meta.url), 'utf8')
+    .replaceAll('export const', 'const')
+    .replaceAll('export function', 'function');
   const dashboardCode = readFileSync(new URL('../lib/dashboard.mjs', import.meta.url), 'utf8').replace(/^export\s+/gm, '');
   const helperCode = readFileSync(new URL('../lib/account-helpers.mjs', import.meta.url), 'utf8').replace(/^export\s+/gm, '');
   const i18nCode = readFileSync(new URL('../lib/native-i18n.js', import.meta.url), 'utf8');
@@ -180,6 +183,7 @@ test('Overview Model statistics renders collapsible variant sub-rows, guards key
   });
   vm.runInContext(i18nCode, ctx);
   vm.runInContext(`(() => { ${dashboardCode}\n${helperCode}\nglobalThis.__agyDashboard = { modelIdentity, timestampToMs, resolveWeeklyQuotaWindow, dateRange, summarizeRequests, subscriptionIdentity, distributionModels, summarizeDevices, distributionDevices, projectIdentity, summarizeProjects, distributionProjects, classifyModelRouting, annotateModelRoutingSwitches, summarizeResponseModels, summarizeModelVariants }; globalThis.__agyAccounts = { resolveCurrentAccount, quotaGroupMeta, resolveModelQuotaGroup, accountBucketStatus, summarizeAccountQuota, formatRelativeTime, formatResetCountdown, formatCompactCountdown, accountInitials, selectAutoSwitchCandidate }; })();`, ctx);
+  vm.runInContext(cacheBreakevenCode, ctx);
   vm.runInContext(panelsCode, ctx);
 
   const opts = { enabled: true, language: 'zh-CN', overviewRange: '30d', multiAccount: false, syncSharedQuotaPool: false };

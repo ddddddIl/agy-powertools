@@ -96,6 +96,9 @@ function createPanelsContext({ dashboard, settings = {}, language = 'zh-CN', lis
   const dashboardCode = readFileSync(new URL('../lib/dashboard.mjs', import.meta.url), 'utf8').replaceAll('export function', 'function');
   const helperCode = readFileSync(new URL('../lib/account-helpers.mjs', import.meta.url), 'utf8').replaceAll('export function', 'function');
   const panelsCode = readFileSync(new URL('../lib/native-panels.js', import.meta.url), 'utf8');
+  const cacheBreakevenCode = readFileSync(new URL('../lib/cache-breakeven.mjs', import.meta.url), 'utf8')
+    .replaceAll('export const', 'const')
+    .replaceAll('export function', 'function');
   const currentOpts = {
     enabled: true,
     language,
@@ -131,6 +134,7 @@ function createPanelsContext({ dashboard, settings = {}, language = 'zh-CN', lis
     kT: 'select', lT: 'select-trigger', mT: 'select-menu', nT: 'select-item'
   });
   vm.runInContext(`(() => { ${dashboardCode}\n${helperCode}\nglobalThis.__agyDashboard = { modelIdentity, timestampToMs, resolveWeeklyQuotaWindow, dateRange, summarizeRequests, subscriptionIdentity, distributionModels, summarizeDevices, distributionDevices, projectIdentity, summarizeProjects, distributionProjects }; globalThis.__agyAccounts = { resolveCurrentAccount, quotaGroupMeta, resolveModelQuotaGroup, accountBucketStatus, summarizeAccountQuota, formatRelativeTime, formatResetCountdown, formatCompactCountdown, accountInitials, selectAutoSwitchCandidate, buildBurnCurveSparkline, formatBurnSpan }; })();`, context);
+  vm.runInContext(cacheBreakevenCode, context);
   vm.runInContext(panelsCode, context);
   const panels = context.__agyPanels({
     version: '2.38.0',

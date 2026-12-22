@@ -107,6 +107,9 @@ function createPanelsHarness(initialOpts = {}, hooks = {}) {
   const helperCode = readFileSync(new URL('../lib/account-helpers.mjs', import.meta.url), 'utf8').replaceAll('export function', 'function');
   const i18nCode = readFileSync(new URL('../lib/native-i18n.js', import.meta.url), 'utf8');
   const panelsCode = readFileSync(new URL('../lib/native-panels.js', import.meta.url), 'utf8');
+  const cacheBreakevenCode = readFileSync(new URL('../lib/cache-breakeven.mjs', import.meta.url), 'utf8')
+    .replaceAll('export const', 'const')
+    .replaceAll('export function', 'function');
 
   const currentOpts = {
     enabled: true,
@@ -173,6 +176,7 @@ function createPanelsHarness(initialOpts = {}, hooks = {}) {
   })();`, context);
   vm.runInContext(i18nCode, context);
   vm.runInContext(readFileSync(new URL('../lib/native-external-effective.js', import.meta.url), 'utf8'), context);
+  vm.runInContext(cacheBreakevenCode, context);
   vm.runInContext(panelsCode, context);
 
   const panels = context.__agyPanels({

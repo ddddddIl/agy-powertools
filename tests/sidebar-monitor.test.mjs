@@ -8,6 +8,9 @@ import { nativeSource } from '../lib/native-host.mjs';
 const clientSrc = readFileSync(new URL('../lib/native-client.js', import.meta.url), 'utf8');
 const monitorSrc = readFileSync(new URL('../lib/native-sidebar-monitor.js', import.meta.url), 'utf8');
 const uiSrc = readFileSync(new URL('../lib/native-ui.js', import.meta.url), 'utf8');
+const cacheBreakevenSource = readFileSync(new URL('../lib/cache-breakeven.mjs', import.meta.url), 'utf8')
+  .replaceAll('export const', 'const')
+  .replaceAll('export function', 'function');
 
 test('sidebar title context is opt-in and clears prefixes on reused rows or disposal', () => {
   const attributes = new Map();
@@ -1442,6 +1445,7 @@ test('Settings panel renders sidebar running beam palette, hide-spinner toggle, 
     Sy: ({ children }) => children,
     Wz: ({ children }) => children
   });
+  vm.runInContext(cacheBreakevenSource, ctx);
   vm.runInContext(panelsSrc, ctx);
   let panelQuotaTone = 'critical';
   const renderWith = opts => {
