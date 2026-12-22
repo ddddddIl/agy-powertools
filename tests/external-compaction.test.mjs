@@ -15,16 +15,22 @@ const group = (calls, content) => [
   ...calls.map(tc => ({ role: 'tool', name: tc.name, toolCallId: tc.id, content: JSON.stringify({ ok: true, content }) }))
 ];
 
-function fixture(t, { protocol = 'openai', fetcher, completeTextFn, summarizeFn, messages, model = 'gpt-6-test', modelMeta, permission = 'read-only' }) {
+function fixture(t, { protocol = 'openai', fetcher, completeTextFn, summarizeFn, messages, model = 'gpt-6-test', modelMeta, permission = 'read-only', effort = '', idleTimeoutMinutes = 0 }) {
   const root = mkdtempSync(join(tmpdir(), 'agy-compaction-'));
   t.after(() => rmSync(root, { force: true, recursive: true }));
   const dataDir = join(root, 'data');
   const cwd = join(root, 'workspace');
   mkdirSync(cwd);
   mkdirSync(join(dataDir, 'external-workers', 'sessions'), { recursive: true });
-  writeFileSync(join(dataDir, 'settings.json'), JSON.stringify({ externalSubagents: true, externalPermission: permission }));
+  writeFileSync(join(dataDir, 'settings.json'), JSON.stringify({
+    externalSubagents: true,
+    externalProfiles: [{ id: 'profile_default', name: 'Default', description: '', target, effort, permission, serviceTier: '' }],
+    externalDefaultProfileId: 'profile_default',
+    externalAllowProfileSwitch: false,
+    externalWorkerIdleTimeoutMinutes: idleTimeoutMinutes
+  }));
   const file = join(dataDir, 'external-workers', 'sessions', `${id}.json`);
-  const seed = { version: 2, backend: 'api', target, sessionId: id, cwd, status: 'completed', permission, messages, turns: [] };
+  const seed = { version: 2, backend: 'api', target, profileId: 'profile_default', sessionId: id, cwd, status: 'completed', permission, messages, turns: [] };
   writeFileSync(file, JSON.stringify(seed));
   const service = createExternalAgentService({ dataDir, providerStore: {
     resolveModel: () => ({ ok: true, model, protocol, baseUrl: 'https://fixture.example', apiKey: 'fixture', modelMeta })
@@ -699,7 +705,7 @@ test('compaction summarizes with a lighter reasoning effort while the main turn 
     { role: 'assistant', content: 'Wrap up' }];
   const mainEfforts = [];
   const summaryEfforts = [];
-  const f = fixture(t, { model: 'deepseek-v3', messages, fetcher: async (_url, init) => {
+  const f = fixture(t, { model: 'deepseek-v3', effort: 'high', messages, fetcher: async (_url, init) => {
     const body = JSON.parse(init.body);
     if (body.stream) {
       mainEfforts.push(body.reasoning_effort ?? null);
@@ -716,7 +722,7 @@ test('compaction summarizes with a lighter reasoning effort while the main turn 
 
   // When no low effort is advertised, use the lightest one the provider does advertise.
   const strictEfforts = [];
-  const strict = fixture(t, { model: 'deepseek-v3', modelMeta: { reasoningEfforts: ['medium', 'high'] }, messages,
+  const strict = fixture(t, { model: 'deepseek-v3', effort: 'high', modelMeta: { reasoningEfforts: ['medium', 'high'] }, messages,
     fetcher: async (_url, init) => {
       const body = JSON.parse(init.body);
       if (body.stream) {
@@ -736,7 +742,7 @@ test('Anthropic compaction keeps its small output budget when the worker uses ex
   const messages = [user('First task'), ...group([call('old-1', 'old')], 'x'.repeat(28000)),
     ...group([call('recent-1', 'r1')], 'recent'), ...group([call('recent-2', 'r2')], 'recent2')];
   const requests = [];
-  const f = fixture(t, { protocol: 'anthropic', model: 'claude-sonnet-4', messages, fetcher: async (_url, init) => {
+  const f = fixture(t, { protocol: 'anthropic', model: 'claude-sonnet-4', effort: 'high', messages, fetcher: async (_url, init) => {
     const body = JSON.parse(init.body);
     requests.push(body);
     return Response.json(answer('anthropic'));
@@ -824,15 +830,37 @@ test('compaction uses a separate first-byte and idle timeout so a stalled attemp
       if (attempts.length === 1) return { ok: false, code: 'TIMEOUT', error: 'No response bytes', retryAfterMs: 0 };
       return { text: 'Concise handoff.' };
     },
-    fetcher: async () => Response.json(answer('openai'))
+    fetcher: async () => Response.json(answer('openai')),
+    idleTimeoutMinutes: 3
   });
   const result = await f.run({ contextWindow: 4000, maxSteps: 1, timeoutMs: 600000 });
   assert.equal(result.ok, true, result.error);
   assert.ok(attempts.length >= 2);
   for (const { timeoutMs, firstByteTimeoutMs, idleTimeoutMs } of attempts) {
     assert.ok(timeoutMs > 300000);
-    assert.equal(firstByteTimeoutMs, 300000);
+    assert.equal(firstByteTimeoutMs, 180000);
     assert.equal(idleTimeoutMs, 180000);
+  }
+});
+
+test('compaction disables hidden idle and first-byte timeouts when no idle timeout is configured', async t => {
+  const messages = [user('First task'), ...group([call('old-1', 'old')], 'x'.repeat(9000)),
+    ...group([call('recent-1', 'r1')], 'recent'), ...group([call('recent-2', 'r2')], 'recent2')];
+  const attempts = [];
+  const f = fixture(t, { messages,
+    summarizeFn: async ({ timeoutMs, firstByteTimeoutMs, idleTimeoutMs }) => {
+      attempts.push({ timeoutMs, firstByteTimeoutMs, idleTimeoutMs });
+      return { text: 'Concise handoff.' };
+    },
+    fetcher: async () => Response.json(answer('openai'))
+  });
+  const result = await f.run({ contextWindow: 4000, maxSteps: 1 });
+  assert.equal(result.ok, true, result.error);
+  assert.ok(attempts.length >= 1);
+  for (const { timeoutMs, firstByteTimeoutMs, idleTimeoutMs } of attempts) {
+    assert.equal(timeoutMs, 0);
+    assert.equal(firstByteTimeoutMs, 0);
+    assert.equal(idleTimeoutMs, 0);
   }
 });
 

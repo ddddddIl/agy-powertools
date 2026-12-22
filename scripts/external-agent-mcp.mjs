@@ -1,9 +1,10 @@
 import { randomBytes } from 'node:crypto';
-import { readFileSync, realpathSync } from 'node:fs';
+import { readFileSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as externalAgentModule from '../lib/external-agent.mjs';
+import { isExternalSubagentsEffectivelyEnabled } from '../lib/settings.mjs';
 import {
   allocateRunId,
   createOrUpdateBatch,
@@ -20,12 +21,14 @@ import {
 
 const {
   createExternalAgentService,
-  DEFAULT_WORKER_TIMEOUT_MS,
   isSameWorkerRun,
   normalizeConversationId,
   parseExternalTarget,
   readExternalSubagentSettings,
-  resolveParentConversationId
+  resolveDefaultProfile,
+  resolveEffectiveProfile,
+  resolveParentConversationId,
+  resolveProfileForSessionRecord
 } = externalAgentModule;
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -48,58 +51,6 @@ function resolveDataDir() {
   if (fromEnv) return fromEnv;
   return join(homedir(), '.gemini', 'antigravity', 'plugin_data', 'agy-powertools');
 }
-
-function profileMatchesQuery(profile, rawQuery) {
-  if (!profile || typeof profile !== 'object') return false;
-  const query = typeof rawQuery === 'string' ? rawQuery : '';
-  const trimmed = query.trim();
-  if (!trimmed) return false;
-  if (profile.id === query || profile.id === trimmed) return true;
-  if (typeof profile.name !== 'string') return false;
-  if (profile.name === query || profile.name === trimmed) return true;
-  return profile.name.trim().toLowerCase() === trimmed.toLowerCase();
-}
-
-function fallbackResolveEffectiveProfile(requestedProfile, settings) {
-  const profiles = Array.isArray(settings?.externalProfiles)
-    ? settings.externalProfiles.filter(profile => profile && typeof profile === 'object' && typeof profile.id === 'string')
-    : [];
-  if (!profiles.length) {
-    return {
-      ok: false,
-      code: 'no-profile-configured',
-      error: 'No external subagent profile configured in Settings.'
-    };
-  }
-  const defaultId = typeof settings?.externalDefaultProfileId === 'string'
-    ? settings.externalDefaultProfileId.trim()
-    : '';
-  const defaultProfile = profiles.find(profile => profile?.id === defaultId) || profiles[0];
-  const allowSwitch = settings?.externalAllowProfileSwitch === true;
-  const rawRequested = typeof requestedProfile === 'string' ? requestedProfile : '';
-  const requested = rawRequested.trim();
-  if (!allowSwitch) {
-    const wantsDifferent = Boolean(requested) && !profileMatchesQuery(defaultProfile, rawRequested);
-    return { ok: true, profile: defaultProfile, profileLocked: wantsDifferent, allowSwitch: false };
-  }
-  if (!requested) {
-    return { ok: true, profile: defaultProfile, profileLocked: false, allowSwitch: true };
-  }
-  const found = profiles.find(profile => profileMatchesQuery(profile, rawRequested));
-  if (!found) {
-    return {
-      ok: false,
-      code: 'profile-not-found',
-      error: `Profile not found: ${requested}`,
-      availableProfiles: profiles.map(profile => ({ id: profile.id, name: profile.name }))
-    };
-  }
-  return { ok: true, profile: found, profileLocked: false, allowSwitch: true };
-}
-
-const resolveEffectiveProfile = typeof externalAgentModule.resolveEffectiveProfile === 'function'
-  ? externalAgentModule.resolveEffectiveProfile
-  : fallbackResolveEffectiveProfile;
 
 export const SERVER_INFO = {
   name: 'agy-powertools_external',
@@ -128,7 +79,7 @@ export const TOOLS = [
         },
         cwd: {
           type: 'string',
-          description: 'Absolute project path. Required to start.'
+          description: 'Absolute path to an existing project directory. Required to start.'
         },
         profile: {
           type: 'string',
@@ -148,64 +99,30 @@ export const TOOLS = [
   }
 ];
 
-function normalizeProfiles(settings) {
-  const rawList = Array.isArray(settings?.externalProfiles) ? settings.externalProfiles : [];
-  const out = [];
-  for (const raw of rawList) {
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
-    const id = typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim() : `profile_${out.length + 1}`;
-    const name = typeof raw.name === 'string' && raw.name.trim() ? raw.name.trim() : id;
-    const description = typeof raw.description === 'string' ? raw.description.trim() : '';
-    const target = typeof raw.target === 'string' ? raw.target.trim() : '';
-    const effort = typeof raw.effort === 'string' ? raw.effort.trim() : '';
-    const permission = typeof raw.permission === 'string' && raw.permission.trim()
-      ? raw.permission.trim()
-      : 'default';
-    const serviceTier = typeof raw.serviceTier === 'string' ? raw.serviceTier.trim() : '';
-    out.push({
-      ...raw,
-      id,
-      name,
-      ...(description ? { description } : {}),
-      target,
-      effort,
-      permission,
-      serviceTier
-    });
-  }
-  return out;
-}
-
-function normalizeSettings(settings) {
-  return {
-    ...settings,
-    externalProfiles: normalizeProfiles(settings),
-    externalDefaultProfileId: typeof settings?.externalDefaultProfileId === 'string'
-      ? settings.externalDefaultProfileId.trim()
-      : '',
-    externalAllowProfileSwitch: settings?.externalAllowProfileSwitch === true
-  };
-}
-
 function readSettings(dataDir) {
-  const settings = readExternalSubagentSettings(dataDir);
-  if (Array.isArray(settings?.externalProfiles)) {
-    return normalizeSettings(settings);
-  }
-  let raw = null;
-  try {
-    raw = JSON.parse(readFileSync(join(dataDir, 'settings.json'), 'utf8'));
-  } catch {}
-  return normalizeSettings({
-    ...settings,
-    externalProfiles: Array.isArray(raw?.externalProfiles) ? raw.externalProfiles : [],
-    externalDefaultProfileId: typeof raw?.externalDefaultProfileId === 'string' ? raw.externalDefaultProfileId : '',
-    externalAllowProfileSwitch: raw?.externalAllowProfileSwitch === true
-  });
+  return readExternalSubagentSettings(dataDir);
 }
 
 function isSubagentsEnabled(settings) {
-  return settings?.enabled !== false && settings?.externalSubagents === true;
+  return isExternalSubagentsEffectivelyEnabled(settings);
+}
+
+function isExistingDirectory(path) {
+  try {
+    return statSync(path).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+function resolveSessionVisibility(settings, record) {
+  const owner = resolveProfileForSessionRecord(settings, record);
+  if (settings?.externalAllowProfileSwitch === true) {
+    return { allowed: true, owner };
+  }
+  const defaultProfile = resolveDefaultProfile(settings?.externalProfiles, settings?.externalDefaultProfileId);
+  const allowed = Boolean(defaultProfile && owner && owner.id === defaultProfile.id);
+  return { allowed, owner: allowed ? owner : null };
 }
 
 function toProfileData(profile) {
@@ -240,55 +157,6 @@ function publicProfile(profile, isDefault) {
     ...(data.description ? { description: data.description } : {}),
     isDefault: Boolean(isDefault)
   };
-}
-
-function resolveDefaultProfile(settings) {
-  const res = resolveEffectiveProfile('', settings);
-  if (res?.ok && res.profile) return toProfileData(res.profile);
-  const profiles = normalizeProfiles(settings);
-  if (!profiles.length) return null;
-  const wanted = typeof settings?.externalDefaultProfileId === 'string'
-    ? settings.externalDefaultProfileId.trim()
-    : '';
-  return toProfileData(profiles.find(p => p.id === wanted) || profiles[0]);
-}
-
-function resolveSessionProfile(settings, record) {
-  const profiles = normalizeProfiles(settings);
-  if (!profiles.length) return null;
-  const rec = record || {};
-  const recProfile = rec.profile && typeof rec.profile === 'object' ? rec.profile : null;
-  const pid = typeof rec.profileId === 'string' && rec.profileId.trim()
-    ? rec.profileId.trim()
-    : (typeof recProfile?.id === 'string' ? recProfile.id.trim() : '');
-  const pname = typeof rec.profileName === 'string' && rec.profileName.trim()
-    ? rec.profileName.trim()
-    : (typeof recProfile?.name === 'string' ? recProfile.name.trim() : '');
-  if (pid) {
-    const found = profiles.find(p => p.id === pid);
-    if (found) return found;
-  }
-  if (pname) {
-    const found = profiles.find(p => p.name === pname);
-    if (found) return found;
-  }
-  const target = typeof rec.target === 'string' ? rec.target.trim() : '';
-  if (target) {
-    const sameTarget = profiles.filter(p => p.target === target);
-    if (sameTarget.length === 1) return sameTarget[0];
-    if (sameTarget.length > 1) {
-      const effort = typeof rec.reasoningEffort === 'string' ? rec.reasoningEffort : '';
-      const permission = typeof rec.permission === 'string' ? rec.permission : '';
-      const serviceTier = typeof rec.serviceTier === 'string' ? rec.serviceTier : '';
-      const exact = sameTarget.find(
-        p => (p.effort || '') === effort
-          && (p.permission || '') === permission
-          && (p.serviceTier || '') === serviceTier
-      );
-      return exact || sameTarget[0];
-    }
-  }
-  return null;
 }
 
 function fallbackAllocateSessionId(target = '') {
@@ -355,10 +223,12 @@ function compactRunningPayload(sessionId, worker = null, job = null, profile = n
   const role = worker?.role || job?.role || 'External Worker';
   const phase = worker?.phase || job?.phase || 'running';
   const step = Number(worker?.step ?? job?.step);
+  const runId = job?.runId || worker?.runId || '';
   return {
     ok: true,
     status: 'running',
     sessionId,
+    ...(runId ? { runId } : {}),
     role,
     ...(profile ? { profile: profileRef(profile) } : {}),
     phase,
@@ -368,7 +238,7 @@ function compactRunningPayload(sessionId, worker = null, job = null, profile = n
   };
 }
 
-function normalizeSessionResult(sessionId, session = null, worker = null, { profile = null, fallbackProfileName = '' } = {}) {
+function normalizeSessionResult(sessionId, session = null, worker = null, { profile = null, fallbackProfileName = '', fallbackRunId = '' } = {}) {
   const turns = Array.isArray(session?.turns) ? session.turns : [];
   const lastTurn = turns.length > 0 ? turns[turns.length - 1] : null;
   const status = normalizeOutcomeStatus(session, worker);
@@ -405,7 +275,7 @@ function normalizeSessionResult(sessionId, session = null, worker = null, { prof
   const cwd = session?.cwd || worker?.cwd || '';
   const model = session?.model || worker?.model || '';
   const target = session?.target || worker?.target || '';
-  const runId = session?.runId || worker?.runId || '';
+  const runId = session?.runId || worker?.runId || fallbackRunId || '';
   return {
     ok,
     status,
@@ -729,12 +599,13 @@ export function createExternalAgentMcpServer({
         return finalRes;
       },
       err => {
+        const timedOut = err?.code === 'TIMEOUT' || err?.name === 'TimeoutError';
         const errPayload = {
           ok: false,
           sessionId: job.sessionId,
           runId: job.runId,
-          status: 'failed',
-          code: err?.code || 'worker-exception',
+          status: timedOut ? 'timeout' : 'failed',
+          code: err?.code || (timedOut ? 'TIMEOUT' : 'worker-exception'),
           error: err?.message || String(err)
         };
         job.done = true;
@@ -764,53 +635,41 @@ export function createExternalAgentMcpServer({
         : { ok: false, status: 'failed', error: 'Worker finished without a result' };
       return normalizeSessionResult(job.sessionId, null, result, {
         profile,
-        fallbackProfileName
+        fallbackProfileName,
+        fallbackRunId: job.runId
       });
     }
     return {
       ok: true,
       status: 'running',
       sessionId: job.sessionId,
+      runId: job.runId,
       profile: profileRef(profile, fallbackProfileName),
       ...(wakeInfo.wakeArmed ? {} : { note: wakeInfo.note || PUSH_UNAVAILABLE_NOTE })
     };
   }
 
   async function collectSessions(settings) {
-    const profiles = normalizeProfiles(settings);
-    const profileNameFor = (record, fallbackProfile = null) => {
-      if (typeof record?.profileName === 'string' && record.profileName.trim()) return record.profileName.trim();
-      if (record?.profile && typeof record.profile.name === 'string' && record.profile.name.trim()) {
-        return record.profile.name.trim();
-      }
-      const pid = record?.profileId || record?.profile?.id || '';
-      if (pid) {
-        const match = profiles.find(p => p.id === pid);
-        if (match) return match.name;
-      }
-      if (fallbackProfile?.name) return fallbackProfile.name;
-      const target = typeof record?.target === 'string' ? record.target.trim() : '';
-      if (target) {
-        const match = profiles.find(p => p.target === target);
-        if (match) return match.name;
-      }
-      return resolveSessionProfile(settings, record)?.name || '';
-    };
     const entries = [];
     const seen = new Set();
     const add = (record, statusOverride = '') => {
       const sid = normalizeSafeSessionId(record?.sessionId);
       if (!sid || seen.has(sid)) return;
+      const visibility = resolveSessionVisibility(settings, record);
+      if (!visibility.allowed) return;
       seen.add(sid);
       const rawStatus = statusOverride || (typeof record?.status === 'string' ? record.status : '');
       const status = normalizeOutcomeStatus({ status: rawStatus, ok: record?.ok }, null, 'completed');
+      const fallbackName = typeof record?.profileName === 'string' && record.profileName.trim()
+        ? record.profileName.trim()
+        : (typeof record?.profile?.name === 'string' ? record.profile.name.trim() : '');
       entries.push({
         sessionId: sid,
         role: typeof record?.role === 'string' && record.role.trim()
           ? record.role.trim().slice(0, 80)
           : 'External Worker',
         status,
-        profileName: profileNameFor(record)
+        profileName: visibility.owner?.name || fallbackName || ''
       });
     };
     for (const [sid, job] of backgroundJobs.entries()) {
@@ -820,6 +679,7 @@ export function createExternalAgentMcpServer({
           role: job.role,
           status: 'running',
           target: job.target,
+          profileId: job.profile?.id,
           profileName: job.profile?.name,
           profile: job.profile
         });
@@ -851,8 +711,9 @@ export function createExternalAgentMcpServer({
         sessionId: sid,
         role: job.role,
         status: normalizeOutcomeStatus(null, res),
-        target: job.target,
-        profileName: job.profile?.name,
+        target: job.target || res.target,
+        profileId: job.profile?.id || res.profileId,
+        profileName: job.profile?.name || res.profileName,
         profile: job.profile
       });
     }
@@ -862,34 +723,50 @@ export function createExternalAgentMcpServer({
   async function handleAgentList() {
     const settings = readSettings(dataDir);
     const enabled = isSubagentsEnabled(settings);
+    if (!enabled) return { enabled: false, profiles: [], sessions: [] };
     const allowSwitch = settings.externalAllowProfileSwitch === true;
-    const allProfiles = normalizeProfiles(settings);
-    const defaultProfile = resolveDefaultProfile(settings);
-    let profiles;
-    if (allowSwitch) {
-      const defaultId = defaultProfile?.id || '';
-      profiles = allProfiles.map(p => publicProfile(p, p.id === defaultId));
-    } else {
-      profiles = defaultProfile ? [publicProfile(defaultProfile, true)] : [];
-    }
+    const allProfiles = Array.isArray(settings.externalProfiles) ? settings.externalProfiles : [];
+    const defaultProfile = resolveDefaultProfile(allProfiles, settings.externalDefaultProfileId);
+    const profiles = allowSwitch
+      ? allProfiles.map(p => publicProfile(p, p.id === (defaultProfile?.id || '')))
+      : (defaultProfile ? [publicProfile(defaultProfile, true)] : []);
     const sessions = await collectSessions(settings);
     return { enabled, allowSwitch, profiles, sessions };
   }
 
-  async function handleAgentQuery(sessionId, args) {
-    const settings = readSettings(dataDir);
+  async function handleAgentQuery(sessionId, args, settingsArg) {
+    const settings = settingsArg || readSettings(dataDir);
+    if (!isSubagentsEnabled(settings)) {
+      return { ok: false, code: 'disabled', error: DISABLED_ERROR_MESSAGE };
+    }
     const job = backgroundJobs.get(sessionId);
     if (job) {
+      const jobRecord = {
+        ...(job.result && typeof job.result === 'object' ? job.result : {}),
+        target: job.target || job.result?.target || '',
+        profileId: job.profile?.id || job.result?.profileId || '',
+        profileName: job.profile?.name || job.result?.profileName || '',
+        profile: job.result?.profile || job.profile
+      };
+      const visibility = resolveSessionVisibility(settings, jobRecord);
+      if (!visibility.allowed) {
+        return {
+          ok: false,
+          code: 'profile-locked',
+          error: 'This session belongs to a different profile; profile switching is disabled.'
+        };
+      }
       if (!job.done) {
-        return compactRunningPayload(sessionId, readLiveWorker(sessionId), job, job.profile, now());
+        return compactRunningPayload(sessionId, readLiveWorker(sessionId), job, job.profile || visibility.owner, now());
       }
       try {
         markBatchAcked({ dataDir, sessionId, runId: job.runId, now });
       } catch {}
-      const profile = job.profile || resolveSessionProfile(settings, job.result || {});
+      const profile = job.profile || visibility.owner;
       return normalizeSessionResult(sessionId, null, job.result, {
         profile,
-        fallbackProfileName: typeof job.result?.profileName === 'string' ? job.result.profileName : ''
+        fallbackProfileName: typeof job.result?.profileName === 'string' ? job.result.profileName : '',
+        fallbackRunId: job.runId
       });
     }
     const statusRes = typeof service.getWorkerStatus === 'function'
@@ -904,8 +781,17 @@ export function createExternalAgentMcpServer({
         error: statusRes?.error || `Worker session not found: ${sessionId}`
       };
     }
+    const record = diskDetail || worker || {};
+    const visibility = resolveSessionVisibility(settings, record);
+    if (!visibility.allowed) {
+      return {
+        ok: false,
+        code: 'profile-locked',
+        error: 'This session belongs to a different profile; profile switching is disabled.'
+      };
+    }
     const currentStatus = normalizeOutcomeStatus(diskDetail, worker);
-    const matched = resolveSessionProfile(settings, diskDetail || worker);
+    const matched = visibility.owner || resolveProfileForSessionRecord(settings, record);
     if (currentStatus === 'running') {
       return compactRunningPayload(sessionId, worker || diskDetail, null, matched, now());
     }
@@ -991,7 +877,6 @@ export function createExternalAgentMcpServer({
       permission: profile.permission,
       reasoningEffort: profile.effort,
       serviceTier: profile.serviceTier,
-      timeoutMs: DEFAULT_WORKER_TIMEOUT_MS,
       onProgress: evt => forwardJobProgress(job, evt)
     };
     startJobPromise(job, runOpts);
@@ -1023,7 +908,22 @@ export function createExternalAgentMcpServer({
       ? existingJob.result
       : null;
     const record = diskDetail || worker || priorResult || {};
-    const matchedProfile = existingJob?.profile || resolveSessionProfile(settings, record);
+    const profiles = Array.isArray(settings.externalProfiles) ? settings.externalProfiles : [];
+    const existingProfileId = typeof existingJob?.profile?.id === 'string' ? existingJob.profile.id.trim() : '';
+    const matchedProfile = existingProfileId
+      ? (profiles.find(profile => profile.id === existingProfileId) || existingJob.profile)
+      : resolveProfileForSessionRecord(settings, record);
+    const allowSwitch = settings.externalAllowProfileSwitch === true;
+    if (!allowSwitch) {
+      const defaultProfile = resolveDefaultProfile(profiles, settings.externalDefaultProfileId);
+      if (!defaultProfile || !matchedProfile || matchedProfile.id !== defaultProfile.id) {
+        return {
+          ok: false,
+          code: 'profile-locked',
+          error: 'This session belongs to a different profile; profile switching is disabled.'
+        };
+      }
+    }
     const profileData = matchedProfile ? toProfileData(matchedProfile) : null;
     const recordProfile = profileFromSessionRecord(record);
     const reportedProfile = profileData
@@ -1035,7 +935,7 @@ export function createExternalAgentMcpServer({
         error: `Unable to resolve the original profile for session ${sessionId}`
       };
     }
-    const resumePermission = recordProfile.permission || profileData?.permission || '';
+    const resumePermission = profileData?.permission || recordProfile.permission || '';
     const rawCwd = typeof args?.cwd === 'string' ? args.cwd.trim() : '';
     const effectiveCwd = rawCwd || (typeof record.cwd === 'string' ? record.cwd.trim() : '');
     const claimRole = typeof args?.role === 'string' ? args.role.trim().slice(0, 80) : '';
@@ -1094,7 +994,6 @@ export function createExternalAgentMcpServer({
       role: jobRole,
       ...(effectiveCwd ? { cwd: effectiveCwd } : {}),
       ...(resumePermission ? { permission: resumePermission } : {}),
-      timeoutMs: DEFAULT_WORKER_TIMEOUT_MS,
       onProgress: evt => forwardJobProgress(job, evt)
     };
     startJobPromise(job, runOpts);
@@ -1106,18 +1005,18 @@ export function createExternalAgentMcpServer({
   }
 
   async function handleAgentRun(args, { meta = null } = {}) {
+    const settings = readSettings(dataDir);
+    if (!isSubagentsEnabled(settings)) {
+      return { ok: false, code: 'disabled', error: DISABLED_ERROR_MESSAGE };
+    }
     const sessionId = typeof args?.sessionId === 'string' ? args.sessionId.trim() : '';
     const prompt = typeof args?.prompt === 'string' ? args.prompt : '';
     const hasPrompt = prompt.trim().length > 0;
     if (sessionId && !hasPrompt) {
-      return await handleAgentQuery(sessionId, args);
+      return await handleAgentQuery(sessionId, args, settings);
     }
     if (!hasPrompt) {
       return { ok: false, code: 'prompt-required', error: 'prompt is required to start or resume a task' };
-    }
-    const settings = readSettings(dataDir);
-    if (!isSubagentsEnabled(settings)) {
-      return { ok: false, code: 'disabled', error: DISABLED_ERROR_MESSAGE };
     }
     if (sessionId) {
       return await handleAgentResume({ settings, sessionId, prompt, args, meta });
@@ -1125,6 +1024,9 @@ export function createExternalAgentMcpServer({
     const cwd = typeof args?.cwd === 'string' ? args.cwd.trim() : '';
     if (!cwd) {
       return { ok: false, code: 'cwd-required', error: 'cwd is required to start a task' };
+    }
+    if (!isAbsolute(cwd) || !isExistingDirectory(cwd)) {
+      return { ok: false, code: 'cwd-invalid', error: 'cwd must be an absolute path to an existing directory' };
     }
     return await handleAgentLaunch({ settings, prompt, cwd, args, meta });
   }

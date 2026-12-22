@@ -1,4 +1,45 @@
+import { readFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 import { canonicalToolName, normalizeWakeConversationId, recordOwnerClaim } from '../lib/external-wakeup.mjs';
+import { isExternalSubagentsEffectivelyEnabled, normalizeSettings } from '../lib/settings.mjs';
+
+function pickEnv(env, keys) {
+  for (const key of keys) {
+    const value = env?.[key];
+    if (typeof value === 'string' && value.trim()) return value.trim();
+  }
+  return '';
+}
+
+function resolveSettingsPath(env = process.env) {
+  const explicit = pickEnv(env, [
+    'AGY_POWERTOOLS_SETTINGS_PATH',
+    'AGY_POWERTOOLS_SETTINGS_FILE',
+    'AGY_POWERTOOLS_CONFIG_PATH'
+  ]);
+  if (explicit) return explicit;
+  const dataDir = pickEnv(env, [
+    'AGY_POWERTOOLS_PLUGIN_DATA_DIR',
+    'AGY_POWERTOOLS_DATA_DIR',
+    'AGY_POWERTOOLS_DATA',
+    'PLUGIN_DATA',
+    'PLUGIN_DATA_DIR',
+    'ANTIGRAVITY_PLUGIN_DATA_DIR'
+  ]) || join(homedir(), '.gemini', 'antigravity', 'plugin_data', 'agy-powertools');
+  return join(dataDir, 'settings.json');
+}
+
+function readEffectiveSettings(env = process.env) {
+  try {
+    const text = readFileSync(resolveSettingsPath(env), 'utf8');
+    const data = JSON.parse(text.replace(/^﻿/, ''));
+    if (!data || typeof data !== 'object' || Array.isArray(data)) return null;
+    return normalizeSettings(data);
+  } catch {
+    return null;
+  }
+}
 
 function parseArgsObject(raw) {
   if (typeof raw === 'string') {
@@ -26,6 +67,8 @@ function extractTargetToolAndArgs(payload) {
 
 function recordClaimFromPayload(payload) {
   if (!payload || typeof payload !== 'object') return;
+  const settings = readEffectiveSettings();
+  if (!settings || !isExternalSubagentsEffectivelyEnabled(settings)) return;
   const matched = extractTargetToolAndArgs(payload);
   if (!matched) return;
 
