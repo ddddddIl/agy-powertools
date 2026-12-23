@@ -40,7 +40,8 @@ const DEFAULT_BREAKEVEN_BREAKPOINTS = [
   { keepaliveCount: 14, contextTokens: 56000, timeSec: 3590 },
   { keepaliveCount: 15, contextTokens: 75000, timeSec: 3825 },
   { keepaliveCount: 16, contextTokens: 106667, timeSec: 4060 },
-  { keepaliveCount: 17, contextTokens: 170000, timeSec: 4295 }
+  { keepaliveCount: 17, contextTokens: 170000, timeSec: 4295 },
+  { keepaliveCount: 18, contextTokens: 360000, timeSec: 4530 }
 ];
 
 test('纯计算模块导出固定计费常量与刻度且不包含 import', () => {
@@ -53,7 +54,7 @@ test('纯计算模块导出固定计费常量与刻度且不包含 import', () =
   assert.equal(GEMINI_CACHE_MISS_RATIO, 1);
   assert.equal(GEMINI_OUTPUT_RATIO, 5);
   assert.equal(KEEPALIVE_FIXED_OVERHEAD_EQUIV, 1000);
-  assert.deepEqual(BREAKEVEN_CONTEXT_TICKS, [0, 5000, 10000, 30000, 100000, 200000]);
+  assert.deepEqual(BREAKEVEN_CONTEXT_TICKS, [0, 5000, 10000, 30000, 100000, 256000, 512000]);
   assert.equal(Object.isFrozen(BREAKEVEN_CONTEXT_TICKS), true);
   const source = readFileSync(new URL('../lib/cache-breakeven.mjs', import.meta.url), 'utf8');
   assert.equal(/^\s*import[\s{*"']/m.test(source), false);
@@ -93,12 +94,12 @@ test('默认模型数值、坐标、摘要与保本断点一致', () => {
   assert.equal(model.cacheReadRatio, 0.05);
   assert.equal(model.cacheMissRatio, 1);
   assert.equal(model.outputRatio, 5);
-  assert.deepEqual(model.contextTicks, [0, 5000, 10000, 30000, 100000, 200000]);
+  assert.deepEqual(model.contextTicks, [0, 5000, 10000, 30000, 100000, 256000, 512000]);
   assert.notEqual(model.contextTicks, BREAKEVEN_CONTEXT_TICKS);
-  assert.equal(model.yMaxTokens, 200000);
-  assert.equal(model.xMaxMinutes, 30);
-  assert.equal(model.xMaxSec, 1800);
-  assert.deepEqual(model.xTicksMinutes, [0, 5, 10, 15, 20, 25, 30]);
+  assert.equal(model.yMaxTokens, 512000);
+  assert.equal(model.xMaxMinutes, 90);
+  assert.equal(model.xMaxSec, 5400);
+  assert.deepEqual(model.xTicksMinutes, [0, 15, 30, 45, 60, 75, 90]);
   assert.equal(model.breakEvenMinContext, 1112);
   assert.deepEqual(model.summary, {
     intervalSec: 235,
@@ -106,7 +107,7 @@ test('默认模型数值、坐标、摘要与保本断点一致', () => {
     thresholdCount: 6,
     thresholdTimeSec: 1710
   });
-  assert.equal(model.breakEvenBreakpoints.length, 17);
+  assert.equal(model.breakEvenBreakpoints.length, 18);
   assert.deepEqual(model.breakEvenBreakpoints, DEFAULT_BREAKEVEN_BREAKPOINTS);
 });
 
@@ -126,8 +127,8 @@ test('多组参数联动调整触发间隔与最长保活时长', () => {
   assert.equal(oneMinute.effectiveTriggerLeadSec, 35);
   assert.equal(oneMinute.intervalSec, 25);
   assert.equal(oneMinute.capSec, 85);
-  assert.equal(oneMinute.xMaxMinutes, 30);
-  assert.equal(oneMinute.xMaxSec, 1800);
+  assert.equal(oneMinute.xMaxMinutes, 90);
+  assert.equal(oneMinute.xMaxSec, 5400);
 
   const lowLead = computeBreakevenModel({ ttlMinutes: 5, leadSec: 30 });
   const highLead = computeBreakevenModel({ ttlMinutes: 5, leadSec: 120 });
@@ -167,11 +168,11 @@ test('maxCount 控制最长保活时长且为 0 时不触发续温', () => {
 test('横轴范围按易读步长向上取整', () => {
   const model = computeBreakevenModel({ maxCount: 10 });
   assert.equal(model.capSec, 2650);
-  assert.equal(model.xMaxMinutes, 60);
-  assert.equal(model.xMaxSec, 3600);
-  assert.deepEqual(model.xTicksMinutes, [0, 10, 20, 30, 40, 50, 60]);
+  assert.equal(model.xMaxMinutes, 90);
+  assert.equal(model.xMaxSec, 5400);
+  assert.deepEqual(model.xTicksMinutes, [0, 15, 30, 45, 60, 75, 90]);
   const big = computeBreakevenModel({ ttlMinutes: 60, maxCount: 99 });
-  assert.ok(big.xMaxMinutes >= Math.max(30, (big.capSec / 60) * 1.35));
+  assert.ok(big.xMaxMinutes >= Math.max(90, (big.capSec / 60) * 1.15));
   assert.equal(big.xTicksMinutes[0], 0);
   assert.equal(big.xTicksMinutes.at(-1), big.xMaxMinutes);
   assert.equal(big.xMaxSec, big.xMaxMinutes * 60);
@@ -340,25 +341,23 @@ test('单点收益测算的净省、浪费与比例', () => {
 test('分段布局连续覆盖默认模型并标记阶段与门槛', () => {
   const model = computeBreakevenModel();
   const layout = computeBreakevenLayout(model);
-  assert.equal(layout.xMaxSec, 1800);
-  assert.deepEqual(layout.segments, [
+  assert.equal(layout.xMaxSec, 5400);
+  assert.deepEqual(layout.segments.slice(0, 6), [
     { fromSec: 0, toSec: 235, phase: 'before-first', keepaliveCount: 0, minContextForBenefit: null },
     { fromSec: 235, toSec: 300, phase: 'early', keepaliveCount: 1, minContextForBenefit: null },
     { fromSec: 300, toSec: 470, phase: 'active', keepaliveCount: 1, minContextForBenefit: 1112 },
     { fromSec: 470, toSec: 535, phase: 'active', keepaliveCount: 1, minContextForBenefit: 1112 },
     { fromSec: 535, toSec: 705, phase: 'after-cap', keepaliveCount: 1, minContextForBenefit: null },
-    { fromSec: 705, toSec: 940, phase: 'after-cap', keepaliveCount: 1, minContextForBenefit: null },
-    { fromSec: 940, toSec: 1175, phase: 'after-cap', keepaliveCount: 1, minContextForBenefit: null },
-    { fromSec: 1175, toSec: 1410, phase: 'after-cap', keepaliveCount: 1, minContextForBenefit: null },
-    { fromSec: 1410, toSec: 1645, phase: 'after-cap', keepaliveCount: 1, minContextForBenefit: null },
-    { fromSec: 1645, toSec: 1800, phase: 'after-cap', keepaliveCount: 1, minContextForBenefit: null }
+    { fromSec: 705, toSec: 940, phase: 'after-cap', keepaliveCount: 1, minContextForBenefit: null }
   ]);
+  assert.equal(layout.segments.at(-1).toSec, 5400);
+  assert.equal(layout.segments.at(-1).phase, 'after-cap');
 });
 
 test('多次续温上限下布局按次数标记建议最低上下文', () => {
   const model = computeBreakevenModel({ maxCount: 10 });
   const layout = computeBreakevenLayout(model);
-  assert.equal(layout.xMaxSec, 3600);
+  assert.equal(layout.xMaxSec, 5400);
   const segments = layout.segments;
   assert.equal(segments[0].fromSec, 0);
   assert.equal(segments.at(-1).toSec, layout.xMaxSec);
@@ -429,29 +428,31 @@ test('无续温次数或横轴无效时布局返回单个 inactive 段', () => {
 });
 
 test('分段坐标映射边界、往返与非法输入夹紧', () => {
-  const ticks = [0, 5000, 10000, 30000, 100000, 200000];
+  const ticks = [0, 5000, 10000, 30000, 100000, 256000, 512000];
   for (let index = 0; index < ticks.length; index += 1) {
     const fraction = index / (ticks.length - 1);
     assert.equal(mapContextToFraction(ticks[index]), fraction);
     assert.equal(mapFractionToContext(fraction), ticks[index]);
   }
-  assert.equal(mapContextToFraction(2500), 0.1);
-  assert.equal(mapContextToFraction(7500), 0.3);
-  assert.equal(mapContextToFraction(20000), 0.5);
-  assert.equal(mapContextToFraction(65000), 0.7);
-  assert.equal(mapContextToFraction(150000), 0.9);
-  assert.equal(mapFractionToContext(0.1), 2500);
-  assert.equal(mapFractionToContext(0.3), 7500);
-  assert.equal(mapFractionToContext(0.5), 20000);
-  assert.equal(mapFractionToContext(0.7), 65000);
-  assert.equal(mapFractionToContext(0.9), 150000);
-  for (const context of [1, 2500, 4999, 12345, 29999, 77777, 99999, 150000, 199999]) {
+  assert.ok(Math.abs(mapContextToFraction(2500) - (0.5 / 6)) < 1e-12);
+  assert.ok(Math.abs(mapContextToFraction(7500) - (1.5 / 6)) < 1e-12);
+  assert.ok(Math.abs(mapContextToFraction(20000) - (2.5 / 6)) < 1e-12);
+  assert.ok(Math.abs(mapContextToFraction(65000) - (3.5 / 6)) < 1e-12);
+  assert.ok(Math.abs(mapContextToFraction(178000) - (4.5 / 6)) < 1e-12);
+  assert.ok(Math.abs(mapContextToFraction(384000) - (5.5 / 6)) < 1e-12);
+  assert.ok(Math.abs(mapFractionToContext(0.5 / 6) - 2500) < 1e-6);
+  assert.ok(Math.abs(mapFractionToContext(1.5 / 6) - 7500) < 1e-6);
+  assert.ok(Math.abs(mapFractionToContext(2.5 / 6) - 20000) < 1e-6);
+  assert.ok(Math.abs(mapFractionToContext(3.5 / 6) - 65000) < 1e-6);
+  assert.ok(Math.abs(mapFractionToContext(4.5 / 6) - 178000) < 1e-6);
+  assert.ok(Math.abs(mapFractionToContext(5.5 / 6) - 384000) < 1e-6);
+  for (const context of [1, 2500, 4999, 12345, 29999, 77777, 99999, 150000, 255999, 360000, 511999]) {
     const roundTrip = mapFractionToContext(mapContextToFraction(context));
     assert.ok(Math.abs(roundTrip - context) < 1e-6, `${context} -> ${roundTrip}`);
   }
   assert.equal(mapContextToFraction(-1), 0);
   assert.equal(mapContextToFraction(0), 0);
-  assert.equal(mapContextToFraction(200000), 1);
+  assert.equal(mapContextToFraction(512000), 1);
   assert.equal(mapContextToFraction(999999), 1);
   assert.equal(mapContextToFraction(Infinity), 1);
   assert.equal(mapContextToFraction(-Infinity), 0);
@@ -459,16 +460,16 @@ test('分段坐标映射边界、往返与非法输入夹紧', () => {
   assert.equal(mapContextToFraction(undefined), 0);
   assert.equal(mapFractionToContext(-0.5), 0);
   assert.equal(mapFractionToContext(0), 0);
-  assert.equal(mapFractionToContext(1), 200000);
-  assert.equal(mapFractionToContext(1.5), 200000);
-  assert.equal(mapFractionToContext(Infinity), 200000);
+  assert.equal(mapFractionToContext(1), 512000);
+  assert.equal(mapFractionToContext(1.5), 512000);
+  assert.equal(mapFractionToContext(Infinity), 512000);
   assert.equal(mapFractionToContext(-Infinity), 0);
   assert.equal(mapFractionToContext(NaN), 0);
   assert.equal(mapFractionToContext(undefined), 0);
   assert.equal(mapContextToFraction(50, [0, 100]), 0.5);
   assert.equal(mapFractionToContext(0.25, [0, 100]), 25);
   assert.equal(mapContextToFraction(50, [0, 0]), mapContextToFraction(50));
-  assert.equal(mapFractionToContext(0.5, ['bad']), 20000);
+  assert.equal(mapFractionToContext(0.5, ['bad']), 30000);
 });
 
 test('非法模型输入回退默认值', () => {

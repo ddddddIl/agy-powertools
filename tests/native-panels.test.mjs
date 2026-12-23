@@ -1099,7 +1099,7 @@ function openFeatureSettings(optionOverrides = {}) {
   return { ui, tree };
 }
 
-test('cache keepalive breakeven chart renders by default with zones, markers, and summary', () => {
+test('cache keepalive breakeven chart renders 512k heatmap canvas, interval badge, legend, and summary', () => {
   const { ui, tree } = openFeatureSettings();
   const optionsPanel = ui.find(tree, 'agy-setting-row-cacheAutoKeepaliveOptions');
   const chart = ui.find(tree, 'agy-cache-breakeven-chart');
@@ -1109,134 +1109,135 @@ test('cache keepalive breakeven chart renders by default with zones, markers, an
   assert.equal(chart.props['data-ttl-sec'], 300);
   assert.equal(chart.props['data-interval-sec'], 235);
   assert.equal(chart.props['data-cap-sec'], 535);
-  assert.equal(chart.props['data-x-max-min'], 30);
+  assert.equal(chart.props['data-x-max-min'], 90);
   assert.equal(chart.props['data-max-count'], 1);
   assert.equal(chart.props['data-min-tokens'], 10000);
+  assert.equal(chart.props['data-y-max-tokens'], 512000);
 
   const chartText = ui.collectText(chart);
   assert.ok(chartText.includes('续温盈亏参考'));
-  assert.ok(chartText.includes('根据当前缓存有效期、提前触发时间和续温次数，估算离开多久后继续续温是赚是亏。'));
-  assert.ok(chartText.includes('理论保本边界'));
-  assert.ok(chartText.includes('最低门槛'));
-  assert.ok(chartText.includes('离开时长（分钟）'));
-  assert.ok(chartText.includes('对话上下文'));
+  assert.ok(chartText.includes('0 到 512k'));
+  assert.ok(chartText.includes('盈亏平衡线'));
+  assert.ok(chartText.includes('最低门槛 10k'));
+  assert.ok(chartText.includes('当前上限 (1次)'));
   assert.ok(chartText.includes('按主流模型标准计费估算：热缓存读取约为原价的 5%，过期重建按原价，单次续温约合 1000 输入量。'));
 
-  const legends = {
-    'no-trigger': '不会触发',
-    'early-waste': '提前白续',
-    'worth-it': '续温划算',
-    'over-loss': '续太多次反亏',
-    'expired-after-cap': '超过上限仍过期'
-  };
-  for (const [zone, label] of Object.entries(legends)) {
+  const badgeText = ui.collectText(ui.find(chart, 'agy-breakeven-interval-badge'));
+  assert.ok(badgeText.includes('235秒'));
+  assert.ok(badgeText.includes('3.9分钟/次'));
+
+  for (const [zone, label] of Object.entries({
+    profit: '赚（省钱）',
+    loss: '亏（比不续温更贵）',
+    idle: '未触发'
+  })) {
     const legend = ui.find(chart, `agy-breakeven-legend-${zone}`);
     assert.ok(legend, `missing legend ${zone}`);
     assert.ok(ui.collectText(legend).includes(label), `legend ${zone} copy`);
   }
 
   const summaryText = ui.collectText(ui.find(chart, 'agy-cache-breakeven-summary'));
-  for (const piece of ['续温间隔', '3 分 55 秒', '最长保活', '8 分 55 秒', '超过即白花', '最低门槛下最多划算', '6 次', '28 分 30 秒']) {
+  for (const piece of ['512k', '74 分钟', '18 次续温']) {
     assert.ok(summaryText.includes(piece), `summary missing ${piece}`);
   }
 
-  const svg = ui.find(chart, 'agy-breakeven-svg');
-  assert.ok(svg);
-  assert.equal(svg.props.role, 'img');
-  assert.equal(svg.props['aria-label'], '续温盈亏参考');
-  assert.ok(ui.find(chart, 'agy-breakeven-boundary'));
-  const boundary = ui.find(chart, 'agy-breakeven-boundary');
-  assert.match(boundary.props.d, /^M /);
-  assert.equal(boundary.props.strokeDasharray, '5 4');
-  assert.ok(ui.find(chart, 'agy-breakeven-threshold'));
-  for (const marker of ['agy-breakeven-marker-first', 'agy-breakeven-marker-ttl', 'agy-breakeven-marker-cap']) {
-    assert.ok(ui.find(chart, marker), `missing ${marker}`);
-  }
-  for (const zone of ['no-trigger', 'early-waste', 'worth-it', 'expired-after-cap']) {
-    assert.ok(ui.findAll(chart, `agy-breakeven-zone-${zone}`).length > 0, `missing zone rect ${zone}`);
-  }
+  const canvas = ui.find(chart, 'agy-breakeven-canvas');
+  assert.ok(canvas);
+  assert.equal(canvas.props.role, 'img');
+  assert.equal(canvas.props['aria-label'], '续温盈亏参考');
 });
 
-test('cache keepalive breakeven chart follows linked settings and covers over-loss zones', () => {
+test('cache keepalive breakeven chart follows linked settings including high minTokens and maxCount=0', () => {
   const { ui, tree } = openFeatureSettings({
     cacheTtlMinutes: 10,
     cacheAutoKeepaliveLeadSec: 90,
     cacheAutoKeepaliveMaxCount: 4,
-    cacheAutoKeepaliveMinTokens: 20000
+    cacheAutoKeepaliveMinTokens: 76800
   });
   const chart = ui.find(tree, 'agy-cache-breakeven-chart');
   assert.equal(chart.props['data-ttl-sec'], 600);
   assert.equal(chart.props['data-interval-sec'], 505);
   assert.equal(chart.props['data-cap-sec'], 2620);
-  assert.equal(chart.props['data-x-max-min'], 60);
+  assert.equal(chart.props['data-x-max-min'], 210);
   assert.equal(chart.props['data-max-count'], 4);
-  assert.equal(chart.props['data-min-tokens'], 20000);
-  const summaryText = ui.collectText(ui.find(chart, 'agy-cache-breakeven-summary'));
-  for (const piece of ['8 分 25 秒', '43 分 40 秒', '9 次', '1 小时 25 分']) {
-    assert.ok(summaryText.includes(piece), `override summary missing ${piece}`);
-  }
-  assert.equal(summaryText.includes('3 分 55 秒'), false);
-  assert.equal(summaryText.includes('6 次'), false);
+  assert.equal(chart.props['data-min-tokens'], 76800);
+  assert.ok(ui.collectText(ui.find(chart, 'agy-breakeven-threshold-badge')).includes('最低门槛 76.8k'));
+  assert.ok(ui.collectText(ui.find(chart, 'agy-breakeven-interval-badge')).includes('505秒'));
+  assert.ok(ui.collectText(ui.find(chart, 'agy-cache-breakeven-summary')).includes('159 分钟'));
 
-  const lowThreshold = openFeatureSettings({ cacheAutoKeepaliveMaxCount: 2, cacheAutoKeepaliveMinTokens: 0 });
-  const lowChart = lowThreshold.ui.find(lowThreshold.tree, 'agy-cache-breakeven-chart');
-  assert.ok(lowThreshold.ui.findAll(lowChart, 'agy-breakeven-zone-over-loss').length > 0);
-  assert.ok(lowThreshold.ui.findAll(lowChart, 'agy-breakeven-zone-worth-it').length > 0);
+  const highThreshold = openFeatureSettings({ cacheAutoKeepaliveMaxCount: 2, cacheAutoKeepaliveMinTokens: 300000 });
+  const highChart = highThreshold.ui.find(highThreshold.tree, 'agy-cache-breakeven-chart');
+  assert.equal(highChart.props['data-min-tokens'], 300000);
+  assert.ok(highThreshold.ui.collectText(highThreshold.ui.find(highChart, 'agy-breakeven-threshold-badge')).includes('最低门槛 300k'));
+
+  const zeroCap = openFeatureSettings({ cacheAutoKeepaliveMaxCount: 0, cacheAutoKeepaliveMinTokens: 10000 });
+  const zeroChart = zeroCap.ui.find(zeroCap.tree, 'agy-cache-breakeven-chart');
+  assert.equal(zeroChart.props['data-max-count'], 0);
+  assert.equal(zeroCap.ui.collectText(zeroChart).includes('当前上限'), false);
 });
 
-test('cache keepalive breakeven chart hover shows crosshair, tooltip zones, and clears on leave', () => {
+test('cache keepalive breakeven chart hover shows tooltip profit/loss/idle and setting notes', () => {
   const { ui, tree } = openFeatureSettings();
-  const svg = ui.find(ui.find(tree, 'agy-cache-breakeven-chart'), 'agy-breakeven-svg');
-  const rect = { left: 0, top: 0, width: 560, height: 240 };
-  const move = (clientX, clientY) => svg.props.onMouseMove({ clientX, clientY, currentTarget: { getBoundingClientRect: () => rect } });
+  const canvas = ui.find(ui.find(tree, 'agy-cache-breakeven-chart'), 'agy-breakeven-canvas');
+  const rect = { left: 0, top: 0, width: 640, height: 290 };
+  const move = (clientX, clientY) => canvas.props.onMouseMove({ clientX, clientY, currentTarget: { getBoundingClientRect: () => rect } });
 
-  move(300, 90);
+  move(200, 100);
   let next = ui.renderSettings();
   let chart = ui.find(next, 'agy-cache-breakeven-chart');
-  assert.ok(ui.find(chart, 'agy-breakeven-crosshair'));
   let tip = ui.find(chart, 'agy-cache-breakeven-tooltip');
   assert.ok(tip);
-  assert.equal(tip.props['data-zone'], 'expired-after-cap');
+  assert.equal(tip.props['data-zone'], 'profit');
   let tipText = ui.collectText(tip);
-  for (const piece of ['上下文', '33,043', '离开', '15 分 4 秒', '触发续温', '1 次', '全部白费约', '2652 等效输入量', '理论最多划算', '11 次', '48 分 5 秒']) {
-    assert.ok(tipText.includes(piece), `expired tooltip missing ${piece}`);
+  for (const piece of ['上下文', '累计续温', '赚', '省', '超过当前上限']) {
+    assert.ok(tipText.includes(piece), `profit tooltip missing ${piece}: ${tipText}`);
   }
 
-  move(160, 110);
+  move(580, 200);
   next = ui.renderSettings();
   chart = ui.find(next, 'agy-cache-breakeven-chart');
   tip = ui.find(chart, 'agy-cache-breakeven-tooltip');
-  assert.equal(tip.props['data-zone'], 'worth-it');
+  assert.equal(tip.props['data-zone'], 'loss');
   tipText = ui.collectText(tip);
-  for (const piece of ['上下文', '20,000', '净省约', '17000 等效输入量 (85%)', '理论最多划算', '9 次', '40 分 15 秒']) {
-    assert.ok(tipText.includes(piece), `worth-it tooltip missing ${piece}`);
+  for (const piece of ['亏', '多花']) {
+    assert.ok(tipText.includes(piece), `loss tooltip missing ${piece}: ${tipText}`);
   }
 
-  move(60, 90);
+  move(60, 120);
   next = ui.renderSettings();
   chart = ui.find(next, 'agy-cache-breakeven-chart');
   tip = ui.find(chart, 'agy-cache-breakeven-tooltip');
-  assert.equal(tip.props['data-zone'], 'no-trigger');
-  assert.ok(ui.collectText(tip).includes('不会触发续温'));
+  assert.equal(tip.props['data-zone'], 'idle');
+  assert.ok(ui.collectText(tip).includes('未触发续温'));
 
-  svg.props.onMouseLeave();
+  move(200, 254);
+  next = ui.renderSettings();
+  chart = ui.find(next, 'agy-cache-breakeven-chart');
+  tip = ui.find(chart, 'agy-cache-breakeven-tooltip');
+  assert.ok(ui.collectText(tip).includes('低于最低门槛'));
+
+  canvas.props.onMouseLeave();
   next = ui.renderSettings();
   chart = ui.find(next, 'agy-cache-breakeven-chart');
   assert.equal(ui.find(chart, 'agy-cache-breakeven-tooltip'), null);
-  assert.equal(ui.find(chart, 'agy-breakeven-crosshair'), null);
 });
 
 test('cache keepalive breakeven chart renders English copy from locale entries', () => {
   const { ui, tree } = openFeatureSettings({ language: 'en' });
   const chart = ui.find(tree, 'agy-cache-breakeven-chart');
   const chartText = ui.collectText(chart);
-  assert.ok(chartText.includes('Warm-up cost reference'));
-  assert.ok(chartText.includes('See whether keeping the cache warm pays off based on your cache lifetime, lead time, and warm-up limit.'));
-  for (const label of ['No warm-up', 'Early warm-up', 'Worth warming', 'Too many warm-ups', 'Expired after limit', 'Break-even boundary', 'Minimum threshold', 'Time away (min)', 'Conversation context', 'First warm-up', 'Cache expires', 'Max warm period']) {
+  for (const label of [
+    'Warm-up cost reference',
+    'Horizontal is idle time and vertical is conversation context (0 to 512k). Hover anywhere to inspect profit or loss.',
+    'Warm-up interval',
+    'Profit (saves)',
+    'Loss (costs more)',
+    'No warm-up',
+    'Minimum threshold 10k',
+    'Break-even line',
+    'Current limit (1x)',
+    '512k max profitable: about 74 min (18 warm-ups)'
+  ]) {
     assert.ok(chartText.includes(label), `English chart missing ${label}`);
-  }
-  const summaryText = ui.collectText(ui.find(chart, 'agy-cache-breakeven-summary'));
-  for (const piece of ['Warm-up interval', '3 min 55 seconds', 'Max warm period', '8 min 55 seconds', 'wasted beyond this', 'Worthwhile at the minimum threshold', '6 times', '28 min 30 seconds']) {
-    assert.ok(summaryText.includes(piece), `English summary missing ${piece}`);
   }
 });
