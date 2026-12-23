@@ -997,6 +997,121 @@ test('native-bindings resolves 2.41.0 localized sidebarItems via type:"show-more
   assert.equal(resolvedNone.bindings.sidebarItems, undefined);
 });
 
+test('native-bindings resolves 2.43.0 settings row over wrapper components that forward its props', () => {
+  const bindingsSource = readFileSync(new URL('../lib/native-bindings.js', import.meta.url), 'utf8');
+  const resolveWith = extraGlobals => {
+    const Sy = () => null; Sy.displayName = 'CompactTooltipBaseUi';
+    const ctx = vm.createContext({
+      React: {},
+      createFileRoute: () => opts => opts,
+      HC: () => ({ defaultOpen: 1, matchTriggerWidth: 1, disableMobileSheet: 1 }),
+      IC: () => ({ startDragTracking: 1, tag: 'popover-trigger-element', asChild: 1 }),
+      JC: () => ({ scrollContainerClassName: 1, arrowNavigable: 1, matchTriggerWidth: 1 }),
+      KC: () => ({ asChild: 1, isMobile: 1, setIsOpen: 1 }),
+      GC: () => ({ tooltipPlace: 1, secondaryAction: 1, tag: 'main-row-trigger' }),
+      Uy: () => ({ paddingClassName: 1, computedAriaLabel: 1, asChild: 1 }),
+      XP: () => ({ onCheckedChange: 1, desc: 'aria-describedby', role:"switch" }),
+      TP: () => 'agy-card bg-transparent rounded-xl border border-border overflow-hidden divide-y divide-border',
+      VP: () => ({ headerRight: 1, defaultCollapsed: 1, forceExpanded: 1 }),
+      dq: ({name: a}) => ({ cls: 'google-symbols', kind: 'Icon', a }),
+      k0: ({trigger: a}) => ({ triggerVisible: a, onCollapseComplete: 1, defaultExpanded: 1 }),
+      Sy,
+      kT: () => ({ ownsHighlight: 1, onHighlightExit: 1, onSearchQueryChange: 1 }),
+      lT: () => ({ asChild: 1, openOnHover: 1, closeDelay: 1, attr: "data-no-drag" }),
+      mT: () => ({ collisionBoundary: 1, pad: 1, alignOffset: 1, keepMounted: 1 }),
+      nT: () => ({ highlighted: 1, selected: 1, action: 1, description: 1, managedHighlight: 1 }),
+      HU: s => s.sourceTrajectoryStepInfo?.stepIndex,
+      Kc: x => x,
+      segmentFn: () => ({ getStepRendererConfig: 1, hasBeenCollapsed: 1, leadingSteps: 1 }),
+      menuFn: function m(a,{onRenameClick:b}) { return { b, onRestoreClick: 1, onCreateGroup: 1 }; },
+      Proto: { CascadeConfigSchema: {} },
+      Wb: x => { const o = Object.create(null); o.$typeName=x.members+'oneof'; return o; },
+      IJ: s => { const x = {}; x._dirtyElements=1; x._dirtyLeaves=1; x._parsed=!0; return JSON.parse(s); },
+      LN: s => JSON.stringify({ version:1, singleParagraph: s, type:"root" }),
+      ...extraGlobals
+    });
+    vm.runInContext(`resolveFn = function(checkpointConfig=void 0){ const x=Kc(Proto.CascadeConfigSchema, checkpointConfig); return { lookupCustomModelInfo: x, customModelInfoOverride: 1 }; };`, ctx);
+    vm.runInContext(bindingsSource, ctx);
+    return ctx.__agyResolveNativeBindings([]);
+  };
+
+  const settingsRow = ({label:a,description:b,leftElement:c,rightElement:d,extraContent:f,badge:g,badgeTestId:h="settings-row-badge",alignItems:k="center",unpadded:l=!1,labelId:m,descriptionId:n,disabled:p=!1})=>I.createElement("div",{label:a,description:b,leftElement:c,rightElement:d,extraContent:f,descriptionId:n});
+  const inputRow = ({label:a,description:b,placeholder:c,type:d="string",value:f,onChange:g,disabled:h,compact:m=!1})=>I.createElement(settingsRow,{label:a,description:b,labelId:`text-input-label-${a}`,descriptionId:`text-input-description-${a}`,rightElement:d,extraContent:f});
+  const resolved = resolveWith({ xW: settingsRow, QJc: inputRow });
+  assert.equal(resolved.names.UP, 'xW');
+  assert.equal(resolved.bindings.UP, settingsRow);
+
+  const duplicateRow = ({label:a,description:b,rightElement:d,extraContent:f,descriptionId:n})=>I.createElement("div",{label:a,description:b,rightElement:d,extraContent:f,descriptionId:n});
+  assert.throws(() => resolveWith({ xW: settingsRow, QJc: inputRow, dup: duplicateRow }), /Antigravity compatibility: UP \(xW,dup\)/);
+});
+
+test('native-bindings disambiguates component bindings by prop signatures when wrappers repeat prop markers', () => {
+  const bindingsSource = readFileSync(new URL('../lib/native-bindings.js', import.meta.url), 'utf8');
+  const resolveWith = extraGlobals => {
+    const Sy = () => null; Sy.displayName = 'CompactTooltipBaseUi';
+    const ctx = vm.createContext({
+      React: {},
+      createFileRoute: () => opts => opts,
+      HC: () => ({ defaultOpen: 1, matchTriggerWidth: 1, disableMobileSheet: 1 }),
+      IC: () => ({ startDragTracking: 1, tag: 'popover-trigger-element', asChild: 1 }),
+      JC: () => ({ scrollContainerClassName: 1, arrowNavigable: 1, matchTriggerWidth: 1 }),
+      KC: () => ({ asChild: 1, isMobile: 1, setIsOpen: 1 }),
+      GC: () => ({ tooltipPlace: 1, secondaryAction: 1, tag: 'main-row-trigger' }),
+      Uy: () => ({ paddingClassName: 1, computedAriaLabel: 1, asChild: 1 }),
+      XP: () => ({ onCheckedChange: 1, desc: 'aria-describedby', role:"switch" }),
+      UP: ({label: a}) => ({ rightElement: a, extraContent: 1, descriptionId: 1 }),
+      TP: () => 'agy-card bg-transparent rounded-xl border border-border overflow-hidden divide-y divide-border',
+      VP: () => ({ headerRight: 1, defaultCollapsed: 1, forceExpanded: 1 }),
+      dq: ({name: a}) => ({ cls: 'google-symbols', kind: 'Icon', a }),
+      k0: ({trigger: a}) => ({ triggerVisible: a, onCollapseComplete: 1, defaultExpanded: 1 }),
+      Sy,
+      kT: () => ({ ownsHighlight: 1, onHighlightExit: 1, onSearchQueryChange: 1 }),
+      lT: () => ({ asChild: 1, openOnHover: 1, closeDelay: 1, attr: "data-no-drag" }),
+      mT: () => ({ collisionBoundary: 1, pad: 1, alignOffset: 1, keepMounted: 1 }),
+      nT: () => ({ highlighted: 1, selected: 1, action: 1, description: 1, managedHighlight: 1 }),
+      HU: s => s.sourceTrajectoryStepInfo?.stepIndex,
+      Kc: x => x,
+      segmentFn: () => ({ getStepRendererConfig: 1, hasBeenCollapsed: 1, leadingSteps: 1 }),
+      menuFn: function m(a,{onRenameClick:b}) { return { b, onRestoreClick: 1, onCreateGroup: 1 }; },
+      Proto: { CascadeConfigSchema: {} },
+      Wb: x => { const o = Object.create(null); o.$typeName=x.members+'oneof'; return o; },
+      IJ: s => { const x = {}; x._dirtyElements=1; x._dirtyLeaves=1; x._parsed=!0; return JSON.parse(s); },
+      LN: s => JSON.stringify({ version:1, singleParagraph: s, type:"root" }),
+      ...extraGlobals
+    });
+    vm.runInContext(`resolveFn = function(checkpointConfig=void 0){ const x=Kc(Proto.CascadeConfigSchema, checkpointConfig); return { lookupCustomModelInfo: x, customModelInfoOverride: 1 }; };`, ctx);
+    vm.runInContext(bindingsSource, ctx);
+    return ctx.__agyResolveNativeBindings([]);
+  };
+  const fn = source => new Function(`return (${source})`)();
+  const cases = [
+    ['HC', '({defaultOpen:a,matchTriggerWidth:b,disableMobileSheet:c})=>1', '({label:a})=>({defaultOpen:a,matchTriggerWidth:a,disableMobileSheet:a})'],
+    ['IC', '({asChild:a})=>({startDragTracking:1,tag:"popover-trigger-element"})', '({label:a})=>({asChild:1,startDragTracking:1,tag:"popover-trigger-element"})'],
+    ['JC', '({arrowNavigable:a,matchTriggerWidth:b,collisionAvoidance:c})=>1', '({label:a})=>({arrowNavigable:a,matchTriggerWidth:a,collisionAvoidance:a})'],
+    ['KC', '({asChild:a})=>({isMobile:1,setIsOpen:1})', '({label:a})=>({asChild:1,isMobile:1,setIsOpen:1})'],
+    ['GC', '({tooltipPlace:a,secondaryAction:b})=>"main-row-trigger"', '({label:a})=>({tooltipPlace:a,secondaryAction:a,tag:"main-row-trigger"})'],
+    ['Uy', '({paddingClassName:a,asChild:b})=>({computedAriaLabel:1})', '({label:a})=>({paddingClassName:a,computedAriaLabel:1,asChild:a})'],
+    ['XP', '({onCheckedChange:a,"aria-describedby":b})=>({role:"switch"})', '({label:a})=>({onCheckedChange:1,"aria-describedby":1,role:"switch"})'],
+    ['TP', '({children:a})=>"agy-card bg-transparent rounded-xl border border-border overflow-hidden divide-y divide-border"', '({label:a})=>"agy-card bg-transparent rounded-xl border border-border overflow-hidden divide-y divide-border"'],
+    ['VP', '({headerRight:a,defaultCollapsed:b,forceExpanded:c})=>1', '({label:a})=>({headerRight:a,defaultCollapsed:a,forceExpanded:a})'],
+    ['dq', '({name:a,className:b})=>"google-symbols Icon"', '({name:a})=>"google-symbols Icon"'],
+    ['k0', '({trigger:a,triggerVisible:b,onCollapseComplete:c,defaultExpanded:d})=>1', '({trigger:a})=>({triggerVisible:1,onCollapseComplete:1,defaultExpanded:1})'],
+    ['kT', '({ownsHighlight:a,onHighlightExit:b,onSearchQueryChange:c})=>1', '({label:a})=>({ownsHighlight:1,onHighlightExit:1,onSearchQueryChange:1})'],
+    ['lT', '({asChild:a,openOnHover:b,closeDelay:c})=>({attr:"data-no-drag"})', '({label:a})=>({asChild:1,openOnHover:1,closeDelay:1,attr:"data-no-drag"})'],
+    ['mT', '({collisionBoundary:a,pad:b,keepMounted:c})=>({alignOffset:1})', '({label:a})=>({collisionBoundary:1,pad:1,alignOffset:1,keepMounted:1})'],
+    ['nT', '({highlighted:a,selected:b,action:c,description:d})=>({managedHighlight:1})', '({label:a})=>({highlighted:1,selected:1,action:1,description:1,managedHighlight:1})'],
+    ['Wz', '({children:a,closeButtonPosition:b,scrollToBottomOnOpen:c})=>1', '({children:a})=>({closeButtonPosition:1,scrollToBottomOnOpen:1})'],
+    ['markdown', '({markdown:a,disableBrowserPreview:b})=>"plannerResponse latexFeature"', '({label:a})=>({markdown:1,disableBrowserPreview:1,plannerResponse:1,latexFeature:1})']
+  ];
+  for (const [key, legitSource, wrapperSource] of cases) {
+    const legit = fn(legitSource);
+    const wrapper = fn(wrapperSource);
+    const resolved = resolveWith({ leg: legit, wrap: wrapper });
+    assert.equal(resolved.names[key], 'leg', `${key} should resolve to signature-matching component`);
+    assert.equal(resolved.bindings[key], legit, `${key} binding should be signature-matching component`);
+  }
+});
+
 test('overview mounts both progress and overviewQuota in stable order without insertBefore ping-pong', async () => {
   const p = page(true);
   p.context.location.pathname = '/c/conv-ov';
