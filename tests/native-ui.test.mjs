@@ -2627,6 +2627,95 @@ test('response toolbar Copy button overrides clipboard with only the final respo
   assert.equal(Object.prototype.hasOwnProperty.call(clipboard, 'writeText'), false);
 });
 
+test('Antigravity 2.42+/2.43.0 official i18n: sidebar contextmenu uses conversation-kebab and toolbar Copy intercepts localized buttons', async () => {
+  const source = readFileSync(new URL('../lib/native-ui.js', import.meta.url), 'utf8');
+  const listeners = new Map();
+  const copiedValues = [];
+  const clipboard = {
+    writeText: async text => { copiedValues.push(text); }
+  };
+  const doc = {
+    readyState: 'complete',
+    head: { append() {}, appendChild() {} },
+    body: { append() {}, appendChild() {}, firstElementChild: null },
+    documentElement: { toggleAttribute() {}, removeAttribute() {}, setAttribute() {}, style: { setProperty() {}, removeProperty() {} } },
+    createElement: () => ({ dataset: {}, style: {}, setAttribute() {}, remove() {} }),
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    addEventListener: (type, fn) => {
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(fn);
+    },
+    removeEventListener() {}
+  };
+  const ctx = vm.createContext({
+    document: doc,
+    window: { addEventListener() {}, removeEventListener() {} },
+    navigator: { clipboard },
+    chrome: { i18n: { getMessage: id => (id === '3588112138426458264' ? 'コピー' : '') } },
+    location: { pathname: '/c/conv-copy-i18n' },
+    AbortController,
+    React: { createElement: () => null },
+    ReactDOM: { createRoot: () => ({ render() {}, unmount() {} }) },
+    HC: () => null,
+    __agyNativeAdapter: {
+      wrap: el => el,
+      finalResponseText: () => ({ finalText: 'Localized clean answer.', hasIntermediate: true }),
+      executionState: () => null,
+      capabilities: () => ({}),
+      setEnabled() {}, setStageUpdates() {}, setEfficientIO() {}, setContextLimit() {}, setSidebarProjectLimit() {},
+      dispose() {}
+    },
+    __agyInitialSettings: { enabled: true, stageUpdates: true },
+    MutationObserver: class { observe() {} disconnect() {} },
+    setInterval: () => 1, clearInterval() {}, setTimeout: () => 1, clearTimeout() {}
+  });
+  vm.runInContext(source, ctx);
+
+  // 1. Right-click on localized sidebar row triggers [data-testid="conversation-kebab"] even when aria-label is "更多选项"
+  let kebabClicks = 0;
+  let prevented = false;
+  const kebabBtn = {
+    getAttribute: attr => (attr === 'aria-label' ? '更多选项' : attr === 'aria-expanded' ? 'false' : null),
+    click: () => { kebabClicks++; }
+  };
+  const sidebarRow = {
+    querySelector: sel => {
+      if (sel.includes('a[href^="/c/"]')) return { getAttribute: () => '/c/conv-copy-i18n' };
+      if (sel.includes('conversation-kebab')) return kebabBtn;
+      return null;
+    }
+  };
+  const rowTarget = { closest: sel => (sel.includes('.agy-sidebar-row') ? sidebarRow : null) };
+  for (const fn of listeners.get('contextmenu') || []) {
+    fn({ target: rowTarget, preventDefault() { prevented = true; }, stopPropagation() {} });
+  }
+  assert.equal(kebabClicks, 1);
+  assert.equal(prevented, true);
+
+  // 2. Clicking localized Japanese toolbar Copy button (aria-label="コピー") still intercepts final answer
+  const jaCopyBtn = {
+    textContent: '',
+    getAttribute: attr => (attr === 'aria-label' ? 'コピー' : null),
+    closest: sel => (sel === '[data-testid="cascade-system-message-toolbar"] button' ? jaCopyBtn : null)
+  };
+  for (const fn of listeners.get('click') || []) fn({ target: jaCopyBtn });
+  await clipboard.writeText('Intermediate...\nLocalized clean answer.');
+  assert.deepEqual(copiedValues, ['Localized clean answer.']);
+
+  // 3. Clicking toolbar Copy button with content_copy icon text also intercepts in any locale without chrome.i18n
+  const iconCopyBtn = {
+    textContent: 'content_copy',
+    getAttribute: attr => (attr === 'aria-label' ? 'Sao chép' : null),
+    closest: sel => (sel === '[data-testid="cascade-system-message-toolbar"] button' ? iconCopyBtn : null)
+  };
+  for (const fn of listeners.get('click') || []) fn({ target: iconCopyBtn });
+  await clipboard.writeText('Intermediate...\nLocalized clean answer.');
+  assert.deepEqual(copiedValues, ['Localized clean answer.', 'Localized clean answer.']);
+
+  ctx.__agyPowertools.dispose();
+});
+
 
 test('auto-switch waits for background running tabs and interactive banner supports target override, pause/resume, and immediate switch', async () => {
   let runningIds = ['bg-conv-1'];
