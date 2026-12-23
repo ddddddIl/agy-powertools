@@ -4860,7 +4860,9 @@ test('cache guard locale covers attribution, cold-cache switch, safety metrics, 
     'Worthwhile up to',
     'At this context, even one warm-up does not pay off',
     'input units',
-    'Estimated with standard pricing: cache hits cost about 5% of input, expired reads cost full price, and each warm-up costs about 1,000 input units.'
+    'Estimated with standard pricing: cache hits cost about 5% of input, expired reads cost full price, and each warm-up costs about 1,000 input units.',
+    'No warm-up (current limit is 0)',
+    'No warm-up (below minimum threshold)'
   ];
   const source = readFileSync('lib/locales/cache-guard.mjs', 'utf8');
   for (const key of keys) {

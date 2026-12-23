@@ -9,6 +9,20 @@ function createSettingsUi(optionOverrides = {}, envOverrides = {}) {
   const componentStates = new Map();
   let activeComponent = 'settings';
   let hookIdx = 0;
+  const effectQueue = [];
+  const createCanvas = () => {
+    const width = envOverrides.breakevenCanvasWidth || 640;
+    const canvas = { width: 0, height: 0, dataset: {}, remove() {}, getBoundingClientRect: () => ({ left: 0, top: 0, width, height: 310 }) };
+    let context = null;
+    canvas.getContext = type => {
+      if (type !== '2d') return null;
+      if (!context) context = envOverrides.breakevenCanvasContext ? envOverrides.breakevenCanvasContext(canvas) : null;
+      return context;
+    };
+    return canvas;
+  };
+  const rootAttrs = new Map();
+  const rootNode = { setAttribute: (k, v) => rootAttrs.set(k, String(v)), getAttribute: k => rootAttrs.get(k) };
   const React = {
     Component: class Component {
       constructor(props) { this.props = props; this.state = {}; }
@@ -29,12 +43,14 @@ function createSettingsUi(optionOverrides = {}, envOverrides = {}) {
       if (!(i in states)) states[i] = typeof init === 'function' ? init() : init;
       return [states[i], value => { states[i] = typeof value === 'function' ? value(states[i]) : value; }];
     },
-    useEffect: () => {},
+    useEffect: effect => {
+      if (envOverrides.runBreakevenEffects && activeComponent.includes('CacheKeepaliveBreakevenChart')) effectQueue.push(effect);
+    },
     useSyncExternalStore: (_, snapshot) => snapshot()
   };
   const document = {
     hidden: false,
-    createElement: () => ({ dataset: {}, remove() {} }),
+    createElement: tag => tag === 'canvas' && envOverrides.runBreakevenEffects ? createCanvas() : ({ dataset: {}, remove() {} }),
     head: { append() {} },
     body: { style: {} },
     addEventListener() {},
@@ -150,12 +166,23 @@ function createSettingsUi(optionOverrides = {}, envOverrides = {}) {
     for (const key of ['label', 'description', 'rightElement', 'headerRight']) {
       if (props[key] && typeof props[key] === 'object') props[key] = resolve(props[key]);
     }
+    if (envOverrides.runBreakevenEffects && props['data-testid'] === 'agy-cache-breakeven-chart' && props.ref && typeof props.ref === 'object') {
+      props.ref.current = rootNode;
+    }
+    if (envOverrides.runBreakevenEffects && props['data-testid'] === 'agy-breakeven-canvas' && props.ref && typeof props.ref === 'object') {
+      props.ref.current = createCanvas();
+    }
     return { ...node, props, children: Array.isArray(node.children) ? node.children.map(resolve) : resolve(node.children) };
   }
   function renderSettings() {
     activeComponent = 'settings';
     hookIdx = 0;
-    return resolve(panels.Settings());
+    const tree = resolve(panels.Settings());
+    if (envOverrides.runBreakevenEffects) {
+      const pending = effectQueue.splice(0);
+      for (const effect of pending) effect?.();
+    }
+    return tree;
   }
   function find(node, id) {
     if (!node || typeof node !== 'object') return null;
@@ -191,7 +218,7 @@ function createSettingsUi(optionOverrides = {}, envOverrides = {}) {
     }
     return acc;
   }
-  return { currentOpts, changes, renderSettings, find, findAll, collectText };
+  return { currentOpts, changes, renderSettings, find, findAll, collectText, rootNode };
 }
 
 test('advanced settings category renders cache guard group with all five global settings', () => {
@@ -1111,20 +1138,25 @@ test('cache keepalive breakeven chart renders 512k heatmap canvas, interval badg
   assert.equal(optionsPanel.children.at(-1), chart);
   assert.equal(chart.props['data-ttl-sec'], 300);
   assert.equal(chart.props['data-interval-sec'], 235);
-  assert.equal(chart.props['data-cap-sec'], 535);
+  assert.equal(chart.props['data-cap-sec'], 300);
   assert.equal(chart.props['data-x-max-min'], 90);
-  assert.equal(chart.props['data-max-count'], 1);
+  assert.equal(chart.props['data-max-count'], 0);
   assert.equal(chart.props['data-min-percent'], 10);
   assert.equal(chart.props['data-min-tokens'], 51200);
   assert.equal(chart.props['data-y-max-tokens'], 512000);
+  assert.equal(chart.props['data-global-enabled'], 'false');
 
   const chartText = ui.collectText(chart);
   assert.ok(chartText.includes('续温盈亏参考'));
   assert.ok(chartText.includes('0 到 512k'));
   assert.ok(chartText.includes('盈亏平衡线'));
   assert.ok(chartText.includes('最低门槛 10% (51.2k)'));
-  assert.ok(chartText.includes('当前上限 (1次)'));
+  assert.equal(chartText.includes('默认上限'), false);
+  assert.equal(chartText.includes('当前上限'), false);
+  assert.equal(chartText.includes('全局自动续温未开启'), false);
   assert.ok(chartText.includes('按主流模型标准计费估算：热缓存读取约为原价的 5%，过期重建按原价，单次续温约合 1000 输入量。'));
+  assert.equal(ui.find(chart, 'agy-breakeven-legend-cap'), null);
+  assert.equal(ui.find(chart, 'agy-breakeven-global-off-hint'), null);
 
   const badgeText = ui.collectText(ui.find(chart, 'agy-breakeven-interval-badge'));
   assert.ok(badgeText.includes('235秒'));
@@ -1153,6 +1185,7 @@ test('cache keepalive breakeven chart renders 512k heatmap canvas, interval badg
 
 test('cache keepalive breakeven chart follows linked settings including high minPercent and maxCount=0', () => {
   const { ui, tree } = openAdvancedSettings({
+    cacheAutoKeepalive: true,
     cacheTtlMinutes: 10,
     cacheAutoKeepaliveLeadSec: 90,
     cacheAutoKeepaliveMaxCount: 4,
@@ -1170,22 +1203,55 @@ test('cache keepalive breakeven chart follows linked settings including high min
   assert.ok(ui.collectText(ui.find(chart, 'agy-breakeven-interval-badge')).includes('505秒'));
   assert.ok(ui.collectText(ui.find(chart, 'agy-cache-breakeven-summary')).includes('159 分钟'));
 
-  const highThreshold = openAdvancedSettings({ cacheAutoKeepaliveMaxCount: 2, cacheAutoKeepaliveMinPercent: 60 });
+  const highThreshold = openAdvancedSettings({ cacheAutoKeepalive: true, cacheAutoKeepaliveMaxCount: 2, cacheAutoKeepaliveMinPercent: 60 });
   const highChart = highThreshold.ui.find(highThreshold.tree, 'agy-cache-breakeven-chart');
   assert.equal(highChart.props['data-min-percent'], 60);
   assert.equal(highChart.props['data-min-tokens'], 307200);
   assert.ok(highThreshold.ui.collectText(highThreshold.ui.find(highChart, 'agy-breakeven-threshold-badge')).includes('最低门槛 60% (307.2k)'));
 
-  const zeroCap = openAdvancedSettings({ cacheAutoKeepaliveMaxCount: 0, cacheAutoKeepaliveMinPercent: 10 });
+  const zeroCap = openAdvancedSettings({ cacheAutoKeepalive: true, cacheAutoKeepaliveMaxCount: 0, cacheAutoKeepaliveMinPercent: 10 });
   const zeroChart = zeroCap.ui.find(zeroCap.tree, 'agy-cache-breakeven-chart');
   assert.equal(zeroChart.props['data-max-count'], 0);
   assert.equal(zeroCap.ui.collectText(zeroChart).includes('当前上限'), false);
+  assert.ok(zeroCap.ui.collectText(zeroChart).includes('当前次数上限为 0，不会自动续温'));
+});
+
+test('cache keepalive breakeven chart hides limit line and axis inflation when global warm-up is off', () => {
+  const { ui, tree } = openAdvancedSettings({
+    cacheAutoKeepalive: true,
+    cacheTtlMinutes: 5,
+    cacheAutoKeepaliveLeadSec: 120,
+    cacheAutoKeepaliveMaxCount: 1,
+    cacheAutoKeepaliveMinPercent: 10
+  });
+  const chart = ui.find(tree, 'agy-cache-breakeven-chart');
+  assert.equal(chart.props['data-global-enabled'], 'true');
+  assert.equal(chart.props['data-cap-sec'], 475);
+  assert.equal(chart.props['data-x-max-min'], 70);
+  assert.ok(ui.collectText(chart).includes('当前上限 (1次)'));
+  assert.ok(ui.find(chart, 'agy-breakeven-legend-cap'));
+
+  const off = openAdvancedSettings({
+    cacheAutoKeepalive: false,
+    cacheTtlMinutes: 5,
+    cacheAutoKeepaliveLeadSec: 120,
+    cacheAutoKeepaliveMaxCount: 30,
+    cacheAutoKeepaliveMinPercent: 10
+  });
+  const offChart = off.ui.find(off.tree, 'agy-cache-breakeven-chart');
+  assert.equal(offChart.props['data-global-enabled'], 'false');
+  assert.equal(offChart.props['data-max-count'], 0);
+  assert.equal(offChart.props['data-x-max-min'], 70);
+  assert.equal(off.ui.collectText(offChart).includes('上限'), false);
+  assert.equal(off.ui.find(offChart, 'agy-breakeven-legend-cap'), null);
+  assert.equal(off.ui.find(offChart, 'agy-breakeven-global-off-hint'), null);
+  assert.ok(off.ui.collectText(off.ui.find(offChart, 'agy-cache-breakeven-summary')).includes('512k'));
 });
 
 test('cache keepalive breakeven chart hover shows tooltip profit/loss/idle and setting notes', () => {
-  const { ui, tree } = openAdvancedSettings();
+  const { ui, tree } = openAdvancedSettings({ cacheAutoKeepalive: true });
   const canvas = ui.find(ui.find(tree, 'agy-cache-breakeven-chart'), 'agy-breakeven-canvas');
-  const rect = { left: 0, top: 0, width: 640, height: 290 };
+  const rect = { left: 0, top: 0, width: 640, height: 310 };
   const move = (clientX, clientY) => canvas.props.onMouseMove({ clientX, clientY, currentTarget: { getBoundingClientRect: () => rect } });
 
   move(200, 100);
@@ -1198,6 +1264,20 @@ test('cache keepalive breakeven chart hover shows tooltip profit/loss/idle and s
   for (const piece of ['上下文', '累计续温', '赚', '省', '超过当前上限']) {
     assert.ok(tipText.includes(piece), `profit tooltip missing ${piece}: ${tipText}`);
   }
+
+  const early = openAdvancedSettings({ cacheAutoKeepalive: false, cacheTtlMinutes: 5, cacheAutoKeepaliveLeadSec: 120 });
+  const earlyCanvas = early.ui.find(early.ui.find(early.tree, 'agy-cache-breakeven-chart'), 'agy-breakeven-canvas');
+  const earlyX = 52 + (3.5 / 70) * (640 - 52 - 20);
+  const earlyY = 20 + (1 - 449600 / 512000) * (310 - 20 - 38);
+  earlyCanvas.props.onMouseMove({ clientX: earlyX, clientY: earlyY, currentTarget: { getBoundingClientRect: () => rect } });
+  const earlyTip = early.ui.find(early.ui.find(early.ui.renderSettings(), 'agy-cache-breakeven-chart'), 'agy-cache-breakeven-tooltip');
+  assert.ok(earlyTip);
+  assert.equal(earlyTip.props['data-zone'], 'profit');
+  const earlyText = early.ui.collectText(earlyTip);
+  assert.ok(earlyText.includes('赚'), earlyText);
+  assert.equal(earlyText.includes('提前触发消耗'), false);
+  assert.ok(earlyText.includes('缓存原本未到期'), earlyText);
+  assert.equal(earlyText.includes('超过'), false);
 
   move(580, 200);
   next = ui.renderSettings();
@@ -1241,9 +1321,178 @@ test('cache keepalive breakeven chart renders English copy from locale entries',
     'No warm-up',
     'Minimum threshold 10% (51.2k)',
     'Break-even line',
-    'Current limit (1x)',
     '512k max profitable: about 74 min (18 warm-ups)'
   ]) {
     assert.ok(chartText.includes(label), `English chart missing ${label}`);
   }
+  assert.equal(chartText.includes('Default limit'), false);
+  assert.equal(chartText.includes('Current limit'), false);
+});
+
+test('cache keepalive breakeven chart draws gradient canvas, edge threshold pills, and hover crosshair', () => {
+  const makeContext = () => ({
+    texts: [],
+    arcs: 0,
+    images: 0,
+    putImages: 0,
+    lastImage: null,
+    setTransform() {},
+    clearRect() {},
+    save() {},
+    restore() {},
+    beginPath() {},
+    moveTo() {},
+    lineTo() {},
+    arcTo() {},
+    closePath() {},
+    clip() {},
+    fill() {},
+    stroke() {},
+    fillRect() {},
+    strokeRect() {},
+    setLineDash() {},
+    arc() { this.arcs += 1; },
+    fillText(text) { this.texts.push(String(text)); },
+    measureText(text) { return { width: String(text).length * 7 }; },
+    createImageData(width, height) { return { width, height, data: new Uint8ClampedArray(width * height * 4) }; },
+    putImageData(image) { this.putImages += 1; this.lastImage = image; },
+    drawImage() { this.images += 1; }
+  });
+  const renderCanvas = (options = {}) => {
+    const contexts = [];
+    const ui = createSettingsUi(options, {
+      runBreakevenEffects: true,
+      breakevenCanvasContext: () => {
+        const context = makeContext();
+        contexts.push(context);
+        return context;
+      }
+    });
+    let tree = ui.renderSettings();
+    ui.find(tree, 'agy-settings-cat-beta').props.onClick();
+    tree = ui.renderSettings();
+    const chart = ui.find(tree, 'agy-cache-breakeven-chart');
+    return {
+      ui,
+      tree,
+      chart,
+      main: contexts.find(context => context.texts.length > 0),
+      offscreen: contexts.find(context => context.putImages > 0)
+    };
+  };
+
+  const base = renderCanvas({
+    cacheAutoKeepalive: false,
+    cacheTtlMinutes: 5,
+    cacheAutoKeepaliveLeadSec: 120,
+    cacheAutoKeepaliveMaxCount: 1,
+    cacheAutoKeepaliveMinPercent: 10
+  });
+  assert.ok(base.main);
+  assert.ok(base.offscreen);
+  assert.equal(base.main.images, 1);
+  assert.equal(base.offscreen.putImages, 1);
+  assert.ok(base.offscreen.lastImage.width <= 320);
+  assert.ok(base.offscreen.lastImage.height <= 200);
+  let hasVisibleAlpha = false;
+  for (let index = 3; index < base.offscreen.lastImage.data.length; index += 4) {
+    if (base.offscreen.lastImage.data[index] > 20) {
+      hasVisibleAlpha = true;
+      break;
+    }
+  }
+  assert.equal(hasVisibleAlpha, true);
+  assert.equal(base.main.texts.some(label => label.includes('上限')), false);
+  assert.ok(base.main.texts.includes('最低门槛 10% (51.2k)'));
+  assert.ok(base.main.texts.includes('必亏区'));
+  assert.ok(base.main.texts.some(label => label.startsWith('>')));
+  assert.ok(base.main.texts.includes('空闲总时长'));
+
+  const canvasNode = base.ui.find(base.chart, 'agy-breakeven-canvas');
+  const rect = { left: 0, top: 0, width: 640, height: 310 };
+  canvasNode.props.onMouseMove({ clientX: 200, clientY: 100, currentTarget: { getBoundingClientRect: () => rect } });
+  assert.equal(base.main.arcs, 1);
+  assert.equal(base.main.images, 2);
+
+  for (const [minPercent, label] of [[0, '最低门槛 0% (0)'], [100, '最低门槛 100% (512k)']]) {
+    const edge = renderCanvas({ cacheAutoKeepalive: false, cacheAutoKeepaliveMinPercent: minPercent });
+    assert.ok(edge.main, `minPercent ${minPercent}`);
+    assert.ok(edge.main.texts.includes(label), `minPercent ${minPercent}: ${edge.main.texts.join(' | ')}`);
+  }
+
+  const active = renderCanvas({
+    cacheAutoKeepalive: true,
+    cacheTtlMinutes: 5,
+    cacheAutoKeepaliveLeadSec: 120,
+    cacheAutoKeepaliveMaxCount: 1,
+    cacheAutoKeepaliveMinPercent: 10
+  });
+  assert.ok(active.main);
+  assert.ok(active.main.texts.includes('当前上限 1次，7.9分'));
+  assert.equal(active.main.texts.includes('默认上限 1次，7.9分'), false);
+  assert.ok(active.main.texts.some(label => /^>\d+分$/.test(label)));
+  assert.equal(active.ui.rootNode.getAttribute('data-resolved-theme'), 'dark');
+
+  const narrowContexts = [];
+  const narrowUi = createSettingsUi({
+    cacheAutoKeepalive: true,
+    cacheTtlMinutes: 5,
+    cacheAutoKeepaliveLeadSec: 120,
+    cacheAutoKeepaliveMaxCount: 1,
+    cacheAutoKeepaliveMinPercent: 10,
+    language: 'en'
+  }, {
+    runBreakevenEffects: true,
+    breakevenCanvasWidth: 300,
+    breakevenCanvasContext: () => {
+      const context = makeContext();
+      narrowContexts.push(context);
+      return context;
+    }
+  });
+  let narrowTree = narrowUi.renderSettings();
+  narrowUi.find(narrowTree, 'agy-settings-cat-beta').props.onClick();
+  narrowTree = narrowUi.renderSettings();
+  const narrowChart = narrowUi.find(narrowTree, 'agy-cache-breakeven-chart');
+  assert.ok(narrowChart);
+  const narrowMain = narrowContexts.find(context => context.texts.length > 0);
+  assert.ok(narrowMain);
+  const maxWidth = 300 - 52 - 20 - 16;
+  const pillTexts = narrowMain.texts.filter(label => label.includes('limit') || label.includes('Minimum') || label.endsWith('…'));
+  assert.ok(pillTexts.some(label => label.endsWith('…')), narrowMain.texts.join(' | '));
+  for (const label of pillTexts) {
+    assert.ok(label.length * 7 + 16 <= maxWidth, `${label} exceeded ${maxWidth}`);
+  }
+
+  const refreshContexts = [];
+  const refreshUi = createSettingsUi({
+    cacheAutoKeepalive: true,
+    cacheTtlMinutes: 5,
+    cacheAutoKeepaliveLeadSec: 120,
+    cacheAutoKeepaliveMaxCount: 1,
+    cacheAutoKeepaliveMinPercent: 10
+  }, {
+    runBreakevenEffects: true,
+    breakevenCanvasContext: () => {
+      const context = makeContext();
+      refreshContexts.push(context);
+      return context;
+    }
+  });
+  let refreshTree = refreshUi.renderSettings();
+  refreshUi.find(refreshTree, 'agy-settings-cat-beta').props.onClick();
+  refreshTree = refreshUi.renderSettings();
+  const refreshCanvas = refreshUi.find(refreshTree, 'agy-breakeven-canvas');
+  refreshCanvas.props.onMouseMove({ clientX: 220, clientY: 100, currentTarget: { getBoundingClientRect: () => ({ left: 0, top: 0, width: 640, height: 310 }) } });
+  refreshTree = refreshUi.renderSettings();
+  const beforeTip = refreshUi.collectText(refreshUi.find(refreshTree, 'agy-cache-breakeven-tooltip'));
+  assert.ok(beforeTip.includes('累计续温'), beforeTip);
+  refreshUi.currentOpts.cacheAutoKeepaliveLeadSec = 30;
+  refreshTree = refreshUi.renderSettings();
+  const midTip = refreshUi.collectText(refreshUi.find(refreshTree, 'agy-cache-breakeven-tooltip'));
+  assert.notEqual(midTip, beforeTip);
+  refreshUi.currentOpts.cacheAutoKeepaliveMaxCount = 0;
+  refreshTree = refreshUi.renderSettings();
+  const afterTip = refreshUi.collectText(refreshUi.find(refreshTree, 'agy-cache-breakeven-tooltip'));
+  assert.ok(afterTip.includes('当前次数上限为 0'), afterTip);
 });

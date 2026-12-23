@@ -127,8 +127,9 @@ test('多组参数联动调整触发间隔与最长保活时长', () => {
   assert.equal(oneMinute.effectiveTriggerLeadSec, 35);
   assert.equal(oneMinute.intervalSec, 25);
   assert.equal(oneMinute.capSec, 85);
-  assert.equal(oneMinute.xMaxMinutes, 90);
-  assert.equal(oneMinute.xMaxSec, 5400);
+  assert.equal(oneMinute.xMaxMinutes, 10);
+  assert.equal(oneMinute.xMaxSec, 600);
+  assert.deepEqual(oneMinute.xTicksMinutes, [0, 2, 4, 6, 8, 10]);
 
   const lowLead = computeBreakevenModel({ ttlMinutes: 5, leadSec: 30 });
   const highLead = computeBreakevenModel({ ttlMinutes: 5, leadSec: 120 });
@@ -172,13 +173,25 @@ test('横轴范围按易读步长向上取整', () => {
   assert.equal(model.xMaxSec, 5400);
   assert.deepEqual(model.xTicksMinutes, [0, 15, 30, 45, 60, 75, 90]);
   const big = computeBreakevenModel({ ttlMinutes: 60, maxCount: 99 });
-  assert.ok(big.xMaxMinutes >= Math.max(90, (big.capSec / 60) * 1.15));
+  assert.ok(big.xMaxMinutes >= (big.capSec / 60) * 1.15);
   assert.equal(big.xTicksMinutes[0], 0);
   assert.equal(big.xTicksMinutes.at(-1), big.xMaxMinutes);
   assert.equal(big.xMaxSec, big.xMaxMinutes * 60);
   const step = big.xTicksMinutes[1] - big.xTicksMinutes[0];
   assert.equal(big.xMaxMinutes % step, 0);
   assert.ok(big.xTicksMinutes.length >= 5 && big.xTicksMinutes.length <= 9);
+});
+
+test('横轴按实际盈利与上限时长自适应而不强制拉到 90 分钟', () => {
+  const short = computeBreakevenModel({ ttlMinutes: 1, leadSec: 180 });
+  assert.equal(short.xMaxMinutes, 10);
+  assert.equal(short.xTicksMinutes.at(-1), 10);
+  const compact = computeBreakevenModel({ ttlMinutes: 5, leadSec: 120, maxCount: 1 });
+  assert.equal(compact.capSec, 475);
+  assert.equal(compact.xMaxMinutes, 70);
+  assert.deepEqual(compact.xTicksMinutes, [0, 10, 20, 30, 40, 50, 60, 70]);
+  const idle = computeBreakevenModel({ ttlMinutes: 5, leadSec: 120, maxCount: 0 });
+  assert.equal(idle.xMaxMinutes, 70);
 });
 
 test('理论最多划算续温次数与边界上下文', () => {
