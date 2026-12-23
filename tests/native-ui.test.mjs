@@ -8262,7 +8262,7 @@ test('Settings Advanced 6th category tab renders inline Beta tags, dropdowns, cu
   const collectBetaSectionHeadings = root => findAll(root, n => (n.type === 'section' && typeof n.props?.title === 'string') || (n.type === 'h2' && n.props?.className === 'pt-section-title'))
     .map(n => (n.type === 'section' ? n.props.title : collectText(n)).trim());
   const zhHeadings = collectBetaSectionHeadings(tree);
-  assert.deepEqual(zhHeadings, ['翻译', '辅助与代理', '自定义供应商', '插件的插件', '关于']);
+  assert.deepEqual(zhHeadings, ['缓存与后台保护', '翻译', '辅助与代理', '自定义供应商', '插件的插件', '关于']);
   assert.equal(new Set(zhHeadings).size, zhHeadings.length, 'Beta tab must not have duplicate section headings');
   const betaVpSections = findAll(tree, n => n.type === 'section' && typeof n.props?.title === 'string');
   const translateSec = betaVpSections.find(n => n.props.title === '翻译');
@@ -8295,7 +8295,7 @@ test('Settings Advanced 6th category tab renders inline Beta tags, dropdowns, cu
   tree = renderTree(React.createElement(panels.Settings));
   const assistSecExpanded = findAll(tree, n => n.type === 'section' && n.props?.title === '辅助与代理')[0];
   assert.ok(findById(assistSecExpanded, 'agy-setting-row-externalSubagentsOptions'));
-  assert.deepEqual(collectBetaSectionHeadings(tree), ['翻译', '辅助与代理', '自定义供应商', '插件的插件', '关于']);
+  assert.deepEqual(collectBetaSectionHeadings(tree), ['缓存与后台保护', '翻译', '辅助与代理', '自定义供应商', '插件的插件', '关于']);
   findById(tree, 'agy-setting-externalSubagents').props.onCheckedChange(false);
   await new Promise(r => setImmediate(r));
   tree = renderTree(React.createElement(panels.Settings));
@@ -8303,10 +8303,10 @@ test('Settings Advanced 6th category tab renders inline Beta tags, dropdowns, cu
   // Verify English & zh-TW group headings have no duplicates either
   opts = { ...opts, language: 'en' };
   const enTree = renderTree(React.createElement(panels.Settings));
-  assert.deepEqual(collectBetaSectionHeadings(enTree).slice(0, 5), ['Translation', 'Assistance & agents', 'Custom providers', 'Plugins for Powertools', 'About']);
+  assert.deepEqual(collectBetaSectionHeadings(enTree).slice(0, 6), ['Cache & background protection', 'Translation', 'Assistance & agents', 'Custom providers', 'Plugins for Powertools', 'About']);
   opts = { ...opts, language: 'zh-TW' };
   const twTree = renderTree(React.createElement(panels.Settings));
-  assert.deepEqual(collectBetaSectionHeadings(twTree).slice(0, 5), ['翻譯', '輔助與代理', '自訂供應商', '外掛的外掛', '關於']);
+  assert.deepEqual(collectBetaSectionHeadings(twTree).slice(0, 6), ['快取與背景保護', '翻譯', '輔助與代理', '自訂供應商', '外掛的外掛', '關於']);
   opts = { ...opts, language: 'zh-CN' };
   tree = renderTree(React.createElement(panels.Settings));
 

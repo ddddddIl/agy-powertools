@@ -194,12 +194,11 @@ function createSettingsUi(optionOverrides = {}, envOverrides = {}) {
   return { currentOpts, changes, renderSettings, find, findAll, collectText };
 }
 
-test('features cache guard group renders all five global settings after telemetry and chat sections', () => {
+test('advanced settings category renders cache guard group with all five global settings', () => {
   const ui = createSettingsUi();
   let tree = ui.renderSettings();
-  ui.find(tree, 'agy-settings-cat-features').props.onClick();
+  ui.find(tree, 'agy-settings-cat-beta').props.onClick();
   tree = ui.renderSettings();
-  const text = ui.collectText(tree);
   const sectionTitles = [];
   const walkSections = node => {
     if (!node || typeof node !== 'object') return;
@@ -208,10 +207,9 @@ test('features cache guard group renders all five global settings after telemetr
     walkSections(node.children);
   };
   walkSections(tree);
-  const telemetry = sectionTitles.indexOf('统计与进度');
-  const chat = sectionTitles.indexOf('会话增强');
-  const guard = sectionTitles.indexOf('缓存与后台保护');
-  assert.ok(telemetry >= 0 && chat > telemetry && guard > chat, 'cache guard group follows telemetry and chat groups');
+  assert.ok(sectionTitles.indexOf('缓存与后台保护') >= 0, 'cache guard group lives in advanced category');
+  ui.find(tree, 'agy-settings-cat-features').props.onClick();
+  assert.equal(ui.find(ui.renderSettings(), 'agy-setting-row-cacheTtlMinutes'), null, 'cache guard group is removed from stats category');
   for (const key of ['cacheTtlMinutes', 'cacheAutoKeepalive', 'idleWakeupGuard', 'daemonAutoPromote', 'safetyMonitorEnabled']) {
     assert.ok(ui.find(tree, `agy-setting-row-${key}`), `missing row ${key}`);
   }
@@ -242,7 +240,7 @@ test('features cache guard group renders all five global settings after telemetr
 test('cache guard sub-items stay visible when global warm-up toggle is off, accept valid values, and reset to defaults', () => {
   const ui = createSettingsUi();
   let tree = ui.renderSettings();
-  ui.find(tree, 'agy-settings-cat-features').props.onClick();
+  ui.find(tree, 'agy-settings-cat-beta').props.onClick();
   tree = ui.renderSettings();
   assert.equal(ui.find(tree, 'agy-setting-cacheAutoKeepalive').props.checked, false);
   assert.ok(ui.find(tree, 'agy-setting-row-cacheAutoKeepaliveOptions'));
@@ -339,7 +337,7 @@ test('cache guard sub-items stay visible when global warm-up toggle is off, acce
 test('cache keepalive lead time renders dynamic minute conversion and new copy', () => {
   const ui = createSettingsUi();
   let tree = ui.renderSettings();
-  ui.find(tree, 'agy-settings-cat-features').props.onClick();
+  ui.find(tree, 'agy-settings-cat-beta').props.onClick();
   tree = ui.renderSettings();
   const rowText = () => ui.collectText(ui.find(tree, 'agy-setting-row-cacheAutoKeepaliveLeadSec'));
   const leadUnit = () => ui.find(tree, 'agy-setting-cacheAutoKeepaliveLeadSec-unit');
@@ -361,7 +359,7 @@ test('cache keepalive lead time renders dynamic minute conversion and new copy',
 
   const enUi = createSettingsUi({ language: 'en' });
   let enTree = enUi.renderSettings();
-  enUi.find(enTree, 'agy-settings-cat-features').props.onClick();
+  enUi.find(enTree, 'agy-settings-cat-beta').props.onClick();
   enTree = enUi.renderSettings();
   const enRowText = enUi.collectText(enUi.find(enTree, 'agy-setting-row-cacheAutoKeepaliveLeadSec'));
   assert.ok(enRowText.includes('Start keeping the cache warm this many seconds before expiry (10 to 180 seconds, default 60).'));
@@ -372,7 +370,7 @@ test('cache keepalive lead time renders dynamic minute conversion and new copy',
 test('number inputs keep a local draft, commit valid integers, and restore saved values', () => {
   const ui = createSettingsUi();
   let tree = ui.renderSettings();
-  ui.find(tree, 'agy-settings-cat-features').props.onClick();
+  ui.find(tree, 'agy-settings-cat-beta').props.onClick();
   tree = ui.renderSettings();
   let input = ui.find(tree, 'agy-setting-cacheTtlMinutes');
   assert.equal(input.props.value, 5);
@@ -481,7 +479,7 @@ test('cache guard sub-items only expand under their parent conditions', () => {
   const openGuard = overrides => {
     const ui = createSettingsUi(overrides);
     let tree = ui.renderSettings();
-    ui.find(tree, 'agy-settings-cat-features').props.onClick();
+    ui.find(tree, 'agy-settings-cat-beta').props.onClick();
     return { ui, tree: ui.renderSettings() };
   };
   const block = openGuard({ idleWakeupGuard: 'block' });
@@ -499,7 +497,7 @@ test('cache guard sub-items only expand under their parent conditions', () => {
 test('safety monitor panel shows disabled copy, status labels, stats, and sorted recent checks', async () => {
   const disabledUi = createSettingsUi({ safetyMonitorEnabled: false });
   let disabledTree = disabledUi.renderSettings();
-  disabledUi.find(disabledTree, 'agy-settings-cat-features').props.onClick();
+  disabledUi.find(disabledTree, 'agy-settings-cat-beta').props.onClick();
   disabledTree = disabledUi.renderSettings();
   assert.ok(disabledUi.collectText(disabledUi.find(disabledTree, 'agy-safety-monitor-disabled')).includes('已关闭日志监测（软件自带的安全检查不受影响）。'));
   assert.equal(disabledUi.find(disabledTree, 'agy-safety-monitor-expand'), null);
@@ -544,7 +542,7 @@ test('safety monitor panel shows disabled copy, status labels, stats, and sorted
     }
   });
   let tree = ui.renderSettings();
-  ui.find(tree, 'agy-settings-cat-features').props.onClick();
+  ui.find(tree, 'agy-settings-cat-beta').props.onClick();
   tree = ui.renderSettings();
   assert.equal(ui.find(tree, 'agy-safety-monitor-expand').props['aria-expanded'], 'false');
   assert.equal(ui.find(tree, 'agy-safety-monitor-details'), null);
@@ -616,7 +614,7 @@ test('safety monitor panel renders no-record, missing-log, and host-disabled sta
       })
     });
     let tree = ui.renderSettings();
-    ui.find(tree, 'agy-settings-cat-features').props.onClick();
+    ui.find(tree, 'agy-settings-cat-beta').props.onClick();
     tree = ui.renderSettings();
     ui.find(tree, 'agy-safety-monitor-expand').props.onClick();
     await new Promise(resolve => setTimeout(resolve, 0));
@@ -669,7 +667,7 @@ test('safety monitor panel prioritizes critical risk and shows guidance, incompl
     })
   });
   let tree = ui.renderSettings();
-  ui.find(tree, 'agy-settings-cat-features').props.onClick();
+  ui.find(tree, 'agy-settings-cat-beta').props.onClick();
   tree = ui.renderSettings();
   ui.find(tree, 'agy-safety-monitor-expand').props.onClick();
   await new Promise(resolve => setTimeout(resolve, 0));
@@ -719,7 +717,7 @@ test('safety monitor panel shows warning risk instead of running normally and ke
     })
   });
   let tree = warnUi.renderSettings();
-  warnUi.find(tree, 'agy-settings-cat-features').props.onClick();
+  warnUi.find(tree, 'agy-settings-cat-beta').props.onClick();
   tree = warnUi.renderSettings();
   warnUi.find(tree, 'agy-safety-monitor-expand').props.onClick();
   await new Promise(resolve => setTimeout(resolve, 0));
@@ -742,7 +740,7 @@ test('safety monitor panel shows warning risk instead of running normally and ke
     })
   });
   let normalTree = normalUi.renderSettings();
-  normalUi.find(normalTree, 'agy-settings-cat-features').props.onClick();
+  normalUi.find(normalTree, 'agy-settings-cat-beta').props.onClick();
   normalTree = normalUi.renderSettings();
   normalUi.find(normalTree, 'agy-safety-monitor-expand').props.onClick();
   await new Promise(resolve => setTimeout(resolve, 0));
@@ -773,7 +771,7 @@ test('safety monitor panel shows restart-clear notice, normal summary, and prese
     })
   });
   let tree = ui.renderSettings();
-  ui.find(tree, 'agy-settings-cat-features').props.onClick();
+  ui.find(tree, 'agy-settings-cat-beta').props.onClick();
   tree = ui.renderSettings();
   ui.find(tree, 'agy-safety-monitor-expand').props.onClick();
   await new Promise(resolve => setTimeout(resolve, 0));
@@ -794,7 +792,7 @@ test('safety monitor panel shows restart-clear notice, normal summary, and prese
     })
   });
   let sanitizeTree = sanitizeUi.renderSettings();
-  sanitizeUi.find(sanitizeTree, 'agy-settings-cat-features').props.onClick();
+  sanitizeUi.find(sanitizeTree, 'agy-settings-cat-beta').props.onClick();
   sanitizeTree = sanitizeUi.renderSettings();
   sanitizeUi.find(sanitizeTree, 'agy-safety-monitor-expand').props.onClick();
   await new Promise(resolve => setTimeout(resolve, 0));
@@ -820,7 +818,7 @@ test('safety monitor copy button copies the redacted report and reports success 
     }
   });
   let tree = ui.renderSettings();
-  ui.find(tree, 'agy-settings-cat-features').props.onClick();
+  ui.find(tree, 'agy-settings-cat-beta').props.onClick();
   tree = ui.renderSettings();
   ui.find(tree, 'agy-safety-monitor-copy').props.onClick();
   await new Promise(resolve => setTimeout(resolve, 0));
@@ -835,7 +833,7 @@ test('safety monitor copy button copies the redacted report and reports success 
       : Promise.resolve({ ok: true, enabled: true, parseStatus: 'ok', sources: {}, recentEvents: [] })
   });
   let failTree = failUi.renderSettings();
-  failUi.find(failTree, 'agy-settings-cat-features').props.onClick();
+  failUi.find(failTree, 'agy-settings-cat-beta').props.onClick();
   failTree = failUi.renderSettings();
   failUi.find(failTree, 'agy-safety-monitor-copy').props.onClick();
   await new Promise(resolve => setTimeout(resolve, 0));
@@ -847,15 +845,14 @@ test('safety monitor copy button copies the redacted report and reports success 
 test('safety monitor disabled state and cache guard copy render in English without internal terms', () => {
   const disabledUi = createSettingsUi({ language: 'en', safetyMonitorEnabled: false });
   let tree = disabledUi.renderSettings();
-  disabledUi.find(tree, 'agy-settings-cat-features').props.onClick();
+  disabledUi.find(tree, 'agy-settings-cat-beta').props.onClick();
   tree = disabledUi.renderSettings();
   assert.ok(disabledUi.collectText(disabledUi.find(tree, 'agy-safety-monitor-disabled')).includes('Log monitoring is off (built-in safety checks are unaffected).'));
   const visible = disabledUi.collectText(tree);
   for (const sentence of [
     'Assumed duration used for the local countdown and expiry estimate',
     'may use quota',
-    'Read-only monitoring of local logs for background safety checks',
-    'Independently controls whether estimated background safety-check usage is included'
+    'Read-only monitoring of local logs for background safety checks'
   ]) {
     assert.ok(visible.includes(sentence), sentence);
   }
@@ -863,6 +860,9 @@ test('safety monitor disabled state and cache guard copy render in English witho
   for (const term of ['language_server', 'sir_flash_lite', 'severe_internal_risks_agy', 'RESOURCE_EXHAUSTED']) {
     assert.equal(visible.includes(term), false, term);
   }
+  disabledUi.find(tree, 'agy-settings-cat-features').props.onClick();
+  const featuresVisible = disabledUi.collectText(disabledUi.renderSettings());
+  assert.ok(featuresVisible.includes('Independently controls whether estimated background safety-check usage is included'));
 });
 
 test('safety monitor risk copy stays localized in English and never leaks backend Chinese', async () => {
@@ -877,7 +877,7 @@ test('safety monitor risk copy stays localized in English and never leaks backen
     })
   });
   let tree = ui.renderSettings();
-  ui.find(tree, 'agy-settings-cat-features').props.onClick();
+  ui.find(tree, 'agy-settings-cat-beta').props.onClick();
   tree = ui.renderSettings();
   ui.find(tree, 'agy-safety-monitor-expand').props.onClick();
   await new Promise(resolve => setTimeout(resolve, 0));
@@ -898,7 +898,7 @@ test('safety monitor risk copy stays localized in English and never leaks backen
     })
   });
   let legacyTree = legacyUi.renderSettings();
-  legacyUi.find(legacyTree, 'agy-settings-cat-features').props.onClick();
+  legacyUi.find(legacyTree, 'agy-settings-cat-beta').props.onClick();
   legacyTree = legacyUi.renderSettings();
   legacyUi.find(legacyTree, 'agy-safety-monitor-expand').props.onClick();
   await new Promise(resolve => setTimeout(resolve, 0));
@@ -929,7 +929,7 @@ test('includeSafetyMonitor copy explains independent control and avoids internal
 test('cache guard UI copy and overlay labels are translated in every locale pack without technical jargon', () => {
   const ui = createSettingsUi();
   let tree = ui.renderSettings();
-  ui.find(tree, 'agy-settings-cat-features').props.onClick();
+  ui.find(tree, 'agy-settings-cat-beta').props.onClick();
   tree = ui.renderSettings();
   const visible = ui.collectText(tree);
   for (const label of ['缓存与后台保护', '缓存有效期', '自动续温', '拦截后台空闲唤醒', '超长等待命令自动转后台', '后台安检监测']) {
@@ -939,26 +939,28 @@ test('cache guard UI copy and overlay labels are translated in every locale pack
   for (const sentence of [
     '不会改变服务端真实的缓存过期时间',
     '可能消耗额度',
-    '不会修改或停止软件自带的安全检查',
-    '独立控制是否将估算的后台安检消耗并入用量统计与请求事件'
+    '不会修改或停止软件自带的安全检查'
   ]) {
     assert.ok(visible.includes(sentence), `missing zh-CN copy ${sentence}`);
   }
   assert.equal(visible.includes('0 表示关闭'), false);
   assert.equal(visible.includes('阈值设为 0'), false);
+  ui.find(tree, 'agy-settings-cat-features').props.onClick();
+  assert.ok(ui.collectText(ui.renderSettings()).includes('独立控制是否将估算的后台安检消耗并入用量统计与请求事件'));
   const englishUi = createSettingsUi({ language: 'en' });
   let englishTree = englishUi.renderSettings();
-  englishUi.find(englishTree, 'agy-settings-cat-features').props.onClick();
+  englishUi.find(englishTree, 'agy-settings-cat-beta').props.onClick();
   englishTree = englishUi.renderSettings();
   const englishVisible = englishUi.collectText(englishTree);
   for (const sentence of [
     'Assumed duration used for the local countdown and expiry estimate',
     'may use quota',
-    'Read-only monitoring of local logs for background safety checks',
-    'Independently controls whether estimated background safety-check usage is included'
+    'Read-only monitoring of local logs for background safety checks'
   ]) {
     assert.ok(englishVisible.includes(sentence), `missing en copy ${sentence}`);
   }
+  englishUi.find(englishTree, 'agy-settings-cat-features').props.onClick();
+  assert.ok(englishUi.collectText(englishUi.renderSettings()).includes('Independently controls whether estimated background safety-check usage is included'));
   assert.equal(englishVisible.includes('set the threshold to 0'), false);
   const keys = [
     'Cache & background protection',
@@ -1092,16 +1094,16 @@ test('speedStats copy explains the cache countdown ring and 档位 typo stays go
   assert.equal(ui.collectText(tree).includes(forbidden), false);
 });
 
-function openFeatureSettings(optionOverrides = {}) {
+function openAdvancedSettings(optionOverrides = {}) {
   const ui = createSettingsUi(optionOverrides);
   let tree = ui.renderSettings();
-  ui.find(tree, 'agy-settings-cat-features').props.onClick();
+  ui.find(tree, 'agy-settings-cat-beta').props.onClick();
   tree = ui.renderSettings();
   return { ui, tree };
 }
 
 test('cache keepalive breakeven chart renders 512k heatmap canvas, interval badge, legend, and summary', () => {
-  const { ui, tree } = openFeatureSettings();
+  const { ui, tree } = openAdvancedSettings();
   const optionsPanel = ui.find(tree, 'agy-setting-row-cacheAutoKeepaliveOptions');
   const chart = ui.find(tree, 'agy-cache-breakeven-chart');
   assert.ok(optionsPanel);
@@ -1150,7 +1152,7 @@ test('cache keepalive breakeven chart renders 512k heatmap canvas, interval badg
 });
 
 test('cache keepalive breakeven chart follows linked settings including high minPercent and maxCount=0', () => {
-  const { ui, tree } = openFeatureSettings({
+  const { ui, tree } = openAdvancedSettings({
     cacheTtlMinutes: 10,
     cacheAutoKeepaliveLeadSec: 90,
     cacheAutoKeepaliveMaxCount: 4,
@@ -1168,20 +1170,20 @@ test('cache keepalive breakeven chart follows linked settings including high min
   assert.ok(ui.collectText(ui.find(chart, 'agy-breakeven-interval-badge')).includes('505秒'));
   assert.ok(ui.collectText(ui.find(chart, 'agy-cache-breakeven-summary')).includes('159 分钟'));
 
-  const highThreshold = openFeatureSettings({ cacheAutoKeepaliveMaxCount: 2, cacheAutoKeepaliveMinPercent: 60 });
+  const highThreshold = openAdvancedSettings({ cacheAutoKeepaliveMaxCount: 2, cacheAutoKeepaliveMinPercent: 60 });
   const highChart = highThreshold.ui.find(highThreshold.tree, 'agy-cache-breakeven-chart');
   assert.equal(highChart.props['data-min-percent'], 60);
   assert.equal(highChart.props['data-min-tokens'], 307200);
   assert.ok(highThreshold.ui.collectText(highThreshold.ui.find(highChart, 'agy-breakeven-threshold-badge')).includes('最低门槛 60% (307.2k)'));
 
-  const zeroCap = openFeatureSettings({ cacheAutoKeepaliveMaxCount: 0, cacheAutoKeepaliveMinPercent: 10 });
+  const zeroCap = openAdvancedSettings({ cacheAutoKeepaliveMaxCount: 0, cacheAutoKeepaliveMinPercent: 10 });
   const zeroChart = zeroCap.ui.find(zeroCap.tree, 'agy-cache-breakeven-chart');
   assert.equal(zeroChart.props['data-max-count'], 0);
   assert.equal(zeroCap.ui.collectText(zeroChart).includes('当前上限'), false);
 });
 
 test('cache keepalive breakeven chart hover shows tooltip profit/loss/idle and setting notes', () => {
-  const { ui, tree } = openFeatureSettings();
+  const { ui, tree } = openAdvancedSettings();
   const canvas = ui.find(ui.find(tree, 'agy-cache-breakeven-chart'), 'agy-breakeven-canvas');
   const rect = { left: 0, top: 0, width: 640, height: 290 };
   const move = (clientX, clientY) => canvas.props.onMouseMove({ clientX, clientY, currentTarget: { getBoundingClientRect: () => rect } });
@@ -1227,7 +1229,7 @@ test('cache keepalive breakeven chart hover shows tooltip profit/loss/idle and s
 });
 
 test('cache keepalive breakeven chart renders English copy from locale entries', () => {
-  const { ui, tree } = openFeatureSettings({ language: 'en' });
+  const { ui, tree } = openAdvancedSettings({ language: 'en' });
   const chart = ui.find(tree, 'agy-cache-breakeven-chart');
   const chartText = ui.collectText(chart);
   for (const label of [

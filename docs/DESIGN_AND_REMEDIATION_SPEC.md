@@ -213,7 +213,7 @@ effectiveSubagentsEnabled =
 
 #### 双开关职责边界
 
-- `safetyMonitorEnabled`（位于 `功能 → 缓存与后台保护`，默认开启）：**总开关**，控制是否扫描本地日志、更新监测状态、提供仪表盘安检数据和在设置页展开详情。
+- `safetyMonitorEnabled`（位于 `高级功能 → 缓存与后台保护`，默认开启）：**总开关**，控制是否扫描本地日志、更新监测状态、提供仪表盘安检数据和在设置页展开详情。
 - `includeSafetyMonitor`（位于 `功能 → 统计与进度 → 合并统计其他来源用量`，默认关闭）：**统计并入开关**，仅控制是否将估算的安检消耗并入用量统计和请求事件表。
 - 仪表盘并入安检统计需同时满足 `safetyMonitorEnabled !== false && includeSafetyMonitor === true`。
 
