@@ -293,7 +293,7 @@ test('cache guard sub-items stay visible when global warm-up toggle is off, acce
   assert.equal(maxCount.props.max, 99);
   assert.equal(lead.props.value, 60);
   assert.equal(lead.props.min, 10);
-  assert.equal(lead.props.max, 180);
+  assert.equal(lead.props.max, undefined);
   const leadRowText = ui.collectText(ui.find(tree, 'agy-setting-row-cacheAutoKeepaliveLeadSec'));
   assert.ok(leadRowText.includes('默认 60'));
   assert.ok(leadRowText.includes('约 1 分钟'));
@@ -371,7 +371,7 @@ test('cache keepalive lead time renders dynamic minute conversion and new copy',
   assert.equal(leadUnit().props.className, 'pt-guard-unit');
   assert.ok(rowText().includes('默认 60'));
   assert.ok(rowText().includes('约 1 分钟'));
-  assert.ok(rowText().includes('在缓存过期前多少秒开始续温（10 到 180 秒，默认 60 秒）。'));
+  assert.ok(rowText().includes('在缓存过期前多少秒开始续温（默认 60 秒，至少 10 秒）。'));
   assert.ok(ui.collectText(ui.find(tree, 'agy-setting-row-cacheAutoKeepalive')).includes('默认关闭。开启后新对话会默认启用续温：对话空闲、缓存即将到期前自动向模型发送一次小请求以续温（可能消耗额度）。下方参数和盈亏参考图始终可调，在浮层中为单个会话手动开启时同样沿用。'));
 
   ui.find(tree, 'agy-setting-cacheAutoKeepaliveLeadSec').props.onChange({ target: { value: '90' } });
@@ -389,7 +389,7 @@ test('cache keepalive lead time renders dynamic minute conversion and new copy',
   enUi.find(enTree, 'agy-settings-cat-beta').props.onClick();
   enTree = enUi.renderSettings();
   const enRowText = enUi.collectText(enUi.find(enTree, 'agy-setting-row-cacheAutoKeepaliveLeadSec'));
-  assert.ok(enRowText.includes('Start keeping the cache warm this many seconds before expiry (10 to 180 seconds, default 60).'));
+  assert.ok(enRowText.includes('Start keeping the cache warm this many seconds before expiry (at least 10 seconds, default 60).'));
   assert.ok(enRowText.includes('about 1 min'));
   assert.ok(enUi.collectText(enUi.find(enTree, 'agy-setting-row-cacheAutoKeepalive')).includes('The options and chart below are always adjustable'));
 });
@@ -1137,7 +1137,7 @@ test('cache keepalive breakeven chart renders 512k heatmap canvas, interval badg
   assert.ok(chart);
   assert.equal(optionsPanel.children.at(-1), chart);
   assert.equal(chart.props['data-ttl-sec'], 300);
-  assert.equal(chart.props['data-interval-sec'], 235);
+  assert.equal(chart.props['data-interval-sec'], 240);
   assert.equal(chart.props['data-cap-sec'], 300);
   assert.equal(chart.props['data-x-max-min'], 90);
   assert.equal(chart.props['data-max-count'], 0);
@@ -1159,8 +1159,8 @@ test('cache keepalive breakeven chart renders 512k heatmap canvas, interval badg
   assert.equal(ui.find(chart, 'agy-breakeven-global-off-hint'), null);
 
   const badgeText = ui.collectText(ui.find(chart, 'agy-breakeven-interval-badge'));
-  assert.ok(badgeText.includes('235秒'));
-  assert.ok(badgeText.includes('3.9分钟/次'));
+  assert.ok(badgeText.includes('240秒'));
+  assert.ok(badgeText.includes('4分钟/次'));
 
   for (const [zone, label] of Object.entries({
     profit: '赚（省钱）',
@@ -1173,7 +1173,7 @@ test('cache keepalive breakeven chart renders 512k heatmap canvas, interval badg
   }
 
   const summaryText = ui.collectText(ui.find(chart, 'agy-cache-breakeven-summary'));
-  for (const piece of ['512k', '74 分钟', '18 次续温']) {
+  for (const piece of ['512k', '76 分钟', '18 次续温']) {
     assert.ok(summaryText.includes(piece), `summary missing ${piece}`);
   }
 
@@ -1193,15 +1193,15 @@ test('cache keepalive breakeven chart follows linked settings including high min
   });
   const chart = ui.find(tree, 'agy-cache-breakeven-chart');
   assert.equal(chart.props['data-ttl-sec'], 600);
-  assert.equal(chart.props['data-interval-sec'], 505);
-  assert.equal(chart.props['data-cap-sec'], 2620);
+  assert.equal(chart.props['data-interval-sec'], 510);
+  assert.equal(chart.props['data-cap-sec'], 2640);
   assert.equal(chart.props['data-x-max-min'], 210);
   assert.equal(chart.props['data-max-count'], 4);
   assert.equal(chart.props['data-min-percent'], 15);
   assert.equal(chart.props['data-min-tokens'], 76800);
   assert.ok(ui.collectText(ui.find(chart, 'agy-breakeven-threshold-badge')).includes('最低门槛 15% (76.8k)'));
-  assert.ok(ui.collectText(ui.find(chart, 'agy-breakeven-interval-badge')).includes('505秒'));
-  assert.ok(ui.collectText(ui.find(chart, 'agy-cache-breakeven-summary')).includes('159 分钟'));
+  assert.ok(ui.collectText(ui.find(chart, 'agy-breakeven-interval-badge')).includes('510秒'));
+  assert.ok(ui.collectText(ui.find(chart, 'agy-cache-breakeven-summary')).includes('161 分钟'));
 
   const highThreshold = openAdvancedSettings({ cacheAutoKeepalive: true, cacheAutoKeepaliveMaxCount: 2, cacheAutoKeepaliveMinPercent: 60 });
   const highChart = highThreshold.ui.find(highThreshold.tree, 'agy-cache-breakeven-chart');
@@ -1226,7 +1226,7 @@ test('cache keepalive breakeven chart hides limit line and axis inflation when g
   });
   const chart = ui.find(tree, 'agy-cache-breakeven-chart');
   assert.equal(chart.props['data-global-enabled'], 'true');
-  assert.equal(chart.props['data-cap-sec'], 475);
+  assert.equal(chart.props['data-cap-sec'], 480);
   assert.equal(chart.props['data-x-max-min'], 70);
   assert.ok(ui.collectText(chart).includes('当前上限 (1次)'));
   assert.ok(ui.find(chart, 'agy-breakeven-legend-cap'));
@@ -1321,7 +1321,7 @@ test('cache keepalive breakeven chart renders English copy from locale entries',
     'No warm-up',
     'Minimum threshold 10% (51.2k)',
     'Break-even line',
-    '512k max profitable: about 74 min (18 warm-ups)'
+    '512k max profitable: about 76 min (18 warm-ups)'
   ]) {
     assert.ok(chartText.includes(label), `English chart missing ${label}`);
   }
@@ -1428,8 +1428,8 @@ test('cache keepalive breakeven chart draws gradient canvas, edge threshold pill
     cacheAutoKeepaliveMinPercent: 10
   });
   assert.ok(active.main);
-  assert.ok(active.main.texts.includes('当前上限 1次，7.9分'));
-  assert.equal(active.main.texts.includes('默认上限 1次，7.9分'), false);
+  assert.ok(active.main.texts.includes('当前上限 1次，8.0分'));
+  assert.equal(active.main.texts.includes('默认上限 1次，8.0分'), false);
   assert.ok(active.main.texts.some(label => /^>\d+分$/.test(label)));
   assert.equal(active.ui.rootNode.getAttribute('data-resolved-theme'), 'dark');
 

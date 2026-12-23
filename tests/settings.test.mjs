@@ -2397,10 +2397,10 @@ test('cache and background protection settings use updated defaults, ranges, and
   assert.equal(defaults.externalWorkerIdleTimeoutMinutes, 0);
   assert.equal(defaults.daemonAutoPromoteMinTimeoutSec, 1800);
 
-  for (const value of [10, 60, 180]) {
+  for (const value of [10, 60, 180, 600]) {
     assert.equal(store.set({ cacheAutoKeepaliveLeadSec: value }).cacheAutoKeepaliveLeadSec, value);
   }
-  for (const value of [9, 181, 10.5, '60', null]) {
+  for (const value of [9, 10.5, '60', null]) {
     assert.throws(() => store.set({ cacheAutoKeepaliveLeadSec: value }), /设置/);
   }
   assert.equal(store.set({ cacheAutoKeepaliveLeadSec: 60 }).cacheAutoKeepaliveLeadSec, 60);

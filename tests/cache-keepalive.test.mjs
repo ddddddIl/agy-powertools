@@ -1,5 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import {
   DEFAULT_DELIVERY_COMP_SEC,
   DEFAULT_KEEPALIVE_LEAD_SEC,
@@ -13,6 +16,7 @@ import {
   createKeepaliveScheduler,
   evaluateKeepaliveEligibility,
   isKeepaliveText,
+  readConversationArchived,
   sendKeepaliveMessage
 } from '../lib/cache-keepalive.mjs';
 
@@ -122,13 +126,13 @@ test('computeCacheCountdown idle and custom ttlSec', () => {
   assert.equal(future.status, 'ok');
 });
 
-test('computeEffectiveTriggerWindow applies caps, defaults and delivery compensation', () => {
+test('computeEffectiveTriggerWindow honors configured lead without hidden half-cap or default offset', () => {
   const defaults = computeEffectiveTriggerWindow();
   assert.equal(defaults.ttlSec, 300);
   assert.equal(defaults.leadSec, DEFAULT_KEEPALIVE_LEAD_SEC);
   assert.equal(defaults.effectiveLeadSec, 60);
   assert.equal(defaults.deliveryCompSec, DEFAULT_DELIVERY_COMP_SEC);
-  assert.equal(defaults.effectiveTriggerLeadSec, 65);
+  assert.equal(defaults.effectiveTriggerLeadSec, 60);
   assert.equal(defaults.minRemainSec, DEFAULT_MIN_REMAIN_SEC);
 
   for (const leadSec of [undefined, null, 0, -5, NaN, 'bad']) {
@@ -138,9 +142,13 @@ test('computeEffectiveTriggerWindow applies caps, defaults and delivery compensa
     assert.equal(window.effectiveTriggerLeadSec, 65);
   }
 
-  const halfCap = computeEffectiveTriggerWindow({ ttlSec: 60, leadSec: 60, deliveryCompSec: 5 });
-  assert.equal(halfCap.effectiveLeadSec, 30);
-  assert.equal(halfCap.effectiveTriggerLeadSec, 35);
+  const exactFiveMin = computeEffectiveTriggerWindow({ ttlSec: 300, leadSec: 180 });
+  assert.equal(exactFiveMin.effectiveLeadSec, 180);
+  assert.equal(exactFiveMin.effectiveTriggerLeadSec, 180);
+
+  const ttlClamp = computeEffectiveTriggerWindow({ ttlSec: 60, leadSec: 60, deliveryCompSec: 5 });
+  assert.equal(ttlClamp.effectiveLeadSec, 59);
+  assert.equal(ttlClamp.effectiveTriggerLeadSec, 59);
 
   const cappedDelivery = computeEffectiveTriggerWindow({ ttlSec: 300, leadSec: 60, deliveryCompSec: 999 });
   assert.equal(cappedDelivery.deliveryCompSec, MAX_DELIVERY_COMP_SEC);
@@ -157,7 +165,7 @@ test('evaluateKeepaliveEligibility allows eligible session and returns remaining
   assert.equal(verdict.allow, true);
   assert.equal(verdict.reason, 'eligible');
   assert.equal(verdict.remainingSec, 20);
-  assert.equal(verdict.effectiveTriggerLeadSec, 65);
+  assert.equal(verdict.effectiveTriggerLeadSec, 60);
   assert.equal(verdict.minRemainSec, 15);
 });
 
@@ -197,11 +205,11 @@ test('evaluateKeepaliveEligibility enforces minimum context tokens', () => {
 });
 
 test('evaluateKeepaliveEligibility enforces lead, delivery compensation and minimum remaining protection', () => {
-  const atTriggerLead = evaluate({ sessionState: remainingSession(65) });
+  const atTriggerLead = evaluate({ sessionState: remainingSession(60) });
   assert.equal(atTriggerLead.allow, true);
-  assert.equal(atTriggerLead.remainingSec, 65);
+  assert.equal(atTriggerLead.remainingSec, 60);
 
-  const aboveTriggerLead = evaluate({ sessionState: remainingSession(66) });
+  const aboveTriggerLead = evaluate({ sessionState: remainingSession(61) });
   assert.equal(aboveTriggerLead.allow, false);
   assert.equal(aboveTriggerLead.reason, 'too_early');
 
@@ -232,32 +240,32 @@ test('evaluateKeepaliveEligibility enforces lead, delivery compensation and mini
 
 test('evaluateKeepaliveEligibility has no dead zone when leadSec equals delivery compensation', () => {
   const config = makeConfig({ leadSec: 5 });
-  const inside = evaluate({ effectiveConfig: config, sessionState: remainingSession(10) });
+  const inside = evaluate({ effectiveConfig: config, sessionState: remainingSession(10), deliveryCompSec: 5 });
   assert.equal(inside.allow, true);
   assert.equal(inside.effectiveTriggerLeadSec, 10);
 
-  const tooLate = evaluate({ effectiveConfig: config, sessionState: remainingSession(9) });
+  const tooLate = evaluate({ effectiveConfig: config, sessionState: remainingSession(9), deliveryCompSec: 5 });
   assert.equal(tooLate.allow, false);
   assert.equal(tooLate.reason, 'min_remain');
 
-  const tooEarly = evaluate({ effectiveConfig: config, sessionState: remainingSession(11) });
+  const tooEarly = evaluate({ effectiveConfig: config, sessionState: remainingSession(11), deliveryCompSec: 5 });
   assert.equal(tooEarly.allow, false);
   assert.equal(tooEarly.reason, 'too_early');
 });
 
 test('evaluateKeepaliveEligibility falls back to 60 second lead when config lead is missing or zero', () => {
   for (const leadSec of [undefined, 0, -1, 'bad']) {
-    const at65 = evaluate({
+    const at60 = evaluate({
       effectiveConfig: makeConfig({ leadSec }),
-      sessionState: remainingSession(65)
+      sessionState: remainingSession(60)
     });
-    assert.equal(at65.allow, true, String(leadSec));
-    assert.equal(at65.effectiveTriggerLeadSec, 65);
-    const at66 = evaluate({
+    assert.equal(at60.allow, true, String(leadSec));
+    assert.equal(at60.effectiveTriggerLeadSec, 60);
+    const at61 = evaluate({
       effectiveConfig: makeConfig({ leadSec }),
-      sessionState: remainingSession(66)
+      sessionState: remainingSession(61)
     });
-    assert.equal(at66.reason, 'too_early', String(leadSec));
+    assert.equal(at61.reason, 'too_early', String(leadSec));
   }
 });
 
@@ -971,4 +979,87 @@ test('sendKeepaliveMessage reports spawn and send failures with distinct codes',
   assert.equal(failedResult.code, 'agentapi-failed');
   assert.ok(failedResult.error.includes('agentapi send-message failed (1)'));
   assert.ok(failedResult.error.includes('conversation unavailable'));
+});
+
+test('readConversationArchived parses top-level pbtxt archived field safely', t => {
+  const appDataDir = mkdtempSync(join(tmpdir(), 'agy-keepalive-ann-'));
+  t.after(() => rmSync(appDataDir, { recursive: true, force: true }));
+  const annDir = join(appDataDir, 'annotations');
+  mkdirSync(annDir, { recursive: true });
+  const write = (id, text) => writeFileSync(join(annDir, `${id}.pbtxt`), text, 'utf8');
+
+  write('conv-true', 'title:"Demo"  archived:true  archival_status_timestamp:{seconds:1797947011  nanos:1}');
+  write('conv-one', 'title:"Demo"\narchived: 1\n');
+  write('conv-semi', 'title:"Demo";archived:true;');
+  write('conv-bom', '\uFEFFtitle:"Demo"\r\narchived:true\r\n');
+  write('conv-repeat', 'archived:true\narchived:false\n');
+  write('conv-false', 'title:"Demo"  archived:false  last_user_view_time:{seconds:1}');
+  write('conv-zero', 'archived: 0');
+  write('conv-absent', 'title:"Demo"  last_user_view_time:{seconds:1}');
+  write('conv-empty', '   \n');
+  write('conv-prefix', 'is_archived:true  last_user_view_time:{seconds:1}');
+  write('conv-title', 'title:"fix archived:true \\"bug\\""\n# archived:true\nnested:{archived:true}\n');
+  writeFileSync(join(appDataDir, 'escape.pbtxt'), 'archived:true', 'utf8');
+
+  assert.equal(readConversationArchived('conv-true', { appDataDir }), true);
+  assert.equal(readConversationArchived('conv-one', { appDataDir }), true);
+  assert.equal(readConversationArchived('conv-semi', { appDataDir }), true);
+  assert.equal(readConversationArchived('conv-bom', { appDataDir }), true);
+  assert.equal(readConversationArchived('conv-repeat', { appDataDir }), false);
+  assert.equal(readConversationArchived('conv-false', { appDataDir }), false);
+  assert.equal(readConversationArchived('conv-zero', { appDataDir }), false);
+  assert.equal(readConversationArchived('conv-absent', { appDataDir }), false);
+  assert.equal(readConversationArchived('conv-empty', { appDataDir }), undefined);
+  assert.equal(readConversationArchived('conv-prefix', { appDataDir }), false);
+  assert.equal(readConversationArchived('conv-title', { appDataDir }), false);
+  assert.equal(readConversationArchived('conv-missing', { appDataDir }), undefined);
+  assert.equal(readConversationArchived('../escape', { appDataDir }), undefined);
+  assert.equal(readConversationArchived('__unbound__', { appDataDir }), undefined);
+  assert.equal(readConversationArchived('conv-true', { env: { ANTIGRAVITY_APP_DATA_DIR: appDataDir } }), true);
+  assert.equal(readConversationArchived('conv-true', { env: {} }), undefined);
+});
+
+test('sendKeepaliveMessage suppresses archived conversation using local annotations even when metadata lacks annotations', async t => {
+  const appDataDir = mkdtempSync(join(tmpdir(), 'agy-keepalive-send-ann-'));
+  t.after(() => rmSync(appDataDir, { recursive: true, force: true }));
+  const annDir = join(appDataDir, 'annotations');
+  mkdirSync(annDir, { recursive: true });
+  const annPath = join(annDir, 'conv-real-arch.pbtxt');
+  const realMetadata = {
+    response: {
+      conversationMetadata: {
+        metadata: {
+          projectId: 'proj-real',
+          parentConversationId: ''
+        }
+      }
+    }
+  };
+
+  writeFileSync(annPath, 'title:"Archived"  archived:true  archival_status_timestamp:{seconds:1798036918  nanos:1}', 'utf8');
+  const archivedStub = createExecStub({ metadata: realMetadata });
+  const archivedRes = await sendKeepaliveMessage({
+    conversationId: 'conv-real-arch',
+    content: KEEPALIVE_PROMPT,
+    env: KEEPALIVE_ENV,
+    appDataDir,
+    execFileFn: archivedStub.execFileFn
+  });
+  assert.equal(archivedRes.ok, false);
+  assert.equal(archivedRes.code, 'keepalive-skipped-archived');
+  assert.equal(archivedRes.skipped, true);
+  assert.equal(archivedStub.calls.length, 0);
+
+  writeFileSync(annPath, 'title:"Restored"  archived:false  archival_status_timestamp:{seconds:1798036999  nanos:1}', 'utf8');
+  const restoredStub = createExecStub({ metadata: realMetadata });
+  const restoredRes = await sendKeepaliveMessage({
+    conversationId: 'conv-real-arch',
+    content: KEEPALIVE_PROMPT,
+    env: KEEPALIVE_ENV,
+    appDataDir,
+    execFileFn: restoredStub.execFileFn
+  });
+  assert.equal(restoredRes.ok, true);
+  assert.equal(restoredRes.projectId, 'proj-real');
+  assert.equal(restoredStub.calls.length, 2);
 });

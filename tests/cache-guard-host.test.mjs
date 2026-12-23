@@ -1258,3 +1258,160 @@ test('host keepalive maps independent sender skip error codes into lastKeepalive
   assert.equal(state.lastKeepaliveResult.message, 'Archived conversation keepalive suppressed');
   await host();
 });
+
+test('host suppresses keepalive for archived annotations, recovers when unarchived, and stops retrying skipped conversations', async t => {
+  const dataDir = makeDir(t);
+  const appDataDir = makeDir(t);
+  const annDir = join(appDataDir, 'annotations');
+  mkdirSync(annDir, { recursive: true });
+  const annPath = join(annDir, 'conv-ann-arch.pbtxt');
+  writeFileSync(annPath, 'title:"Chat"  archived:true  archival_status_timestamp:{seconds:1798036918  nanos:1}', 'utf8');
+
+  const statePath = join(dataDir, 'cache-session-state.json');
+  const now = Date.now();
+  const baseSession = {
+    override: true,
+    enabled: true,
+    maxCount: 3,
+    roundUsed: 0,
+    totalUsed: 0,
+    lastUserAnchor: null,
+    lastKeepaliveTs: 0,
+    lastRequestTs: now - 280_000,
+    idleBlockedCount: 0,
+    idleSavedTokens: 0,
+    consecutiveShortColdMisses: 0,
+    coldMissTripped: false,
+    pendingColdCheck: null,
+    pendingAckUntilTs: 0,
+    idleDetectedCount: 0
+  };
+  saveCacheSessionStore({
+    version: 1,
+    sessions: {
+      'conv-ann-arch': { ...baseSession },
+      'conv-skip-once': { ...baseSession }
+    }
+  }, statePath);
+
+  const settingsState = {
+    enabled: true,
+    cacheTtlMinutes: 5,
+    cacheAutoKeepalive: true,
+    cacheAutoKeepaliveMaxCount: 1,
+    cacheAutoKeepaliveLeadSec: 60,
+    cacheAutoKeepaliveMinPercent: 0,
+    cacheAutoKeepaliveAllowCold: false
+  };
+  const sendCalls = [];
+  const { host, rpc } = await startHost(t, {
+    dataDir,
+    env: { ...process.env, ANTIGRAVITY_APP_DATA_DIR: appDataDir },
+    settingsState,
+    parseSessionData: id => ({ conversationId: id, contextWindow: { usedTokens: 500 }, steps: [] }),
+    sendKeepalivePrompt: async ({ conversationId }) => {
+      sendCalls.push(conversationId);
+      if (conversationId === 'conv-skip-once') {
+        return {
+          ok: false,
+          code: 'keepalive-skipped-archived',
+          skipped: true,
+          error: 'Archived conversation keepalive suppressed'
+        };
+      }
+      return { ok: true };
+    },
+    keepaliveTickMs: 60_000
+  });
+
+  await rpc('cacheGuard.state', { conversationId: 'conv-ann-arch' });
+  await rpc('cacheGuard.state', { conversationId: 'conv-skip-once' });
+
+  const first = await host.cacheGuard.tickKeepalive();
+  assert.equal(first.find(item => item.conversationId === 'conv-ann-arch').reason, 'archived');
+  assert.equal(first.find(item => item.conversationId === 'conv-ann-arch').sent, false);
+  assert.equal(first.find(item => item.conversationId === 'conv-skip-once').error?.code, 'keepalive-skipped-archived');
+  assert.deepEqual(sendCalls, ['conv-skip-once']);
+
+  const second = await host.cacheGuard.tickKeepalive();
+  assert.equal(second.find(item => item.conversationId === 'conv-skip-once').reason, 'archived');
+  assert.equal(second.find(item => item.conversationId === 'conv-skip-once').sent, false);
+  assert.deepEqual(sendCalls, ['conv-skip-once']);
+
+  writeFileSync(annPath, 'title:"Chat"  archived:false  archival_status_timestamp:{seconds:1798037000  nanos:1}', 'utf8');
+  const third = await host.cacheGuard.tickKeepalive();
+  assert.equal(third.find(item => item.conversationId === 'conv-ann-arch').sent, true);
+  assert.deepEqual(sendCalls, ['conv-skip-once', 'conv-ann-arch']);
+
+  await host();
+});
+
+test('host marks skipped candidate when sender throws skip error code and keeps local archived precedence', async t => {
+  const dataDir = makeDir(t);
+  const appDataDir = makeDir(t);
+  const annDir = join(appDataDir, 'annotations');
+  mkdirSync(annDir, { recursive: true });
+  writeFileSync(join(annDir, 'conv-conflict.pbtxt'), 'title:"Conflict"  archived:true', 'utf8');
+
+  const statePath = join(dataDir, 'cache-session-state.json');
+  const now = Date.now();
+  const baseSession = {
+    override: true,
+    enabled: true,
+    maxCount: 3,
+    roundUsed: 0,
+    totalUsed: 0,
+    lastUserAnchor: null,
+    lastKeepaliveTs: 0,
+    lastRequestTs: now - 280_000,
+    idleBlockedCount: 0,
+    idleSavedTokens: 0,
+    consecutiveShortColdMisses: 0,
+    coldMissTripped: false,
+    pendingColdCheck: null,
+    pendingAckUntilTs: 0,
+    idleDetectedCount: 0
+  };
+  saveCacheSessionStore({
+    version: 1,
+    sessions: {
+      'conv-conflict': { ...baseSession },
+      'conv-throw-term': { ...baseSession }
+    }
+  }, statePath);
+
+  const sendCalls = [];
+  const { host, rpc } = await startHost(t, {
+    dataDir,
+    env: { ...process.env, ANTIGRAVITY_APP_DATA_DIR: appDataDir },
+    settingsState: {
+      enabled: true,
+      cacheTtlMinutes: 5,
+      cacheAutoKeepalive: true,
+      cacheAutoKeepaliveMaxCount: 1,
+      cacheAutoKeepaliveLeadSec: 60,
+      cacheAutoKeepaliveMinPercent: 0,
+      cacheAutoKeepaliveAllowCold: false
+    },
+    parseSessionData: id => ({ conversationId: id, progress: { archived: false }, contextWindow: { usedTokens: 500 }, steps: [] }),
+    sendKeepalivePrompt: async ({ conversationId }) => {
+      sendCalls.push(conversationId);
+      throw Object.assign(new Error('Terminated conversation keepalive suppressed'), { code: 'keepalive-skipped-terminated' });
+    },
+    keepaliveTickMs: 60_000
+  });
+
+  await rpc('cacheGuard.state', { conversationId: 'conv-conflict' });
+  await rpc('cacheGuard.state', { conversationId: 'conv-throw-term' });
+
+  const first = await host.cacheGuard.tickKeepalive();
+  assert.equal(first.find(item => item.conversationId === 'conv-conflict').reason, 'archived');
+  assert.equal(first.find(item => item.conversationId === 'conv-throw-term').error?.code, 'keepalive-skipped-terminated');
+  assert.deepEqual(sendCalls, ['conv-throw-term']);
+
+  const second = await host.cacheGuard.tickKeepalive();
+  assert.equal(second.find(item => item.conversationId === 'conv-throw-term').reason, 'terminated');
+  assert.deepEqual(sendCalls, ['conv-throw-term']);
+
+  await host();
+});

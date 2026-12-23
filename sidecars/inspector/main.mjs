@@ -187,7 +187,8 @@ if (isDirectRun) {
     sendKeepalivePrompt: ({ conversationId, prompt }) => sendKeepaliveMessage({
       conversationId,
       content: prompt,
-      env: process.env
+      env: process.env,
+      appDataDir: getAppDataDir()
     }),
     onStatus: message => console.log(`[${new Date().toISOString()}] ${message}`),
     onCompatibilityError(info) {
