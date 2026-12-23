@@ -163,7 +163,7 @@ test('cache and background protection scalar settings stay portable and round-tr
     cacheAutoKeepalive: true,
     cacheAutoKeepaliveMaxCount: 3,
     cacheAutoKeepaliveLeadSec: 45,
-    cacheAutoKeepaliveMinTokens: 12345,
+    cacheAutoKeepaliveMinPercent: 15,
     cacheAutoKeepaliveAllowCold: true,
     idleWakeupGuard: 'record',
     idleWakeupNotify: true,
@@ -174,15 +174,29 @@ test('cache and background protection scalar settings stay portable and round-tr
   };
   assert.deepEqual(portableSettings(settings), settings);
   assert.deepEqual(portableSettings(settings, { strict: true }), settings);
-  assert.equal(portableSettings({ cacheAutoKeepaliveMinTokens: 0 }, { strict: true }).cacheAutoKeepaliveMinTokens, 0);
-  assert.equal(portableSettings({ cacheAutoKeepaliveMinTokens: 500000 }, { strict: true }).cacheAutoKeepaliveMinTokens, 500000);
+  assert.equal(portableSettings({ cacheAutoKeepaliveMinPercent: 0 }, { strict: true }).cacheAutoKeepaliveMinPercent, 0);
+  assert.equal(portableSettings({ cacheAutoKeepaliveMinPercent: 100 }, { strict: true }).cacheAutoKeepaliveMinPercent, 100);
   assert.throws(() => portableSettings({ cacheAutoKeepaliveLeadSec: 9 }, { strict: true }), { code: 'webdavSnapshot' });
   assert.throws(() => portableSettings({ daemonAutoPromoteMinTimeoutSec: 0 }, { strict: true }), { code: 'webdavSnapshot' });
-  assert.equal(Object.hasOwn(portableSettings({ cacheAutoKeepaliveMinTokens: 12345, authToken: 'secret' }), 'authToken'), false);
+  assert.equal(Object.hasOwn(portableSettings({ cacheAutoKeepaliveMinPercent: 15, authToken: 'secret' }), 'authToken'), false);
 
   const { bytes, fingerprint } = encodeWebdavSnapshot({ settings });
   const decoded = decodeWebdavSnapshot(bytes, fingerprint);
   assert.deepEqual(decoded, { settings });
+});
+
+test('legacy WebDAV snapshots with cacheAutoKeepaliveMinTokens verify and migrate to percent', async () => {
+  const { gzipSync } = await import('node:zlib');
+  const { hashWebdav } = await import('../lib/webdav-snapshot.mjs');
+  const legacyContent = { settings: { cacheAutoKeepaliveMinTokens: 0, cacheTtlMinutes: 5 } };
+  const legacyJson = JSON.stringify({ content: legacyContent, containsSecrets: false, phase: 1, schemaVersion: 1 });
+  const decodedZero = decodeWebdavSnapshot(gzipSync(legacyJson), hashWebdav(JSON.stringify(legacyContent)));
+  assert.deepEqual(decodedZero, { settings: { cacheAutoKeepaliveMinPercent: 0, cacheTtlMinutes: 5 } });
+
+  const tenPctContent = { settings: { cacheAutoKeepaliveMinTokens: 51200 } };
+  const tenPctJson = JSON.stringify({ content: tenPctContent, containsSecrets: false, phase: 1, schemaVersion: 1 });
+  const decodedTen = decodeWebdavSnapshot(gzipSync(tenPctJson), hashWebdav(JSON.stringify(tenPctContent)));
+  assert.deepEqual(decodedTen, { settings: { cacheAutoKeepaliveMinPercent: 10 } });
 });
 
 test('possible leaked credentials abort snapshot upload before contacting the server', async t => {

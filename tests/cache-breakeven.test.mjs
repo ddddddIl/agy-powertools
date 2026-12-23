@@ -496,7 +496,7 @@ test('非法模型输入回退默认值', () => {
   }
   assert.equal(computeBreakevenModel({ minTokens: 12345.9 }).minTokens, 12345);
   assert.equal(computeBreakevenModel({ minTokens: -5 }).minTokens, 0);
-  assert.equal(computeBreakevenModel({ minTokens: 999999 }).minTokens, 500000);
+  assert.equal(computeBreakevenModel({ minTokens: 999999 }).minTokens, 512000);
   assert.equal(computeBreakevenModel({ minTokens: null }).minTokens, 0);
 
   const defaultFromNull = computeBreakevenModel(null);

@@ -11443,7 +11443,7 @@ test('native-ui defaults include cache keepalive and background guard settings',
     cacheAutoKeepalive: false,
     cacheAutoKeepaliveMaxCount: 1,
     cacheAutoKeepaliveLeadSec: 60,
-    cacheAutoKeepaliveMinTokens: 10000,
+    cacheAutoKeepaliveMinPercent: 10,
     cacheAutoKeepaliveAllowCold: false,
     idleWakeupGuard: 'block',
     idleWakeupNotify: false,
@@ -22765,7 +22765,7 @@ test('C3 cache guard: cache settings signature includes lead time, minimum token
   const calls = () => ui.cacheGuardCalls.filter(c => c.method === 'cacheGuard.state').length;
   for (const patch of [
     { cacheAutoKeepaliveLeadSec: 90 },
-    { cacheAutoKeepaliveMinTokens: 12345 },
+    { cacheAutoKeepaliveMinPercent: 25 },
     { cacheAutoKeepaliveAllowCold: true }
   ]) {
     const before = calls();

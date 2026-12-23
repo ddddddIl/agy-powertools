@@ -246,7 +246,7 @@ test('cache guard sub-items stay visible when global warm-up toggle is off, acce
   tree = ui.renderSettings();
   assert.equal(ui.find(tree, 'agy-setting-cacheAutoKeepalive').props.checked, false);
   assert.ok(ui.find(tree, 'agy-setting-row-cacheAutoKeepaliveOptions'));
-  for (const key of ['cacheAutoKeepaliveMaxCount', 'cacheAutoKeepaliveLeadSec', 'cacheAutoKeepaliveMinTokens', 'cacheAutoKeepaliveAllowCold']) {
+  for (const key of ['cacheAutoKeepaliveMaxCount', 'cacheAutoKeepaliveLeadSec', 'cacheAutoKeepaliveMinPercent', 'cacheAutoKeepaliveAllowCold']) {
     assert.ok(ui.find(tree, `agy-setting-row-${key}`), `missing visible sub-item ${key}`);
   }
 
@@ -262,7 +262,7 @@ test('cache guard sub-items stay visible when global warm-up toggle is off, acce
   tree = ui.renderSettings();
   const maxCount = ui.find(tree, 'agy-setting-cacheAutoKeepaliveMaxCount');
   const lead = ui.find(tree, 'agy-setting-cacheAutoKeepaliveLeadSec');
-  const minTokens = ui.find(tree, 'agy-setting-cacheAutoKeepaliveMinTokens');
+  const minPercent = ui.find(tree, 'agy-setting-cacheAutoKeepaliveMinPercent');
   assert.equal(maxCount.props.value, 1);
   assert.equal(maxCount.props.min, 0);
   assert.equal(maxCount.props.max, 99);
@@ -272,10 +272,11 @@ test('cache guard sub-items stay visible when global warm-up toggle is off, acce
   const leadRowText = ui.collectText(ui.find(tree, 'agy-setting-row-cacheAutoKeepaliveLeadSec'));
   assert.ok(leadRowText.includes('默认 60'));
   assert.ok(leadRowText.includes('约 1 分钟'));
-  assert.equal(minTokens.props.value, 10000);
-  assert.equal(minTokens.props.min, 0);
-  assert.equal(minTokens.props.max, 500000);
-  for (const key of ['cacheAutoKeepaliveMaxCount', 'cacheAutoKeepaliveLeadSec', 'cacheAutoKeepaliveMinTokens', 'cacheAutoKeepaliveAllowCold']) {
+  assert.equal(minPercent.props.value, 10);
+  assert.equal(minPercent.props.min, 0);
+  assert.equal(minPercent.props.max, 100);
+  assert.equal(ui.collectText(ui.find(tree, 'agy-setting-cacheAutoKeepaliveMinPercent-unit')), '%');
+  for (const key of ['cacheAutoKeepaliveMaxCount', 'cacheAutoKeepaliveLeadSec', 'cacheAutoKeepaliveMinPercent', 'cacheAutoKeepaliveAllowCold']) {
     assert.match(ui.find(tree, `agy-setting-row-${key}`).props.className, /pt-beam-subrow/, `${key} subrow divider`);
   }
   const allowCold = ui.find(tree, 'agy-setting-cacheAutoKeepaliveAllowCold');
@@ -291,8 +292,8 @@ test('cache guard sub-items stay visible when global warm-up toggle is off, acce
   assert.deepEqual(ui.changes.at(-1), { cacheAutoKeepaliveMaxCount: 3 });
   lead.props.onChange({ target: { value: '45' } });
   assert.deepEqual(ui.changes.at(-1), { cacheAutoKeepaliveLeadSec: 45 });
-  minTokens.props.onChange({ target: { value: '20000' } });
-  assert.deepEqual(ui.changes.at(-1), { cacheAutoKeepaliveMinTokens: 20000 });
+  minPercent.props.onChange({ target: { value: '20' } });
+  assert.deepEqual(ui.changes.at(-1), { cacheAutoKeepaliveMinPercent: 20 });
   allowCold.props.onCheckedChange(true);
   assert.deepEqual(ui.changes.at(-1), { cacheAutoKeepaliveAllowCold: true });
 
@@ -324,7 +325,7 @@ test('cache guard sub-items stay visible when global warm-up toggle is off, acce
     cacheAutoKeepalive: false,
     cacheAutoKeepaliveMaxCount: 1,
     cacheAutoKeepaliveLeadSec: 60,
-    cacheAutoKeepaliveMinTokens: 10000,
+    cacheAutoKeepaliveMinPercent: 10,
     cacheAutoKeepaliveAllowCold: false,
     idleWakeupGuard: 'block',
     idleWakeupNotify: false,
@@ -1111,14 +1112,15 @@ test('cache keepalive breakeven chart renders 512k heatmap canvas, interval badg
   assert.equal(chart.props['data-cap-sec'], 535);
   assert.equal(chart.props['data-x-max-min'], 90);
   assert.equal(chart.props['data-max-count'], 1);
-  assert.equal(chart.props['data-min-tokens'], 10000);
+  assert.equal(chart.props['data-min-percent'], 10);
+  assert.equal(chart.props['data-min-tokens'], 51200);
   assert.equal(chart.props['data-y-max-tokens'], 512000);
 
   const chartText = ui.collectText(chart);
   assert.ok(chartText.includes('续温盈亏参考'));
   assert.ok(chartText.includes('0 到 512k'));
   assert.ok(chartText.includes('盈亏平衡线'));
-  assert.ok(chartText.includes('最低门槛 10k'));
+  assert.ok(chartText.includes('最低门槛 10% (51.2k)'));
   assert.ok(chartText.includes('当前上限 (1次)'));
   assert.ok(chartText.includes('按主流模型标准计费估算：热缓存读取约为原价的 5%，过期重建按原价，单次续温约合 1000 输入量。'));
 
@@ -1147,12 +1149,12 @@ test('cache keepalive breakeven chart renders 512k heatmap canvas, interval badg
   assert.equal(canvas.props['aria-label'], '续温盈亏参考');
 });
 
-test('cache keepalive breakeven chart follows linked settings including high minTokens and maxCount=0', () => {
+test('cache keepalive breakeven chart follows linked settings including high minPercent and maxCount=0', () => {
   const { ui, tree } = openFeatureSettings({
     cacheTtlMinutes: 10,
     cacheAutoKeepaliveLeadSec: 90,
     cacheAutoKeepaliveMaxCount: 4,
-    cacheAutoKeepaliveMinTokens: 76800
+    cacheAutoKeepaliveMinPercent: 15
   });
   const chart = ui.find(tree, 'agy-cache-breakeven-chart');
   assert.equal(chart.props['data-ttl-sec'], 600);
@@ -1160,17 +1162,19 @@ test('cache keepalive breakeven chart follows linked settings including high min
   assert.equal(chart.props['data-cap-sec'], 2620);
   assert.equal(chart.props['data-x-max-min'], 210);
   assert.equal(chart.props['data-max-count'], 4);
+  assert.equal(chart.props['data-min-percent'], 15);
   assert.equal(chart.props['data-min-tokens'], 76800);
-  assert.ok(ui.collectText(ui.find(chart, 'agy-breakeven-threshold-badge')).includes('最低门槛 76.8k'));
+  assert.ok(ui.collectText(ui.find(chart, 'agy-breakeven-threshold-badge')).includes('最低门槛 15% (76.8k)'));
   assert.ok(ui.collectText(ui.find(chart, 'agy-breakeven-interval-badge')).includes('505秒'));
   assert.ok(ui.collectText(ui.find(chart, 'agy-cache-breakeven-summary')).includes('159 分钟'));
 
-  const highThreshold = openFeatureSettings({ cacheAutoKeepaliveMaxCount: 2, cacheAutoKeepaliveMinTokens: 300000 });
+  const highThreshold = openFeatureSettings({ cacheAutoKeepaliveMaxCount: 2, cacheAutoKeepaliveMinPercent: 60 });
   const highChart = highThreshold.ui.find(highThreshold.tree, 'agy-cache-breakeven-chart');
-  assert.equal(highChart.props['data-min-tokens'], 300000);
-  assert.ok(highThreshold.ui.collectText(highThreshold.ui.find(highChart, 'agy-breakeven-threshold-badge')).includes('最低门槛 300k'));
+  assert.equal(highChart.props['data-min-percent'], 60);
+  assert.equal(highChart.props['data-min-tokens'], 307200);
+  assert.ok(highThreshold.ui.collectText(highThreshold.ui.find(highChart, 'agy-breakeven-threshold-badge')).includes('最低门槛 60% (307.2k)'));
 
-  const zeroCap = openFeatureSettings({ cacheAutoKeepaliveMaxCount: 0, cacheAutoKeepaliveMinTokens: 10000 });
+  const zeroCap = openFeatureSettings({ cacheAutoKeepaliveMaxCount: 0, cacheAutoKeepaliveMinPercent: 10 });
   const zeroChart = zeroCap.ui.find(zeroCap.tree, 'agy-cache-breakeven-chart');
   assert.equal(zeroChart.props['data-max-count'], 0);
   assert.equal(zeroCap.ui.collectText(zeroChart).includes('当前上限'), false);
@@ -1233,7 +1237,7 @@ test('cache keepalive breakeven chart renders English copy from locale entries',
     'Profit (saves)',
     'Loss (costs more)',
     'No warm-up',
-    'Minimum threshold 10k',
+    'Minimum threshold 10% (51.2k)',
     'Break-even line',
     'Current limit (1x)',
     '512k max profitable: about 74 min (18 warm-ups)'

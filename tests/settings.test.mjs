@@ -2442,7 +2442,7 @@ test('cache and background protection settings use updated defaults, ranges, and
     cacheAutoKeepalive: true,
     cacheAutoKeepaliveMaxCount: 3,
     cacheAutoKeepaliveLeadSec: 90,
-    cacheAutoKeepaliveMinTokens: 20000,
+    cacheAutoKeepaliveMinPercent: 20,
     cacheAutoKeepaliveAllowCold: true,
     idleWakeupGuard: 'record',
     idleWakeupNotify: true,
@@ -2452,7 +2452,7 @@ test('cache and background protection settings use updated defaults, ranges, and
     safetyMonitorAlertNotify: true
   });
   const localKeys = ['externalProfiles', 'externalDefaultProfileId', 'externalAllowProfileSwitch', 'externalWorkerTimeoutMinutes', 'externalWorkerIdleTimeoutMinutes'];
-  const portableKeys = ['cacheTtlMinutes', 'cacheAutoKeepalive', 'cacheAutoKeepaliveMaxCount', 'cacheAutoKeepaliveLeadSec', 'cacheAutoKeepaliveMinTokens', 'cacheAutoKeepaliveAllowCold', 'idleWakeupGuard', 'idleWakeupNotify', 'daemonAutoPromote', 'daemonAutoPromoteMinTimeoutSec', 'safetyMonitorEnabled', 'safetyMonitorAlertNotify'];
+  const portableKeys = ['cacheTtlMinutes', 'cacheAutoKeepalive', 'cacheAutoKeepaliveMaxCount', 'cacheAutoKeepaliveLeadSec', 'cacheAutoKeepaliveMinPercent', 'cacheAutoKeepaliveAllowCold', 'idleWakeupGuard', 'idleWakeupNotify', 'daemonAutoPromote', 'daemonAutoPromoteMinTimeoutSec', 'safetyMonitorEnabled', 'safetyMonitorAlertNotify'];
   const exported = exportSettingsPayload(store.get());
   for (const key of localKeys) assert.equal(NON_PORTABLE_SETTING_KEYS.has(key), true, `${key} must be non-portable`);
   for (const key of portableKeys) assert.equal(exported.settings[key], store.get()[key], `${key} must be exported`);

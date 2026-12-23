@@ -35,7 +35,7 @@ test('cache guard service returns state, persists override/reset and analyzes at
     cacheAutoKeepalive: false,
     cacheAutoKeepaliveMaxCount: 1,
     cacheAutoKeepaliveLeadSec: 30,
-    cacheAutoKeepaliveMinTokens: 10000,
+    cacheAutoKeepaliveMinPercent: 10,
     cacheAutoKeepaliveAllowCold: false
   });
   const service = createCacheGuardService({
@@ -54,7 +54,7 @@ test('cache guard service returns state, persists override/reset and analyzes at
   assert.equal(initial.globalEnabled, false);
   assert.equal(initial.globalMaxCount, 1);
   assert.equal(initial.leadSec, 30);
-  assert.equal(initial.minTokens, 10000);
+  assert.equal(initial.minPercent, 10);
   assert.equal(initial.roundUsed, 0);
   assert.equal(initial.totalUsed, 0);
   assert.equal(initial.lastRequestTs, latestBustTs);
@@ -641,7 +641,7 @@ test('host state RPC alone registers keepalive candidates without cacheGuard.sta
     cacheAutoKeepalive: true,
     cacheAutoKeepaliveMaxCount: 1,
     cacheAutoKeepaliveLeadSec: 60,
-    cacheAutoKeepaliveMinTokens: 0,
+    cacheAutoKeepaliveMinPercent: 0,
     cacheAutoKeepaliveAllowCold: false
   };
   const { host, rpc } = await startHost(t, {
@@ -703,7 +703,7 @@ test('keepalive scheduler sends through injected local sender and never records 
     cacheAutoKeepalive: false,
     cacheAutoKeepaliveMaxCount: 1,
     cacheAutoKeepaliveLeadSec: 60,
-    cacheAutoKeepaliveMinTokens: 0
+    cacheAutoKeepaliveMinPercent: 0
   };
   let resolveSent;
   const sentPromise = new Promise(resolve => { resolveSent = resolve; });
@@ -777,7 +777,7 @@ test('keepalive degrades safely when no local session sender is available', asyn
     cacheAutoKeepalive: true,
     cacheAutoKeepaliveMaxCount: 1,
     cacheAutoKeepaliveLeadSec: 60,
-    cacheAutoKeepaliveMinTokens: 0
+    cacheAutoKeepaliveMinPercent: 0
   };
   const { host, rpc, statuses } = await startHost(t, {
     dataDir,
@@ -837,7 +837,7 @@ test('keepalive sender failure updates lastKeepaliveResult and throttles logs pe
     cacheAutoKeepalive: true,
     cacheAutoKeepaliveMaxCount: 1,
     cacheAutoKeepaliveLeadSec: 60,
-    cacheAutoKeepaliveMinTokens: 0
+    cacheAutoKeepaliveMinPercent: 0
   };
   let failureCode = 'AGENTAPI_FAILED';
   const { host, rpc, statuses } = await startHost(t, {
@@ -910,7 +910,7 @@ test('cache guard service observes keepalive round cold misses, resets on cache 
     cacheAutoKeepalive: false,
     cacheAutoKeepaliveMaxCount: 1,
     cacheAutoKeepaliveLeadSec: 60,
-    cacheAutoKeepaliveMinTokens: 0,
+    cacheAutoKeepaliveMinPercent: 0,
     cacheAutoKeepaliveAllowCold: false
   });
   const service = createCacheGuardService({
@@ -987,7 +987,7 @@ test('host keepalive tick skips cold tripped sessions by default and resumes whe
     cacheAutoKeepalive: true,
     cacheAutoKeepaliveMaxCount: 1,
     cacheAutoKeepaliveLeadSec: 60,
-    cacheAutoKeepaliveMinTokens: 0,
+    cacheAutoKeepaliveMinPercent: 0,
     cacheAutoKeepaliveAllowCold: false
   };
   const sent = [];
@@ -1052,7 +1052,7 @@ test('host keepalive tick verifies latest parsed conversation state instead of r
     cacheAutoKeepalive: false,
     cacheAutoKeepaliveMaxCount: 1,
     cacheAutoKeepaliveLeadSec: 60,
-    cacheAutoKeepaliveMinTokens: 0,
+    cacheAutoKeepaliveMinPercent: 0,
     cacheAutoKeepaliveAllowCold: false
   };
   let parsed = {
@@ -1166,7 +1166,7 @@ test('host keepalive surfaces recordKeepaliveSent persistence failures without s
     cacheAutoKeepalive: true,
     cacheAutoKeepaliveMaxCount: 1,
     cacheAutoKeepaliveLeadSec: 60,
-    cacheAutoKeepaliveMinTokens: 0,
+    cacheAutoKeepaliveMinPercent: 0,
     cacheAutoKeepaliveAllowCold: false
   };
   const sent = [];
@@ -1233,7 +1233,7 @@ test('host keepalive maps independent sender skip error codes into lastKeepalive
     cacheAutoKeepalive: true,
     cacheAutoKeepaliveMaxCount: 1,
     cacheAutoKeepaliveLeadSec: 60,
-    cacheAutoKeepaliveMinTokens: 0,
+    cacheAutoKeepaliveMinPercent: 0,
     cacheAutoKeepaliveAllowCold: false
   };
   const { host, rpc } = await startHost(t, {

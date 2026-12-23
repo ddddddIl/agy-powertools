@@ -37,7 +37,7 @@ const NEW_SETTING_KEYS = [
   'cacheAutoKeepalive',
   'cacheAutoKeepaliveMaxCount',
   'cacheAutoKeepaliveLeadSec',
-  'cacheAutoKeepaliveMinTokens',
+  'cacheAutoKeepaliveMinPercent',
   'cacheAutoKeepaliveAllowCold',
   'idleWakeupGuard',
   'idleWakeupNotify',
@@ -76,7 +76,7 @@ test('cache and background protection settings default safely and remain portabl
   assert.equal(DEFAULT_SETTINGS.cacheAutoKeepalive, false);
   assert.equal(DEFAULT_SETTINGS.cacheAutoKeepaliveMaxCount, 1);
   assert.equal(DEFAULT_SETTINGS.cacheAutoKeepaliveLeadSec, 60);
-  assert.equal(DEFAULT_SETTINGS.cacheAutoKeepaliveMinTokens, 10000);
+  assert.equal(DEFAULT_SETTINGS.cacheAutoKeepaliveMinPercent, 10);
   assert.equal(DEFAULT_SETTINGS.cacheAutoKeepaliveAllowCold, false);
   assert.equal(DEFAULT_SETTINGS.idleWakeupGuard, 'block');
   assert.equal(DEFAULT_SETTINGS.idleWakeupNotify, false);
@@ -105,8 +105,8 @@ test('new settings validate boundaries, reject invalid values, and fall back on 
     ['cacheAutoKeepaliveMaxCount', 99],
     ['cacheAutoKeepaliveLeadSec', 10],
     ['cacheAutoKeepaliveLeadSec', 180],
-    ['cacheAutoKeepaliveMinTokens', 0],
-    ['cacheAutoKeepaliveMinTokens', 500000],
+    ['cacheAutoKeepaliveMinPercent', 0],
+    ['cacheAutoKeepaliveMinPercent', 100],
     ['cacheAutoKeepaliveAllowCold', true],
     ['cacheAutoKeepaliveAllowCold', false],
     ['idleWakeupGuard', 'off'],
@@ -132,7 +132,7 @@ test('new settings validate boundaries, reject invalid values, and fall back on 
     cacheAutoKeepalive: ['true', 1, null],
     cacheAutoKeepaliveMaxCount: [-1, 100, 1.5, '1', null],
     cacheAutoKeepaliveLeadSec: [9, 181, 30.5, '30', null],
-    cacheAutoKeepaliveMinTokens: [-1, 500001, 100.5, '100', null],
+    cacheAutoKeepaliveMinPercent: [-1, 101, 10.5, '10', null],
     cacheAutoKeepaliveAllowCold: ['false', 1, null],
     idleWakeupGuard: ['', 'invalid', 1, null],
     idleWakeupNotify: ['false', 1, null],
@@ -153,7 +153,7 @@ test('new settings validate boundaries, reject invalid values, and fall back on 
     cacheAutoKeepalive: 'yes',
     cacheAutoKeepaliveMaxCount: 100,
     cacheAutoKeepaliveLeadSec: 9,
-    cacheAutoKeepaliveMinTokens: -1,
+    cacheAutoKeepaliveMinPercent: -1,
     cacheAutoKeepaliveAllowCold: 'yes',
     idleWakeupGuard: 'nope',
     idleWakeupNotify: 1,
@@ -172,7 +172,7 @@ test('new settings validate boundaries, reject invalid values, and fall back on 
     cacheAutoKeepalive: true,
     cacheAutoKeepaliveMaxCount: 3,
     cacheAutoKeepaliveLeadSec: 45,
-    cacheAutoKeepaliveMinTokens: 0,
+    cacheAutoKeepaliveMinPercent: 0,
     cacheAutoKeepaliveAllowCold: true,
     idleWakeupGuard: 'record',
     idleWakeupNotify: true,
@@ -207,7 +207,7 @@ test('resolveEffectiveCacheConfig applies global settings and session overrides'
     enabled: false,
     maxCount: 1,
     leadSec: 60,
-    minTokens: 10000,
+    minPercent: 10,
     allowCold: false
   });
 
@@ -216,7 +216,7 @@ test('resolveEffectiveCacheConfig applies global settings and session overrides'
     cacheAutoKeepalive: true,
     cacheAutoKeepaliveMaxCount: 4,
     cacheAutoKeepaliveLeadSec: 45,
-    cacheAutoKeepaliveMinTokens: 500
+    cacheAutoKeepaliveMinPercent: 25
   };
   assert.deepEqual(resolveEffectiveCacheConfig(settings), {
     ttlMinutes: 12,
@@ -225,7 +225,7 @@ test('resolveEffectiveCacheConfig applies global settings and session overrides'
     enabled: true,
     maxCount: 4,
     leadSec: 45,
-    minTokens: 500,
+    minPercent: 25,
     allowCold: false
   });
   assert.deepEqual(resolveEffectiveCacheConfig(settings, { override: true, enabled: false, maxCount: 7 }), {
@@ -235,7 +235,7 @@ test('resolveEffectiveCacheConfig applies global settings and session overrides'
     enabled: false,
     maxCount: 7,
     leadSec: 45,
-    minTokens: 500,
+    minPercent: 25,
     allowCold: false
   });
   const nonOverride = resolveEffectiveCacheConfig(settings, { override: false, enabled: false, maxCount: 9 });
@@ -244,13 +244,13 @@ test('resolveEffectiveCacheConfig applies global settings and session overrides'
   assert.equal(nonOverride.maxCount, 4);
 
   const invalid = resolveEffectiveCacheConfig(
-    { cacheTtlMinutes: 99, cacheAutoKeepaliveLeadSec: 1, cacheAutoKeepaliveMinTokens: -1 },
+    { cacheTtlMinutes: 99, cacheAutoKeepaliveLeadSec: 1, cacheAutoKeepaliveMinPercent: -1 },
     { override: false, enabled: true, maxCount: 50 }
   );
   assert.equal(invalid.ttlMinutes, 5);
   assert.equal(invalid.ttlSec, 300);
   assert.equal(invalid.leadSec, 60);
-  assert.equal(invalid.minTokens, 10000);
+  assert.equal(invalid.minPercent, 10);
   assert.equal(invalid.enabled, false);
   assert.equal(invalid.maxCount, 1);
   assert.equal(invalid.allowCold, false);
@@ -259,6 +259,17 @@ test('resolveEffectiveCacheConfig applies global settings and session overrides'
   assert.equal(allowCold.allowCold, true);
   const allowColdOverride = resolveEffectiveCacheConfig({ cacheAutoKeepaliveAllowCold: true }, { override: true, enabled: false, maxCount: 7 });
   assert.equal(allowColdOverride.allowCold, true);
+
+  assert.equal(normalizeSettings({ cacheAutoKeepaliveMinTokens: 0 }).cacheAutoKeepaliveMinPercent, 0);
+  assert.equal(normalizeSettings({ cacheAutoKeepaliveMinTokens: 100 }).cacheAutoKeepaliveMinPercent, 1);
+  assert.equal(normalizeSettings({ cacheAutoKeepaliveMinTokens: 51200 }).cacheAutoKeepaliveMinPercent, 10);
+  assert.equal(normalizeSettings({ cacheAutoKeepaliveMinTokens: 10000 }).cacheAutoKeepaliveMinPercent, 2);
+  assert.equal(normalizeSettings({ cacheAutoKeepaliveMinTokens: null }).cacheAutoKeepaliveMinPercent, 10);
+  assert.equal(normalizeSettings({ cacheAutoKeepaliveMinTokens: '' }).cacheAutoKeepaliveMinPercent, 10);
+  assert.equal(normalizeSettings({ cacheAutoKeepaliveMinTokens: false }).cacheAutoKeepaliveMinPercent, 10);
+  assert.equal(normalizeSettings({ cacheAutoKeepaliveMinTokens: 0, cacheAutoKeepaliveMinPercent: 25 }).cacheAutoKeepaliveMinPercent, 25);
+  assert.equal(sanitizeImportedSettings({ format: 'agy-powertools-settings', schemaVersion: 1, settings: { cacheAutoKeepaliveMinTokens: 51200 } }).patch.cacheAutoKeepaliveMinPercent, 10);
+  assert.equal(sanitizeImportedSettings({ format: 'agy-powertools-settings', schemaVersion: 1, settings: { cacheAutoKeepaliveMinTokens: 0 } }).patch.cacheAutoKeepaliveMinPercent, 0);
 });
 
 test('session override normalizes values, persists atomically, and isolates conversations', t => {

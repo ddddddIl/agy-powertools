@@ -185,6 +185,15 @@ test('evaluateKeepaliveEligibility enforces minimum context tokens', () => {
   assert.equal(evaluate({ effectiveConfig: makeConfig({ minTokens: 200 }), contextTokens: 199 }).reason, 'min_tokens');
   assert.equal(evaluate({ effectiveConfig: makeConfig({ minTokens: 200 }), contextTokens: 200 }).allow, true);
   assert.equal(evaluate({ effectiveConfig: makeConfig({ minTokens: 0 }), contextTokens: 0 }).allow, true);
+  assert.equal(evaluate({ effectiveConfig: makeConfig({ minPercent: 10 }), contextTokens: 19999, maxContextTokens: 200000 }).reason, 'min_tokens');
+  assert.equal(evaluate({ effectiveConfig: makeConfig({ minPercent: 10 }), contextTokens: 20000, maxContextTokens: 200000 }).allow, true);
+  assert.equal(evaluate({ effectiveConfig: makeConfig({ minPercent: 10 }), contextTokens: 0, contextPercent: 9.9 }).reason, 'min_tokens');
+  assert.equal(evaluate({ effectiveConfig: makeConfig({ minPercent: 10 }), contextTokens: 0, contextPercent: 10 }).allow, true);
+  assert.equal(evaluate({ effectiveConfig: makeConfig({ minPercent: 0 }), contextTokens: 0, maxContextTokens: 200000 }).allow, true);
+  assert.equal(evaluate({ effectiveConfig: makeConfig({ minPercent: 10 }), contextTokens: 30000, maxContextTokens: 256000, contextPercent: null }).allow, true);
+  assert.equal(evaluate({ effectiveConfig: makeConfig({ minPercent: 10 }), contextTokens: 20000, maxContextTokens: 256000, contextPercent: null }).reason, 'min_tokens');
+  assert.equal(evaluate({ effectiveConfig: makeConfig({ minPercent: 10 }), contextTokens: 80000, maxContextTokens: 1000000, contextPercent: '' }).reason, 'min_tokens');
+  assert.equal(evaluate({ effectiveConfig: makeConfig({ minPercent: 10 }), contextTokens: 110000, maxContextTokens: 1000000, contextPercent: false }).allow, true);
 });
 
 test('evaluateKeepaliveEligibility enforces lead, delivery compensation and minimum remaining protection', () => {
